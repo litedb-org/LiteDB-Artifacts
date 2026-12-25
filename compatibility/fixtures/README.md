@@ -15,6 +15,7 @@ ea5cf8ae44699ad3f153066f9210fc260126d060a20337afa56a54fd51b4b029  DropIndex_5_0_
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
 5fccf47b7fba0b1ab3d1682fc698de1657f72f77ec6d08240c7442232876cdfc  ForeignWal_5_0_21.zip
 d7cb5f8a6d414dc5ee56cc256a00ae1443e810c5e474ff1fb156f92fc479ce53  VectorFreePages_6_0_0_prerelease_355.zip
+62f0e99161a10c27acd63b748ea77902a9e851c4991ee429b2af84a91855aaee  VectorKeys_6_0_0_prerelease_355.zip
 419ac1e867e8af98354f826137fa4dd7ee31df81ff5017b71f15600db745ffa1  Vectors_6_0_0_prerelease_114.zip
 3ecc257b66fd94112f39f3b275d7e182c18ecb2e5ebeaa3361fafa682243679a  WalCrash_5_0_21.zip
 ```
@@ -289,3 +290,13 @@ which documents the content. Synthetic data only. No byte was changed afterwards
 | `ok.db` | as many documents as that package can insert | 139264 | `510a659d775d884b023d9be8b658777a15ca48e6983943c43c57376bab496416` |
 | `failed.db` | the same, then one failed insert (marked as damaged) | 139264 | `b40aec19a4340d3591f57dc3792330ea22b40567914e774fc4fc5dcc314b76f4` |
 | `list.db` | two pages that are too full listed before one with space | 368640 | `0abb852de2de444f86ab6b5bc9b90229b42b63d0557a4734f4e7b23146a55306` |
+
+## VectorKeys_6_0_0_prerelease_355.zip
+
+Vectors as keys of ordinary indexes, alone and inside documents and arrays, as the published 6.0.0-prerelease.355 package
+wrote them. Written 2026-12-25 on Linux x64 (.NET 8) by `tools/VectorKeysFixture` of litedb-org/LiteDB. Synthetic data only.
+Consumer: `Issue3190_Tests`.
+
+| Entry | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `keys.db` | 98304 | `bdf4948e65b66223482c972cc3d3714dbeb8676a448b7fdada0728f45b527ca1` |
