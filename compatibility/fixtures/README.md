@@ -14,7 +14,7 @@ e3ef86a36b27a54f3231cf28a474db9bd0dc1434b800632c3c77c9b699cf93bc  DamagedSalvage
 ea5cf8ae44699ad3f153066f9210fc260126d060a20337afa56a54fd51b4b029  DropIndex_5_0_21.zip
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
 5fccf47b7fba0b1ab3d1682fc698de1657f72f77ec6d08240c7442232876cdfc  ForeignWal_5_0_21.zip
-d7cb5f8a6d414dc5ee56cc256a00ae1443e810c5e474ff1fb156f92fc479ce53  VectorFreePages_6_0_0_prerelease_355.zip
+25870d4b7c54b8585dc1fea0fe231c5d947f41af36b46f26f422ed21c8f17a8f  VectorFreePages_6_0_0_prerelease_355.zip
 419ac1e867e8af98354f826137fa4dd7ee31df81ff5017b71f15600db745ffa1  Vectors_6_0_0_prerelease_114.zip
 3ecc257b66fd94112f39f3b275d7e182c18ecb2e5ebeaa3361fafa682243679a  WalCrash_5_0_21.zip
 ```
@@ -282,10 +282,10 @@ which documents the content. Synthetic data only.
 
 Vector indexes whose free page list holds pages without space for another node. Written 2026-12-25 on Linux x64
 (.NET 8) with the published NuGet package 6.0.0-prerelease.355 by `tools/VectorFreePagesFixture` of litedb-org/LiteDB,
-which documents the content. Synthetic data only. No byte was changed afterwards.
+which documents the content. Synthetic data only. The collation is ordinal, so the files open on every platform. No byte was changed afterwards.
 
 | Entry | Content | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
-| `ok.db` | as many documents as that package can insert | 139264 | `510a659d775d884b023d9be8b658777a15ca48e6983943c43c57376bab496416` |
-| `failed.db` | the same, then one failed insert (marked as damaged) | 139264 | `b40aec19a4340d3591f57dc3792330ea22b40567914e774fc4fc5dcc314b76f4` |
-| `list.db` | two pages that are too full listed before one with space | 368640 | `0abb852de2de444f86ab6b5bc9b90229b42b63d0557a4734f4e7b23146a55306` |
+| `ok.db` | as many documents as that package can insert | 139264 | `559ad042cc16e609c136bde1091e7c4870bf6551ef988cc9f868d3e49c257778` |
+| `failed.db` | the same, then one failed insert (marked as damaged) | 139264 | `9ff78a1ccacbf5dacaad8ec62d1f664fe259a3133cbaad368ee0b8d6ecbe90c3` |
+| `list.db` | two pages that are too full listed before one with space | 368640 | `80cc4b69475d4af3078a471cc954cd0facd5ff5915da5989acc4d99be9b9677c` |
