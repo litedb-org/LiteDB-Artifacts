@@ -10,6 +10,7 @@ d47ec8e861374618066f9467bcc5979ad38ff9ea782ee8d81279f3e95c4cd131  ConcurrentWalC
 a6adb806bfdde25ff168518d1002afa3c19d35b46de7419d826a15b7ea85c4d2  DamagedIndexKeys_5_0_21.zip
 e3ef86a36b27a54f3231cf28a474db9bd0dc1434b800632c3c77c9b699cf93bc  DamagedSalvageDuplicate_5_0_21.zip
 8a54047e4a4aef16f1c5897fd783ace2b9326139edd16f21757579ce77d84117  DamagedUniqueDocuments_5_0_21.zip
+6446c54b54cde8d37553ae48b8e7e08ea6c80bc7237ad341ac403cfcd673f75b  DeepDocuments.zip
 ea5cf8ae44699ad3f153066f9210fc260126d060a20337afa56a54fd51b4b029  DropIndex_5_0_21.zip
 a67961b710c54e8e40a9e35032833c9d704a6f85004fd7f5a0de5949e57126bf  DuplicateKeys_4_1_4.zip
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
@@ -263,7 +264,6 @@ Consumers: `LiteDB.Tests/Regressions/LegacyDamagedDocument_Tests` (all four);
 (S07, DamagedDocument); repro `Issue_3027_LegacyDamagedDocument` (DamagedDocument);
 `scripts/test-5021-regression-compatibility.py` scenario `DamagedDocument` (integration patch).
 
-
 ### DuplicateKeys_4_1_4.zip (LiteDB #2823)
 
 LiteDB v4 (file version 7) files with keys that a v5 file cannot hold twice.
@@ -279,3 +279,17 @@ LiteDB v4 (file version 7) files with keys that a v5 file cannot hold twice.
 | `issue2405.db` | 32,768 | `65891347e8e8c87ff2ff4ab90f47c2b87884dd22d2c80cfe36affafe171752f4` |
 | `collisions.db` | 3,186,688 | `5e6ac91a566055c199a7743b325031bfd3be901b5162e9f15d0dc3d480112b6c` |
 | `collisions-encrypted.db` | 98,304 | `6f4c27f1320db8db260f31224439b9bb7d675ded1ecc7156064818c9fcd06851` |
+
+## DeepDocuments.zip (litedb-org/LiteDB#2981)
+
+Documents nested 300 and 2000 levels deep, which released engines without a nesting limit stored and read. Written
+2026-12-25 on Linux x64 (.NET 8) with the released NuGet packages by `tools/DeepDocumentFixture` of litedb-org/LiteDB,
+which documents the content. Synthetic data only.
+
+| Entry | Writer | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `v5.db` | 5.0.21 | 81920 | `f4ea80ee185bf62cfd59700ce0a715a94df94cd61a9db73e9def59bc87be1824` |
+| `v5-encrypted.db` | 5.0.21, password `secret` | 90112 | `ff0829313bbdfee1b56110fb1dbaeb0df3ebadcacb5367d4b29de28573c4302e` |
+| `v4.db` | 4.1.4 | 61440 | `46f43348c89f878d27deb1a05c6e8d91810278c59b6051decec71bda90da2f4d` |
+| `v5-stale-key.db` | 5.0.21 | 40960 | `0ffbc926b836aff2ce35f0feee8c57877baefee7d8f51280db175a50f2e2cf2a` |
+| `v6-prerelease-vector.db` | 6.0.0-prerelease.114 | 40960 | `a8648be2d3a2ff5048290371c88d54500ea180ef3890c5c6076dfe27933d1a7e` |
