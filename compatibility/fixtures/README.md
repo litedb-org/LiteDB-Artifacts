@@ -14,6 +14,7 @@ e3ef86a36b27a54f3231cf28a474db9bd0dc1434b800632c3c77c9b699cf93bc  DamagedSalvage
 ea5cf8ae44699ad3f153066f9210fc260126d060a20337afa56a54fd51b4b029  DropIndex_5_0_21.zip
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
 5fccf47b7fba0b1ab3d1682fc698de1657f72f77ec6d08240c7442232876cdfc  ForeignWal_5_0_21.zip
+d7cb5f8a6d414dc5ee56cc256a00ae1443e810c5e474ff1fb156f92fc479ce53  VectorFreePages_6_0_0_prerelease_355.zip
 419ac1e867e8af98354f826137fa4dd7ee31df81ff5017b71f15600db745ffa1  Vectors_6_0_0_prerelease_114.zip
 3ecc257b66fd94112f39f3b275d7e182c18ecb2e5ebeaa3361fafa682243679a  WalCrash_5_0_21.zip
 ```
@@ -276,3 +277,15 @@ which documents the content. Synthetic data only.
 | `v4.db` | 4.1.4 | 61440 | `46f43348c89f878d27deb1a05c6e8d91810278c59b6051decec71bda90da2f4d` |
 | `v5-stale-key.db` | 5.0.21 | 40960 | `0ffbc926b836aff2ce35f0feee8c57877baefee7d8f51280db175a50f2e2cf2a` |
 | `v6-prerelease-vector.db` | 6.0.0-prerelease.114 | 40960 | `a8648be2d3a2ff5048290371c88d54500ea180ef3890c5c6076dfe27933d1a7e` |
+
+## VectorFreePages_6_0_0_prerelease_355.zip (litedb-org/LiteDB#3235)
+
+Vector indexes whose free page list holds pages without space for another node. Written 2026-12-25 on Linux x64
+(.NET 8) with the published NuGet package 6.0.0-prerelease.355 by `tools/VectorFreePagesFixture` of litedb-org/LiteDB,
+which documents the content. Synthetic data only. No byte was changed afterwards.
+
+| Entry | Content | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `ok.db` | as many documents as that package can insert | 139264 | `510a659d775d884b023d9be8b658777a15ca48e6983943c43c57376bab496416` |
+| `failed.db` | the same, then one failed insert (marked as damaged) | 139264 | `b40aec19a4340d3591f57dc3792330ea22b40567914e774fc4fc5dcc314b76f4` |
+| `list.db` | two pages that are too full listed before one with space | 368640 | `0abb852de2de444f86ab6b5bc9b90229b42b63d0557a4734f4e7b23146a55306` |
