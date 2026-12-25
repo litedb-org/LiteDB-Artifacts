@@ -11,6 +11,7 @@ a6adb806bfdde25ff168518d1002afa3c19d35b46de7419d826a15b7ea85c4d2  DamagedIndexKe
 e3ef86a36b27a54f3231cf28a474db9bd0dc1434b800632c3c77c9b699cf93bc  DamagedSalvageDuplicate_5_0_21.zip
 8a54047e4a4aef16f1c5897fd783ace2b9326139edd16f21757579ce77d84117  DamagedUniqueDocuments_5_0_21.zip
 ea5cf8ae44699ad3f153066f9210fc260126d060a20337afa56a54fd51b4b029  DropIndex_5_0_21.zip
+a67961b710c54e8e40a9e35032833c9d704a6f85004fd7f5a0de5949e57126bf  DuplicateKeys_4_1_4.zip
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
 5fccf47b7fba0b1ab3d1682fc698de1657f72f77ec6d08240c7442232876cdfc  ForeignWal_5_0_21.zip
 419ac1e867e8af98354f826137fa4dd7ee31df81ff5017b71f15600db745ffa1  Vectors_6_0_0_prerelease_114.zip
@@ -262,3 +263,19 @@ Consumers: `LiteDB.Tests/Regressions/LegacyDamagedDocument_Tests` (all four);
 (S07, DamagedDocument); repro `Issue_3027_LegacyDamagedDocument` (DamagedDocument);
 `scripts/test-5021-regression-compatibility.py` scenario `DamagedDocument` (integration patch).
 
+
+### DuplicateKeys_4_1_4.zip (LiteDB #2823)
+
+LiteDB v4 (file version 7) files with keys that a v5 file cannot hold twice.
+
+- `issue2405.db`: the file attached to https://github.com/litedb-org/LiteDB/issues/2405, unchanged. Collection
+  `ItemInfo` has 31 documents; five string `_id` values are stored twice, one of them with different content.
+- `collisions.db` and `collisions-encrypted.db` (password `v4-secret`): written by the LiteDB 4.1.4 package with
+  `tools/DuplicateKeysFixture` of the LiteDB repository on .NET 8 (Linux x64), nothing patched. They hold `_id` values
+  and unique keys that differ only in case. Only `collisions.db` has stored files.
+
+| Entry | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `issue2405.db` | 32,768 | `65891347e8e8c87ff2ff4ab90f47c2b87884dd22d2c80cfe36affafe171752f4` |
+| `collisions.db` | 3,186,688 | `5e6ac91a566055c199a7743b325031bfd3be901b5162e9f15d0dc3d480112b6c` |
+| `collisions-encrypted.db` | 98,304 | `6f4c27f1320db8db260f31224439b9bb7d675ded1ecc7156064818c9fcd06851` |
