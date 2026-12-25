@@ -1,0 +1,217 @@
+review-lock: started at 21:59:20 after 0 s
+#### v5
+== restore mode=shared LiteDB 5.0.21.0
+-- move, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: x.db=73728
+other process, at the end: backup:100, after:30 (count 130)
+#### v5
+== restore mode=shared LiteDB 5.0.21.0
+-- move, idle 2500 ms, read first yes
+connection sees backup:100 (count 100)
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: x.db=73728
+other process, at the end: backup:100, after:30 (count 130)
+#### v5
+== restore mode=shared LiteDB 5.0.21.0
+-- copy, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: backup.db=65536, x.db=73728
+other process, at the end: backup:100, after:30 (count 130)
+#### v5
+== restore mode=shared LiteDB 5.0.21.0
+-- copy, idle 2500 ms, read first yes
+connection sees backup:100 (count 100)
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: backup.db=65536, x.db=73728
+other process, at the end: backup:100, after:30 (count 130)
+#### v5
+== restore mode=shared LiteDB 5.0.21.0
+-- delete, idle 0 ms, read first no
+write 30: ok
+connection sees after:30 (count 30)
+other process, meanwhile: after:30 (count 30)
+Dispose: ok
+files: backup.db=65536, x.db=40960
+other process, at the end: after:30 (count 30)
+#### v5
+== restore mode=legacy LiteDB 5.0.21.0
+-- move, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: x.db=73728
+other process, at the end: backup:100, after:30 (count 130)
+#### v5
+== restore mode=legacy LiteDB 5.0.21.0
+-- copy, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: backup.db=65536, x.db=73728
+other process, at the end: backup:100, after:30 (count 130)
+#### v5
+== restore mode=legacy LiteDB 5.0.21.0
+-- delete, idle 0 ms, read first no
+write 30: ok
+connection sees after:30 (count 30)
+other process, meanwhile: after:30 (count 30)
+Dispose: ok
+files: backup.db=65536, x.db=40960
+other process, at the end: after:30 (count 30)
+#### v6
+== restore mode=shared LiteDB 0.0.0.0
+-- move, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100 (count 100)
+other process, meanwhile: backup:100 (count 100)
+Dispose: ok
+files: x.db=65536, x.db-lock=0, x.db-shm=1064960
+other process, at the end: backup:100 (count 100)
+#### v6
+== restore mode=shared LiteDB 0.0.0.0
+-- move, idle 2500 ms, read first yes
+connection sees backup:100 (count 100)
+write 30: ok
+connection sees backup:100 (count 100)
+other process, meanwhile: backup:100 (count 100)
+Dispose: ok
+files: x.db=65536, x.db-lock=0, x.db-shm=1064960
+other process, at the end: backup:100 (count 100)
+#### v6
+== restore mode=shared LiteDB 0.0.0.0
+Unhandled exception. System.IO.IOException: The process cannot access the file '<scratch>/data/restore-8f67c9/x.db' because it is being used by another process.
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Init(String path, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, Int64& fileLength, UnixFileMode& filePermissions)
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Open(String fullPath, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, UnixFileMode openPermissions, Int64& fileLength, UnixFileMode& filePermissions, Boolean failForSymlink, Boolean& wasSymlink, Func`4 createOpenException)
+   at System.IO.FileSystem.CopyFile(String sourceFullPath, String destFullPath, Boolean overwrite)
+   at P.Main(String[] a) in <scratch>/v6/src/Program.cs:line 73
+timeout: the monitored command dumped core
+#### v6
+== restore mode=shared LiteDB 0.0.0.0
+Unhandled exception. System.IO.IOException: The process cannot access the file '<scratch>/data/restore-32bdb7/x.db' because it is being used by another process.
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Init(String path, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, Int64& fileLength, UnixFileMode& filePermissions)
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Open(String fullPath, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, UnixFileMode openPermissions, Int64& fileLength, UnixFileMode& filePermissions, Boolean failForSymlink, Boolean& wasSymlink, Func`4 createOpenException)
+   at System.IO.FileSystem.CopyFile(String sourceFullPath, String destFullPath, Boolean overwrite)
+   at P.Main(String[] a) in <scratch>/v6/src/Program.cs:line 73
+timeout: the monitored command dumped core
+#### v6
+== restore mode=shared LiteDB 0.0.0.0
+-- delete, idle 0 ms, read first no
+write 30: ok
+connection sees old:20, after:30 (count 50)
+other process, meanwhile: (count 0)
+Dispose: ok
+files: backup.db=65536, x.db=8192, x.db-lock=0, x.db-shm=1064960
+other process, at the end: (count 0)
+#### v6
+== restore mode=legacy LiteDB 0.0.0.0
+-- move, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: x.db=73728, x.db-lock=0
+other process, at the end: backup:100, after:30 (count 130)
+#### v6
+== restore mode=legacy LiteDB 0.0.0.0
+-- copy, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+Dispose: ok
+files: backup.db=65536, x.db=73728, x.db-lock=0
+other process, at the end: backup:100, after:30 (count 130)
+#### v6
+== restore mode=legacy LiteDB 0.0.0.0
+-- delete, idle 0 ms, read first no
+write 30: ok
+connection sees after:30 (count 30)
+other process, meanwhile: after:30 (count 30)
+Dispose: ok
+files: backup.db=65536, x.db=40960, x.db-lock=0
+other process, at the end: after:30 (count 30)
+#### 15992ab07
+== restore mode=shared LiteDB 0.0.0.0
+-- move, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100 (count 100)
+other process, meanwhile: backup:100 (count 100)
+Dispose: ok
+files: x.db=65536, x.db-lock=0, x.db-shm=1064960
+other process, at the end: backup:100 (count 100)
+#### 15992ab07
+== restore mode=shared LiteDB 0.0.0.0
+-- move, idle 2500 ms, read first yes
+connection sees backup:100 (count 100)
+write 30: ok
+connection sees backup:100 (count 100)
+other process, meanwhile: backup:100 (count 100)
+Dispose: ok
+files: x.db=65536, x.db-lock=0, x.db-shm=1064960
+other process, at the end: backup:100 (count 100)
+#### 15992ab07
+== restore mode=shared LiteDB 0.0.0.0
+Unhandled exception. System.IO.IOException: The process cannot access the file '<scratch>/data/restore-54ee30/x.db' because it is being used by another process.
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Init(String path, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, Int64& fileLength, UnixFileMode& filePermissions)
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Open(String fullPath, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, UnixFileMode openPermissions, Int64& fileLength, UnixFileMode& filePermissions, Boolean failForSymlink, Boolean& wasSymlink, Func`4 createOpenException)
+   at System.IO.FileSystem.CopyFile(String sourceFullPath, String destFullPath, Boolean overwrite)
+   at P.Main(String[] a) in <scratch>/v6/src/Program.cs:line 73
+timeout: the monitored command dumped core
+#### 15992ab07
+== restore mode=shared LiteDB 0.0.0.0
+Unhandled exception. System.IO.IOException: The process cannot access the file '<scratch>/data/restore-9a68be/x.db' because it is being used by another process.
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Init(String path, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, Int64& fileLength, UnixFileMode& filePermissions)
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Open(String fullPath, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, UnixFileMode openPermissions, Int64& fileLength, UnixFileMode& filePermissions, Boolean failForSymlink, Boolean& wasSymlink, Func`4 createOpenException)
+   at System.IO.FileSystem.CopyFile(String sourceFullPath, String destFullPath, Boolean overwrite)
+   at P.Main(String[] a) in <scratch>/v6/src/Program.cs:line 73
+timeout: the monitored command dumped core
+#### 15992ab07
+== restore mode=shared LiteDB 0.0.0.0
+-- delete, idle 0 ms, read first no
+write 30: ok
+connection sees old:20, after:30 (count 50)
+other process, meanwhile: (count 0)
+Dispose: ok
+files: backup.db=65536, x.db=8192, x.db-lock=0, x.db-shm=1064960
+other process, at the end: (count 0)
+#### 15992ab07
+== restore mode=legacy LiteDB 0.0.0.0
+-- move, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: backup:100, after:30 (count 130)
+Dispose: ok
+files: x.db=73728, x.db-lock=0
+other process, at the end: backup:100, after:30 (count 130)
+#### 15992ab07
+== restore mode=legacy LiteDB 0.0.0.0
+-- copy, idle 0 ms, read first no
+write 30: ok
+connection sees backup:100, after:30 (count 130)
+other process, meanwhile: IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+Dispose: ok
+files: backup.db=65536, x.db=73728, x.db-lock=0
+other process, at the end: backup:100, after:30 (count 130)
+#### 15992ab07
+== restore mode=legacy LiteDB 0.0.0.0
+-- delete, idle 0 ms, read first no
+write 30: ok
+connection sees after:30 (count 30)
+other process, meanwhile: after:30 (count 30)
+Dispose: ok
+files: backup.db=65536, x.db=40960, x.db-lock=0
+other process, at the end: after:30 (count 30)

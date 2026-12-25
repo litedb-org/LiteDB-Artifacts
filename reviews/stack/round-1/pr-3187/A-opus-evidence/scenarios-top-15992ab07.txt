@@ -1,0 +1,38 @@
+== deleted mode=legacy LiteDB 0.0.0.0
+second open: ok
+files: x-log.db=147456, x.db=8192, x.db-lock=0
+old.Dispose: ok
+files: x.db=139264, x.db-lock=0
+new sees new:300 (count 300)
+files: x-log.db=0, x.db=139264, x.db-lock=0
+after a crash: new:300 (count 300)
+now.Dispose: ok
+after a clean close: new:300 (count 300)
+== replaced-held mode=direct LiteDB 0.0.0.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees old:20, old-after:30 (count 50)
+old.Dispose: ok
+now.Dispose: ok
+files: x-log.db=253952, x.db=65536
+at the end: backup:100 (count 100)
+== replaced-held mode=legacy LiteDB 0.0.0.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees backup:100, new:200, new2:200 (count 500)
+old.Dispose: ok
+now.Dispose: ok
+files: x.db=221184, x.db-lock=0
+at the end: backup:100, new:200, new2:200 (count 500)
+== replaced mode=shared LiteDB 0.0.0.0
+files: x-log.db=81920, x.db=65536, x.db-lock=0, x.db-shm=1064960
+old connection sees backup:100 (count 100)
+child direct writer: admitted, wrote 50; sees backup:100, child:50 (count 150)
+files: x.db=81920, x.db-lock=0, x.db-shm=1064960
+old writes: ok
+old connection sees backup:100, child:50 (count 150)
+old.Dispose: ok
+files: x.db=81920, x.db-lock=0, x.db-shm=1064960
+at the end: backup:100, child:50 (count 150)

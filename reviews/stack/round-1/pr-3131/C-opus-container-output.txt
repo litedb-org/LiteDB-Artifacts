@@ -1,0 +1,95 @@
+    0 Error(s)
+    0 Error(s)
+    0 Error(s)
+== v5
+-- docker run --user app
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- docker run --user 1000:1000
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- docker run --user www-data
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- docker run --user app --read-only --tmpfs /tmp:mode=1777
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- existing database (made by the first run), --user 1000:1000
+x-backup.db
+x.db
+open+insert => True
+reopen+count => 3
+checkpoint => ok
+rebuild => 0
+-- single bind-mounted database file, root
+open => null
+== head
+-- docker run --user app
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- docker run --user 1000:1000
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- docker run --user www-data
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- docker run --user app --read-only --tmpfs /tmp:mode=1777
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- existing database (made by the first run), --user 1000:1000
+x-backup.db
+x.db
+open+insert => True
+reopen+count => 3
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- single bind-mounted database file, root
+open => EX IOException  File-only bind mounts cannot preserve the database/WAL namespace.
+== bce
+-- docker run --user app
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- docker run --user 1000:1000
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- docker run --user www-data
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- docker run --user app --read-only --tmpfs /tmp:mode=1777
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- existing database (made by the first run), --user 1000:1000
+.litedb-admission
+x-backup.db
+x.db
+open+insert => True
+reopen+count => 3
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- single bind-mounted database file, root
+open => EX IOException  File-only bind mounts cannot preserve the database/WAL namespace.
+END

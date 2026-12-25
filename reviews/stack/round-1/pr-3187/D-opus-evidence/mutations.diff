@@ -1,0 +1,85 @@
+diff --git a/LiteDB/Client/Shared/DatabaseFileLock.cs b/LiteDB/Client/Shared/DatabaseFileLock.cs
+index 7a3a42b8e..827b6bcdc 100644
+--- a/LiteDB/Client/Shared/DatabaseFileLock.cs
++++ b/LiteDB/Client/Shared/DatabaseFileLock.cs
+@@ -317,7 +317,7 @@ namespace LiteDB.Client.Shared
+ #if DEBUG || TESTING
+             if (DatabaseFileIdentity.IgnoredLocks?.Invoke(Path) == true) return false;
+ #endif
+-            if (DatabaseFileIdentity.Windows) return true;
++            if (DatabaseFileIdentity.Windows || RevMut.On("trial")) return true;
+             if (exclusiveAdmission) return !probe.TryLockOnce(Admission);
+             if (ReadOnly) return true;
+             // Another admission's probe holds the byte: the storage refused this one, which is enforcement.
+@@ -400,7 +400,7 @@ namespace LiteDB.Client.Shared
+         /// (Windows: ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION).</summary>
+         internal static bool LocksUnsupported(IOException error)
+         {
+-            if (!(error.Data[SharedLockFile.ErrnoKey] is int code) || error is AdmissionConflictException) return false;
++            if (RevMut.On("unsupported") || !(error.Data[SharedLockFile.ErrnoKey] is int code) || error is AdmissionConflictException) return false;
+             if (DatabaseFileIdentity.Windows) return code == 50 || code == 1;
+             // ENOLCK, ENOSYS, EOPNOTSUPP/ENOTSUP. Not EINVAL: it also means a kernel without OFD locks or a bad call.
+             return Darwin ? code == 77 || code == 78 || code == 45 || code == 102
+diff --git a/LiteDB/Client/Shared/DatabaseVolumePolicy.cs b/LiteDB/Client/Shared/DatabaseVolumePolicy.cs
+index 0af66f551..c41bedd75 100644
+--- a/LiteDB/Client/Shared/DatabaseVolumePolicy.cs
++++ b/LiteDB/Client/Shared/DatabaseVolumePolicy.cs
+@@ -46,7 +46,7 @@ namespace LiteDB.Client.Shared
+             {
+                 // A sandbox that denies fstatfs (EPERM, EACCES; ENOSYS under a filter) hides the storage: unknown.
+                 var error = DatabaseFileLock.Error("fstatfs");
+-                if (error.Data[SharedLockFile.ErrnoKey] is int code && (code == 1 || code == 13 || code == 38))
++                if (error.Data[SharedLockFile.ErrnoKey] is int code && (code == 1 || code == 13 || code == 38) && !RevMut.On("fstatfs"))
+                     return new StorageVolume(StorageClass.Unknown, "fstatfs denied");
+                 throw error;
+             }
+diff --git a/LiteDB/Client/Shared/NativeAdmission.Replacement.cs b/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
+index 6d475ca6d..4db0e001c 100644
+--- a/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
++++ b/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
+@@ -101,7 +101,7 @@ namespace LiteDB.Client.Shared
+                             using var live = new DatabaseFileLock(_entry.Path, true, false, admission: true);
+                             // A file ID that a rename can change (Linux vfat) cannot prove the installed name; a
+                             // published replacement is at the live path, and its identity there keys the entry.
+-                            if (live.Identity == _replacement.Identity || (Published && live.Volume?.UnstableIdentity == true))
++                            if (live.Identity == _replacement.Identity || (!RevMut.On("rekey") && Published && live.Volume?.UnstableIdentity == true))
+                             {
+ #if DEBUG || TESTING
+                                 ReplacementStage?.Invoke(_entry.Path, "before-rekey");
+diff --git a/LiteDB/Client/Shared/NativeAdmission.Storage.cs b/LiteDB/Client/Shared/NativeAdmission.Storage.cs
+index fbee7a892..271530a20 100644
+--- a/LiteDB/Client/Shared/NativeAdmission.Storage.cs
++++ b/LiteDB/Client/Shared/NativeAdmission.Storage.cs
+@@ -114,7 +114,7 @@ namespace LiteDB.Client.Shared
+         private static NativeAdmission OpenUnqualified(EngineSettings settings, bool shared, UnqualifiedStorageException storage)
+         {
+             var reason = UnsafeSharedStorage + ": " + storage.Volume + ", " + storage.Reason;
+-            if (!settings.RebuildCandidate) AdmissionDiagnostics.UnsafeStorage(settings.Filename, storage.Volume.ClassName, storage.Volume.FileSystem, storage.Reason);
++            if (!settings.RebuildCandidate || RevMut.On("warn")) AdmissionDiagnostics.UnsafeStorage(settings.Filename, storage.Volume.ClassName, storage.Volume.FileSystem, storage.Reason);
+             settings.NativeAdmissionOff = reason;
+             return shared ? null : OpenUnlocked(settings, reason);
+         }
+diff --git a/LiteDB/Client/Shared/StorageVolume.cs b/LiteDB/Client/Shared/StorageVolume.cs
+index edabeabec..e99edbe42 100644
+--- a/LiteDB/Client/Shared/StorageVolume.cs
++++ b/LiteDB/Client/Shared/StorageVolume.cs
+@@ -4,6 +4,7 @@ using System.IO;
+ namespace LiteDB.Client.Shared
+ {
+     /// <summary>The storage class of a database file's volume, which decides native admission.</summary>
++    internal static class RevMut { static readonly string V = System.Environment.GetEnvironmentVariable("REVD_MUT"); internal static bool On(string n) => V == n; }
+     internal enum StorageClass
+     {
+         /// <summary>A local kernel file system: the native locks reach every process of this kernel.</summary>
+diff --git a/LiteDB/Engine/Services/RebuildService.cs b/LiteDB/Engine/Services/RebuildService.cs
+index d78cc8ff9..643e9f7a5 100644
+--- a/LiteDB/Engine/Services/RebuildService.cs
++++ b/LiteDB/Engine/Services/RebuildService.cs
+@@ -104,6 +104,7 @@ namespace LiteDB.Engine
+                 {
+                     Filename = tempFilename,
+                     RebuildCandidate = true,
++                    Admission = LiteDB.Client.Shared.RevMut.On("fix") ? _settings.Admission : AdmissionMode.Native,
+                     CompactStorage = compactStorage,
+                     Collation = options.Collation ?? currentCollation,
+                     Password = options.ResolvePassword(_settings.Password),

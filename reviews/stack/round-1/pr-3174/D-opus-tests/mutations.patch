@@ -1,0 +1,280 @@
+diff --git a/LiteDB/Client/Shared/SharedConnectionLease.cs b/LiteDB/Client/Shared/SharedConnectionLease.cs
+index 64dc106a0..11f8b8e76 100644
+--- a/LiteDB/Client/Shared/SharedConnectionLease.cs
++++ b/LiteDB/Client/Shared/SharedConnectionLease.cs
+@@ -101,7 +101,7 @@ namespace LiteDB.Client.Shared
+         {
+             Interlocked.Increment(ref _inFlight);
+             this.Stage("call-counted");
+-            if (Volatile.Read(ref _released) != 0)
++            if (Volatile.Read(ref _released) != 0 && !ZMut.On("3"))
+             {
+                 Interlocked.Decrement(ref _inFlight);
+                 throw new ObjectDisposedException(nameof(SharedEngine));
+diff --git a/LiteDB/Client/Shared/SharedEngine.Linger.cs b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+index 244bf7d82..3a4d3f411 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Linger.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+@@ -76,7 +76,7 @@ namespace LiteDB
+                 // WAL truncation's one definition of empty: an emptied encrypted log keeps its preamble.
+                 if (_settings.SharedLogIsEmpty()) { IdleStage("skip:log-empty"); return; }
+                 // Not from inside one of this connection's own calls or callbacks.
+-                if (this.AdmittedDepth() != 0)
++                if (!ZMut.On("27") && this.AdmittedDepth() != 0)
+                 {
+                     table.IdleDecision = SharedIdleSkip.Reentrant;
+                     IdleStage("skip:reentrant");
+@@ -88,7 +88,7 @@ namespace LiteDB
+                 // The checkpoint backfills and syncs everything no reader lease of any process still
+                 // needs, and empties the WAL where truncation is allowed. Idle peers leave at their
+                 // next tick because the content words moved; whoever detaches last empties the WAL.
+-                if (table.HasPeerInUse())
++                if (!ZMut.On("20") && table.HasPeerInUse())
+                 {
+                     Reachability.Sometimes("refusal:linger-idle-checkpoint-peer");
+                     table.IdleDecision = SharedIdleSkip.PeerAttached;
+@@ -151,7 +151,7 @@ namespace LiteDB
+                     table.ValidateWriter();
+                     _engine.Checkpoint();
+                     // A reader lease at an older version keeps later commits out of the data file.
+-                    table.IdleDecision = _engine.DataFileComplete ? SharedMemoryReaderTable.IdleRan : SharedIdleSkip.LeaseHeld;
++                    table.IdleDecision = _engine.DataFileComplete || ZMut.On("23") ? SharedMemoryReaderTable.IdleRan : SharedIdleSkip.LeaseHeld;
+                     Reachability.Sometimes("maintenance:linger-idle-checkpoint");
+                     IdleStage("checkpointed");
+                 }
+@@ -188,7 +188,7 @@ namespace LiteDB
+             var waited = System.Diagnostics.Stopwatch.StartNew();
+             try
+             {
+-                using (new TransactionWaitBudget(IdleReacquireBound, isolated: true)) return this.StartPin();
++                using (new TransactionWaitBudget(IdleReacquireBound, isolated: !ZMut.On("6"))) return this.StartPin();
+             }
+             catch (LiteException error) when (error.ErrorCode == LiteException.LOCK_TIMEOUT)
+             {
+diff --git a/LiteDB/Client/Shared/SharedEngine.Parking.cs b/LiteDB/Client/Shared/SharedEngine.Parking.cs
+index 72cef8728..dac8b1b5b 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Parking.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Parking.cs
+@@ -55,7 +55,7 @@ namespace LiteDB
+             {
+                 // 6.2 rules 1 and 2: one-file mapped Shared with linger on, no caller stream or callback.
+                 if (_settings.SharedLinger <= 0 || !_settings.SharedOneFile || !this.CanScope) return Refused("settings");
+-                if (_constructedValues == null || !_constructedValues.Equals(_settings.ConnectionValues())) return Refused("settings-changed");
++                if (!ZMut.On("8") && (_constructedValues == null || !_constructedValues.Equals(_settings.ConnectionValues()))) return Refused("settings-changed");
+                 if (!(_readers is SharedMemoryReaders mapped) || mapped.Table == null) return Refused("no-participant");
+                 SharedMutexPin pin;
+                 lock (_useLock)
+@@ -107,7 +107,7 @@ namespace LiteDB
+             // Rule 4 on the phase 4 line: an open handle keeps the connection from parking. A handle abandoned with its
+             // tenure still bound to the pin (its release failed after it left the connection) is refused by the tenure
+             // step of TryPark, which cannot end that pin (SharedLingerHandles_Tests).
+-            if (_handleLease != null || _mutexSnapshots.Count != 0) return false;
++            if ((_handleLease != null && !ZMut.On("25")) || _mutexSnapshots.Count != 0) return false;
+             lock (_localReaders) if (_localReaders.Count != 0) return false;
+             if (_engine?.StorageUncertain == true) return false;
+             try { _admission?.EnsureValid(); }
+@@ -134,7 +134,7 @@ namespace LiteDB
+             // The WAL recovery a previous LiteDatabase saw is not the new one's ($database reports it).
+             _recoveryReport = null;
+             // A transaction the previous database lost on some thread is not the adopter's to report (r-linger-s6 F2).
+-            lock (_transactionEnd) _lost = null;
++            lock (_transactionEnd) if (!ZMut.On("26")) _lost = null;
+             this.ResetConnectionCounters();
+             lock (_useLock) _parked = false;
+         }
+diff --git a/LiteDB/Client/Shared/SharedExclusiveRequest.cs b/LiteDB/Client/Shared/SharedExclusiveRequest.cs
+index 93f05d176..c8b047b9e 100644
+--- a/LiteDB/Client/Shared/SharedExclusiveRequest.cs
++++ b/LiteDB/Client/Shared/SharedExclusiveRequest.cs
+@@ -219,7 +219,7 @@ namespace LiteDB.Client.Shared
+                 if (slot == view.OwnSlot) continue;
+                 var block = SharedMemoryLayout.Blocks + (long)slot * view.Header.Stride;
+                 var marker = view.Map.Load(block + SharedMemoryLayout.IdleUntil);
+-                if (view.Map.Load(block) != 1 || !view.IsLive(slot))
++                if (view.Map.Load(block) != 1 || (!view.IsLive(slot) && !ZMut.On("17")))
+                 {
+                     // A leaver's marker is its drain start, never in the future. A future value is a peer
+                     // that died while idle, or another boot's clock in a reused map: not a recent leaver.
+diff --git a/LiteDB/Client/Shared/SharedIdleStamp.cs b/LiteDB/Client/Shared/SharedIdleStamp.cs
+index 4b0e6b40c..a52186bf0 100644
+--- a/LiteDB/Client/Shared/SharedIdleStamp.cs
++++ b/LiteDB/Client/Shared/SharedIdleStamp.cs
+@@ -75,7 +75,7 @@ namespace LiteDB.Client.Shared
+                     return Refuse();
+                 if (!Checksummed(settings, files)) return Refuse();
+                 // A writer that began during the reads may have changed what was read.
+-                if (!Quiet(map, out var after) || !after.Equals(words)) return Refuse();
++                if (!Quiet(map, out var after) || (!after.Equals(words) && !ZMut.On("21"))) return Refuse();
+                 Reachability.Sometimes("situation:linger-stamp-captured");
+                 if (files.Log != null) Reachability.Sometimes("situation:linger-stamp-captured-with-log");
+                 return new SharedIdleStamp(words, files);
+@@ -107,7 +107,7 @@ namespace LiteDB.Client.Shared
+                     Stage("probing", null);
+                     var files = Probe.Read(table.Settings, "validate", withLog: _log != null);
+                     if (this.SameLog(files) && files.Data == _data && files.Shm == _shm && files.Length == _length &&
+-                        files.Modified == _modified && files.Changed == _changed && files.Header.AsSpan().SequenceEqual(_header))
++                        files.Modified == _modified && (files.Changed == _changed || ZMut.On("1")) && files.Header.AsSpan().SequenceEqual(_header))
+                     {
+                         Reachability.Sometimes("situation:linger-stamp-valid");
+                         return SharedIdleMismatch.None;
+@@ -131,7 +131,7 @@ namespace LiteDB.Client.Shared
+         {
+             if (_log == null) return files.LogEmpty;
+             if (files.LogEmpty || files.Log == null) return false;
+-            if (_log.Equals(files.Log)) return true;
++            if (_log.Equals(files.Log) || ZMut.On("2")) return true;
+             Reachability.Sometimes("refusal:linger-log-stamp-mismatch");
+             return false;
+         }
+diff --git a/LiteDB/Client/Shared/SharedLogSweep.cs b/LiteDB/Client/Shared/SharedLogSweep.cs
+index 010561a71..13e3036cb 100644
+--- a/LiteDB/Client/Shared/SharedLogSweep.cs
++++ b/LiteDB/Client/Shared/SharedLogSweep.cs
+@@ -58,7 +58,7 @@ namespace LiteDB.Client.Shared
+             var settings = table.Settings;
+             // Writable access follows the most capable facade that attached (phase 3, W1-14-1),
+             // not the captured settings of the facade that opened the participant first.
+-            if (settings.SharedLingerMilliseconds <= 0 || !table.WritableFinalClose) return Result.None;
++            if (settings.SharedLingerMilliseconds <= 0 || (!table.WritableFinalClose && !ZMut.On("14"))) return Result.None;
+             try
+             {
+                 Stage("detached");
+@@ -95,7 +95,7 @@ namespace LiteDB.Client.Shared
+                     }
+                     // Never recover or checkpoint a different file that now has this name.
+                     using (var current = DatabaseFileIdentity.Open(settings.Filename, true, false))
+-                        if (DatabaseFileIdentity.Read(current) != table.Admission.Identity) return Result.Declined;
++                        if (!ZMut.On("13") && DatabaseFileIdentity.Read(current) != table.Admission.Identity) return Result.Declined;
+                     Stage("alone");
+                     // The existing first-opener bootstrap recovers; its last release is the
+                     // existing final close, which checkpoints, truncates and retires.
+diff --git a/LiteDB/Client/Shared/SharedMemoryFinalClose.cs b/LiteDB/Client/Shared/SharedMemoryFinalClose.cs
+index 6d8e15117..4e65056ad 100644
+--- a/LiteDB/Client/Shared/SharedMemoryFinalClose.cs
++++ b/LiteDB/Client/Shared/SharedMemoryFinalClose.cs
+@@ -84,7 +84,7 @@ namespace LiteDB.Client.Shared
+                 // writable leaver) completes the data file here, as the idle checkpoint it deferred would have,
+                 // when its files still matched the stamp. A coordinated mismatch whose words never moved is
+                 // foreign as above, WAL stamp or not: its WAL stays, synced, for the next opener.
+-                var storage = opened = idle == null || !idle.SameContent(authority.Map) || (idle.HasLog && !coordinated);
++                var storage = opened = idle == null || (ZMut.On("4") ? coordinated : !idle.SameContent(authority.Map)) || (idle.HasLog && !coordinated && !ZMut.On("24"));
+                 // An idle participant gave up its coordination binding: bind again before storage.
+                 // Refused, another process coordinates through another -shm: the files are foreign.
+                 if (storage && !TryRebind(authority, table.Admission.Identity))
+diff --git a/LiteDB/Client/Shared/SharedMemoryReaderTable.Linger.cs b/LiteDB/Client/Shared/SharedMemoryReaderTable.Linger.cs
+index e65acbbec..6f19f0fbd 100644
+--- a/LiteDB/Client/Shared/SharedMemoryReaderTable.Linger.cs
++++ b/LiteDB/Client/Shared/SharedMemoryReaderTable.Linger.cs
+@@ -386,7 +386,7 @@ namespace LiteDB.Client.Shared
+ 
+         // Openers inspecting this idle participant (registry attach): its map, admission and stamp
+         // stay valid until they finish, even when a drain began meanwhile.
+-        private int _inspecting;
++        private int _inspecting; private bool _zIdle;
+ 
+         /// <summary>
+         /// An opener begins to inspect this participant: only while it is idle. Until
+@@ -463,7 +463,7 @@ namespace LiteDB.Client.Shared
+         // Caller holds the gate and released the last reference.
+         private bool TryEnterIdle(SharedIdleStamp stamp)
+         {
+-            if (stamp == null || !stamp.StillQuiet(Authority.Map)) return false;
++            if (stamp == null || (!ZMut.On("12") && !stamp.StillQuiet(Authority.Map))) return false;
+             var interval = ++_idleIntervals;
+             var deadline = SharedIdleTicker.Now + Settings.SharedLingerMilliseconds;
+             try { if (!SharedIdleTicker.Register(this, interval)) return false; }
+@@ -479,8 +479,9 @@ namespace LiteDB.Client.Shared
+             // Read afresh at every idle entry, also when the stamp is kept (design 3.3), and before
+             // the marker says idle: a requester increments only after it saw the marker, so its
+             // increment always comes after this read.
+-            try { _idleExclusive = Authority.Map.Load(SharedMemoryLayout.ExclusiveSequence); }
++            try { if (!(ZMut.On("9") && _zIdle)) _idleExclusive = Authority.Map.Load(SharedMemoryLayout.ExclusiveSequence); }
+             catch (Exception) { _idleExclusive = long.MinValue; /* leaves at the first tick */ }
++_zIdle = true;
+             this.PublishIdleUntil(deadline);
+             // Idle: no coordination binding until it is used again (SharedMemoryAuthority.ReleaseBinding).
+             Authority.ReleaseBinding();
+diff --git a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+index e1aeb3e85..088265e24 100644
+--- a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
++++ b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+@@ -216,7 +216,7 @@ namespace LiteDB.Client.Shared
+                 _closeThread = Thread.CurrentThread;
+                 // An opener that began to inspect this participant while it was idle still reads
+                 // its map, admission and files: release nothing before it has finished.
+-                while (_inspecting != 0) Monitor.Wait(_gate);
++                while (_inspecting != 0 && !ZMut.On("7")) Monitor.Wait(_gate);
+             }
+             // No table gate while taking the cache gate: admission takes them in
+             // the reverse order. Zero references means no facade or result remains.
+@@ -250,7 +250,7 @@ namespace LiteDB.Client.Shared
+                             else
+                             {
+                                 string left = null;
+-                                var sweep = close == SharedFinalCloseResult.NotAlone && sweepAllowed
++                                var sweep = close == SharedFinalCloseResult.NotAlone && sweepAllowed && !ZMut.On("5")
+                                     ? SharedLogSweep.Run(this, out left) : SharedLogSweep.Result.None;
+                                 this.ReportClose(close, failure, sweep, left);
+                             }
+diff --git a/LiteDB/Client/Shared/SharedParticipantRegistry.cs b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+index 107d2e0ef..abc83c143 100644
+--- a/LiteDB/Client/Shared/SharedParticipantRegistry.cs
++++ b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+@@ -137,7 +137,7 @@ namespace LiteDB.Client.Shared
+             {
+                 original = System.IO.Path.GetFullPath(settings.Filename);
+                 // An alias whose own WAL is not the file's: the cold open refuses it; adoption must not bypass that.
+-                if (path == null || NativeAdmission.AliasHasSeparateLog(original, path)) return null;
++                if (path == null || (!ZMut.On("16") && NativeAdmission.AliasHasSeparateLog(original, path))) return null;
+             }
+             catch (Exception) { return null; }
+             if (!Entries.TryGetValue(path, out var entry)) return null;
+@@ -153,7 +153,7 @@ namespace LiteDB.Client.Shared
+                 // check. The files at the opener's path are validated (the path is the participant's), and,
+                 // as a cold opener's native admission would, the file at the path must be the one the
+                 // participant's admission holds, independently of the stamp.
+-                try { reusable = Inspect(table, settings, OpenerIdentity(original), checkCompatible: false, out mismatch); }
++                try { reusable = Inspect(table, settings, ZMut.On("15") ? null : OpenerIdentity(original), checkCompatible: false, out mismatch); }
+                 finally { table.EndInspection(); }
+                 if (!reusable) { table.ReleaseIdle(); return null; }
+                 if (mismatch != SharedIdleMismatch.None) { table.ReleaseIdle(known: mismatch); return null; }
+diff --git a/LiteDB/Engine/Disk/DiskService.DurableFlush.cs b/LiteDB/Engine/Disk/DiskService.DurableFlush.cs
+index 6315a18b1..0b43c43e4 100644
+--- a/LiteDB/Engine/Disk/DiskService.DurableFlush.cs
++++ b/LiteDB/Engine/Disk/DiskService.DurableFlush.cs
+@@ -41,11 +41,11 @@ namespace LiteDB.Engine
+             }
+             var page = new BufferSlice(header, 0, PAGE_SIZE);
+             PageChecksum.Validate(page, 0);
+-            _checksums.Publish(WalGeneration.HeaderSalt(page), WalGeneration.RedoSequence(page));
++            if (!ZMut.On("18")) _checksums.Publish(WalGeneration.HeaderSalt(page), WalGeneration.RedoSequence(page));
+             // A durable copy flag (an interrupted copy that recovery did not rewrite) would become the
+             // footer's header copy, identical to this copy's first page-0 write: damaged redo next to a
+             // started copy could then pass as an incomplete barrier. Four syncs stamp and clear it.
+-            if (header[WalGeneration.CopyFlagPosition] != 0) return 4;
++            if (header[WalGeneration.CopyFlagPosition] != 0 && !ZMut.On("11")) return 4;
+             return WalGeneration.Equal(_checksums.Salt, _checksums.HeaderSalt) ? _checkpointSyncs : 4;
+         }
+         private readonly SharedDurabilityState _sharedDurability;
+diff --git a/LiteDB/Engine/Disk/WalGeneration.cs b/LiteDB/Engine/Disk/WalGeneration.cs
+index 72ad748ce..85e07723f 100644
+--- a/LiteDB/Engine/Disk/WalGeneration.cs
++++ b/LiteDB/Engine/Disk/WalGeneration.cs
+@@ -93,7 +93,7 @@ namespace LiteDB.Engine
+             // Two- and one-sync checkpoints copy only a chain with the header's own salt (a replayed
+             // previous chain is checkpointed with four syncs), so their final header has its successor.
+             // Every earlier page 0 of the copy carries the copy flag.
+-            return primary[CopyFlagPosition] == 0 && RedoSequence(page) != 0 &&
++            return (primary[CopyFlagPosition] == 0 || ZMut.On("19")) && RedoSequence(page) != 0 &&
+                 Equal(HeaderSalt(page), Successor(HeaderSalt(new BufferSlice(journal, 0, PAGE_SIZE))));
+         }
+ 
+@@ -117,7 +117,7 @@ namespace LiteDB.Engine
+             var recovery = new WalRecovery();
+             foreach (var _ in recovery.Read(WalRetirementReader.Read(raw, probe, length / PAGE_SIZE * PAGE_SIZE)))
+                 if (recovery.Sequence >= sequence) return previous;
+-            return recovery.Sequence >= sequence ? previous : salt;
++            return recovery.Sequence >= sequence || (ZMut.On("10") && recovery.Sequence > 0) ? previous : salt;
+         }
+     }
+ }

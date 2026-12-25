@@ -1,0 +1,2779 @@
+diff --git a/LiteDB/Client/Shared/NativeAdmission.Replacement.cs b/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
+index 6d475ca6d..61cb616e7 100644
+--- a/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
++++ b/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
+@@ -1,89 +1,118 @@
+ using System;
+ using System.IO;
+ using LiteDB.Engine;
+ 
+ namespace LiteDB.Client.Shared
+ {
+     // A rebuild's replacement of the database file under its native admission.
+     internal sealed partial class NativeAdmission
+     {
++        // The first opener's descriptor holds the locks of this process until the last one closes, also after
++        // the first one did (Shared linger). Linux and macOS grant an exclusive lock only through a descriptor
++        // open for writing (EBADF), and Rebuild and the offline upgrades convert the admission to exclusive.
++        // So a writable connection never joins on a read-only one's descriptor. (Windows needs no write access,
++        // and a folder-keyed lock file is opened for writing where that is possible.)
++        private static bool NeedsWritableLock(Entry entry, DatabaseFileLock file) =>
++            !DatabaseFileIdentity.Windows && entry.Shared && entry.Folder == null && entry.File.ReadOnly && !file.ReadOnly;
++
++        /// <summary>
++        /// Under Gate: takes every shared lock of the entry on <paramref name="file"/> as well, another
++        /// descriptor of the same file, and then closes the entry's own. There is no moment without a lock.
++        /// A failure leaves the entry as it was, and <paramref name="file"/> to the caller.
++        /// </summary>
++        private static void MoveLocks(Entry entry, DatabaseFileLock file)
++        {
++            file.Admit(shared: true);
++            DatabasePathLock.Claim(file, entry.Path);
++            ClaimFamily(file, entry.OneFile);
++            var point = entry.CoordinationUsers > 0 ? DatabaseCoordinationLock.Claim(file, entry.Coordination) : 0;
++            var previous = entry.File;
++            entry.File = file;
++            if (entry.CoordinationUsers > 0)
++            {
++                entry.CoordinationPoint = point;
++                entry.CoordinationFile = file;
++            }
++            previous.Dispose();
++        }
++
+         // Called before the recovery marker permits any rename. The path mutex
+         // fences openers across the missing-name interval, and both inodes are locked.
+         internal static Replacement LockReplacement(EngineSettings settings, string candidate)
+         {
+             // D-23: a file open without native admission holds no lock to move, and its unlocked entry is
+             // keyed by path, which the replacement keeps. Rebuild installs under the path fence, which an
+             // unsupported platform cannot take.
+             if (settings.NativeAdmissionOff != null)
+                 return new Replacement(DatabaseFileIdentity.SupportedFor(settings.Filename) ? EnterPath(settings.Filename) : null, null, null);
+             var path = EnterPath(settings.Filename);
+             DatabaseFileLock replacement = null;
+             Entry upgraded = null, fenced = null;
+             try
+             {
+                 lock (Gate)
+                 {
+                     // Storage that does not qualify holds no native entry: only path-keyed unlocked ones.
+                     DatabaseFileLock probe;
+                     try { probe = new DatabaseFileLock(settings.Filename, true, false, admission: true); }
+                     catch (UnqualifiedStorageException) { return new Replacement(path, null, null); }
+                     using var identity = probe;
+                     if (!Entries.TryGetValue(KeyOf(identity), out var entry))
+                         return new Replacement(path, null, null);
+                     // Read-only Direct processes share admission (D-24): replacing the file under one
+                     // leaves it on the old inode (AS2-XPROC-1). Windows converts it like a Shared one.
+                     var readOnlyDirect = !entry.Shared && entry.File.ReadOnly;
+                     if (entry.Shared || (readOnlyDirect && DatabaseFileIdentity.Windows))
+                     {
+                         if (!TryConvertExclusive(entry))
+                             throw DatabaseFileLock.Busy("Database replacement requires all other processes closed: another process holds native database admission.");
+                         upgraded = entry;
+                     }
+                     else if (readOnlyDirect)
+                     {
+                         ReadOnlyReplacementFence.Enter(LockOf(entry));
+                         fenced = entry;
+                     }
+                     replacement = new DatabaseFileLock(candidate, false, false, admission: true);
+                     // D-33: the candidate is in the database's directory, whose lock file the entry holds already.
+                     if (!replacement.FolderKeyed) replacement.Lock(DatabaseFileLock.Admission, true);
+                     var result = new Replacement(path, entry, replacement, upgraded != null, fenced != null);
+                     replacement = null;
+                     upgraded = null;
+                     fenced = null;
+                     return result;
+                 }
+             }
+             catch
+             {
+                 try
+                 {
+                     replacement?.Dispose();
+                     upgraded?.File.Downgrade(DatabaseFileLock.Admission);
+                     if (fenced != null) ReadOnlyReplacementFence.Exit(LockOf(fenced));
+                 }
+                 finally { path.Dispose(); }
+                 throw;
+             }
+         }
+ 
+         internal sealed class Replacement : IDisposable
+         {
+             private readonly IDisposable _path;
+             private readonly Entry _entry;
+             private readonly DatabaseFileLock _replacement;
+             // The old admission was converted to exclusive (Shared, or read-only Direct on
+             // Windows), or fenced with the Shared-participant byte (read-only Direct on Unix).
+             private readonly bool _converted, _fenced;
+             internal Exception PrimaryFailure;
+             internal bool Published;
+             internal Replacement(IDisposable path, Entry entry, DatabaseFileLock replacement, bool converted = false, bool fenced = false)
+             { _path = path; _entry = entry; _replacement = replacement; _converted = converted; _fenced = fenced; }
+             public void Dispose()
+             {
+                 try
+                 {
+                     if (_entry == null) return;
+                     lock (Gate)
+                     {
+                         if (_entry.Folder != null)
+diff --git a/LiteDB/Client/Shared/NativeAdmission.cs b/LiteDB/Client/Shared/NativeAdmission.cs
+index aa4bab9da..90a79deb8 100644
+--- a/LiteDB/Client/Shared/NativeAdmission.cs
++++ b/LiteDB/Client/Shared/NativeAdmission.cs
+@@ -60,160 +60,166 @@ namespace LiteDB.Client.Shared
+         internal static bool AliasHasSeparateLog(string original, string canonical)
+         {
+             if (original == canonical) return false;
+             var parentResolved = System.IO.Path.Combine(DatabaseFileIdentity.CanonicalPath(System.IO.Path.GetDirectoryName(original)),
+                 System.IO.Path.GetFileName(original));
+             var aliasLog = FileHelper.GetLogFile(original);
+             return parentResolved != canonical && FileHelper.ExistsOrThrow(aliasLog) &&
+                 DatabaseFileIdentity.CanonicalPath(aliasLog) != DatabaseFileIdentity.CanonicalPath(FileHelper.GetLogFile(canonical));
+         }
+ 
+         internal static void NormalizeSharedNamespace(EngineSettings settings)
+         {
+             if (settings.Filename == ":memory:" || settings.Filename == ":temp:") return;
+             settings.Filename = System.IO.Path.GetFullPath(settings.Filename);
+             // Caller FileStreams use the same mutex namespace as physical-file peers,
+             // including parents reached through a symlink (Darwin /var, for example).
+             if (settings.DataStream is FileStream || settings.LogStream is FileStream)
+                 settings.Filename = DatabaseFileIdentity.CanonicalPath(settings.Filename);
+         }
+ 
+         /// <summary>Takes native admission. Storage that cannot hold it refuses before creating a file, unless the
+         /// settings opt in (Admission=unsafe-shared-storage) and <paramref name="allowUnqualified"/>: then a Direct
+         /// open gets an unlocked entry (process host only) and a Shared open null (legacy protocol), with
+         /// <see cref="EngineSettings.NativeAdmissionOff"/> set (D-23).</summary>
+         internal static NativeAdmission Open(EngineSettings settings, bool shared, bool normalized = false, bool create = true,
+             bool readOnlyFallback = false, bool allowUnqualified = false)
+         {
+             // Darwin keeps admission in a sibling lock file. A read-only Direct open, and the legacy
+             // read-only fallback of a default Shared open (readOnlyFallback), may use the data inode
+             // instead when that file cannot be created and the data file has no write bits.
+             var dataInodeFallback = settings.ReadOnly && (!shared || (readOnlyFallback && !settings.Upgrade && !settings.SharedOneFile));
+             if (!normalized) Normalize(settings);
+ #if NET8_0_OR_GREATER
+             // Local idle owners can relinquish synchronously before incompatible
+             // admission. Never call teardown while holding the native registry gate.
+             // Callers may hold process-wide gates here: never wait for a close, and a drain
+             // started from here never runs the post-detach sweep (its bootstrap wait).
+             if (!shared || !settings.SharedOneFile)
+                 SharedParticipantRegistry.ReleaseIdleForOpen(settings.Filename, waitForClose: false, waitForIdleClose: false);
+ #endif
+             // A Shared create takes the path fence's lock file: refuse unqualified storage first, as Direct does.
+             if (shared) RefuseUnqualifiedCreate(settings, create, allowUnqualified);
+             using var pathGate = shared ? EnterOpenPath(settings.Filename, settings.ReadOnly, create) : null;
+             lock (Gate)
+             {
+                 RebuildRecovery.EnsureAvailable(settings);
+                 if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) DatabaseVolumePolicy.RequireDatabaseMount(settings.Filename);
+                 DatabaseFileLock file = null;
+                 try
+                 {
+                     // Read-only Direct uses a read descriptor and a two-range
+                     // handshake on Unix; Windows can lock exclusively with GENERIC_READ.
+                     try
+                     {
+                         // Explicit Shared upgrade needs exclusive OFD admission;
+                         // ordinary read-only opens retain a read descriptor.
+                         file = new DatabaseFileLock(settings.Filename,
+                             settings.ReadOnly && (!shared || !settings.Upgrade), false, settings.Filename,
+                             readOnlyFallback: dataInodeFallback, admission: true);
+                     }
+                     catch (FileNotFoundException) when (!settings.ReadOnly && create)
+                     {
+                         // The database existed when the fence was taken without its lock file: it is being replaced.
+                         if (pathGate != null && !pathGate.FencesCreation) throw PathBusy();
+                         RefuseRenamedHost(settings.Filename);
+                         RebuildRecovery.EnsureAvailable(settings);
+                         // Qualify the directory first: a refused create must not leave an empty file.
+                         var volume = DatabaseVolumePolicy.QualifyDirectory(settings.Filename);
+                         file = new DatabaseFileLock(settings.Filename, false, true, settings.Filename, qualify: false, volume: volume, admission: true);
+                     }
+                     Entries.TryGetValue(KeyOf(file), out var entry);
+                     RequireOwnPath(file, entry);
+                     if (entry != null)
+                     {
+                         // A folder-keyed host is matched by its file's current name (RequireOwnPath), not by the spelling
+                         // its first opener typed (D-33: a creator's path keeps the typed name).
+                         if (entry.Shared != shared || (shared && entry.OneFile != settings.SharedOneFile) || (entry.Folder == null && !string.Equals(entry.Path, settings.Filename,
+                             DatabaseFileIdentity.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                             throw new LocalConflictException("Incompatible local Direct/Shared access or database alias.");
+                         if (entry.Faulted) throw new LocalConflictException("Native replacement failed. Close all local connections before reopening.");
++                        if (NeedsWritableLock(entry, file))
++                        {
++                            MoveLocks(entry, file);
++                            file = null;
++                        }
++                        // Last: its finalizer gives back a reference, also one that was never counted.
+                         var reference = new NativeAdmission(entry);
+                         entry.References++;
+                         return reference;
+                     }
+                     var folder = HeldFolder(file);
+                     var candidate = folder != null && settings.RebuildCandidate && !shared && (folder.Shared > 0 || folder.Writers > 0);
+                     if (folder != null)
+                     {
+                         RebuildRecovery.EnsureAvailable(settings);
+                         Join(folder, file, shared, candidate);
+                     }
+                     else
+                     {
+                         try { file.Admit(shared); }
+                         catch (IOException error) when (DatabaseFileLock.LocksUnsupported(error))
+                         {
+                             throw new UnqualifiedStorageException(settings.Filename, file.Volume, UnqualifiedStorageException.UnsupportedLocksReason);
+                         }
+                         RebuildRecovery.EnsureAvailable(settings);
+                         if (shared)
+                         {
+                             // D-33: on the directory's lock file another path is another database of the directory.
+                             try { DatabasePathLock.Claim(file, settings.Filename); }
+                             catch (IOException error) when (file.FolderKeyed && !(error is AdmissionConflictException))
+                             {
+                                 throw new AdmissionConflictException(error.Message);
+                             }
+                             ClaimFamily(file, settings.SharedOneFile);
+                         }
+                         RequireEnforced(file, settings.Filename, !shared && !file.ReadOnly, dataInodeFallback);
+                     }
+                     entry = new Entry { File = file, Key = KeyOf(file), Path = settings.Filename, Shared = shared, OneFile = settings.SharedOneFile, References = 1, Candidate = candidate };
+                     Entries.Add(entry.Key, entry);
+                     if (file.FolderKeyed) Enter(entry);
+                     file = null;
+                     return new NativeAdmission(entry);
+                 }
+                 catch (UnqualifiedStorageException ex) when (allowUnqualified && settings.Admission == AdmissionMode.UnsafeSharedStorage)
+                 {
+                     return OpenUnqualified(settings, shared, ex);
+                 }
+                 catch (AdmissionConflictException ex)
+                 {
+                     throw MarkRefusedByAnotherProcess(new IOException("Database admission refused: another process holds incompatible Direct/Shared access. " +
+                         (file?.FolderKeyed == true ? FolderRule + "; another process has a database in this directory open. " : "") + ex.Message, ex));
+                 }
+                 catch (LocalConflictException ex) when (ex.Message.StartsWith(FolderRule, StringComparison.Ordinal))
+                 {
+                     throw new IOException("Database admission refused: " + ex.Message, ex);
+                 }
+                 catch (LocalConflictException ex)
+                 {
+                     // The holder is this process: say so, never "another process".
+                     throw new IOException("Database admission refused: this process still has the database open in another mode or " +
+                         "under another path (a connection, an open result, or a Shared close still finishing after Dispose). " + ex.Message, ex);
+                 }
+                 catch (IOException ex) when (!(ex is FileNotFoundException) && !(ex is DirectoryNotFoundException))
+                 {
+                     // Never says "another process". Marked as before (bounded linger handoff), except unqualified storage.
+                     var refusal = new IOException("Database admission refused: " + ex.Message +
+                         (ex is UnqualifiedStorageException && shared && settings.SharedOneFile ? " " + OneFileUnqualified : ""), ex);
+                     throw ex is UnqualifiedStorageException ? refusal : MarkRefusedByAnotherProcess(refusal);
+                 }
+                 finally { file?.Dispose(); }
+             }
+         }
+ 
+         private static void ClaimFamily(DatabaseFileLock file, bool oneFile)
+         {
+             // Claim before probing: unlike concurrent claimants cannot both pass.
+             file.Lock(oneFile ? DatabaseFileLock.MappedFamily : DatabaseFileLock.Family, false);
+             if (file.Conflicts(oneFile ? DatabaseFileLock.Family : DatabaseFileLock.MappedFamily))
+                 throw new AdmissionConflictException("Incompatible Shared coordination ABI family; stop all participants before switching.");
+         }
+ 
+         // The caller also owns the path mutex. Conversion proves absence of every
+         // remote Direct/Shared participant, including an idle legacy facade.
+         internal IDisposable ExclusiveOffline()
+         {
+             lock (Gate)
+diff --git a/LiteDB/Client/Shared/SharedEngine.Calls.cs b/LiteDB/Client/Shared/SharedEngine.Calls.cs
+index 1f205280b..c6c107bc8 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Calls.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Calls.cs
+@@ -1,172 +1,183 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Threading;
+ using LiteDB.Client.Shared;
+ using LiteDB.Engine;
+ using LiteDB.Utils;
+ 
+ namespace LiteDB
+ {
+     public partial class SharedEngine
+     {
+         /// <summary>How long Dispose waits for admitted calls of other threads to return.</summary>
+         internal static readonly TimeSpan DisposeCallWait = TimeSpan.FromSeconds(10);
+ 
+         // Calls admitted to the engine (they own the mutex and passed the disposed check)
+         // that have not returned yet, per thread. Guarded by _useLock.
+         private readonly Dictionary<int, int> _admitted = new Dictionary<int, int>();
+         private int _admittedCalls;
+         // Every connection to one database shares its native mutex, and so this name.
+         private readonly string _mutexName;
+         private Func<bool> _callRetains;
+ 
+         /// <summary>
+         /// Under _useLock, with the mutex owned: refuse a call once Dispose started, else count
+         /// it. Dispose closes the engine only after every counted call of another thread
+         /// returned. An engine closed under a live call can neither dispose its busy page
+         /// cache (the call's pinned or writable pages leak) nor finish the call's transaction.
+         /// </summary>
+         private void AdmitLocked()
+         {
+             if (Volatile.Read(ref _disposed) != 0)
+             {
+                 Reachability.Sometimes("refusal:shared-call-after-dispose");
+                 throw new ObjectDisposedException(nameof(SharedEngine));
+             }
+             // Parked (Shared linger): nothing reaches the connection until an opener adopts it.
+             if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
+             var thread = Environment.CurrentManagedThreadId;
+             _admitted.TryGetValue(thread, out var depth);
+             _admitted[thread] = depth + 1;
+             _admittedCalls++;
+         }
+ 
+         private int AdmittedDepth()
+         {
+             lock (_useLock) return _admitted.TryGetValue(Environment.CurrentManagedThreadId, out var depth) ? depth : 0;
+         }
+ 
+         // User callbacks and custom streams may open readers that escape the call.
+         private bool CanScope => _settings.ReadTransform == null && _settings.DataStream == null &&
+             _settings.LogStream == null && _settings.TempStream == null;
+ 
+         private T QueryDatabase<T>(Func<T> Query) => this.Call(() =>
+         {
+             var use = OpenDatabase(scoped: this.CanScope);
+             try
+             {
+                 var result = Query();
+                 if (!_engine.HasActiveTransaction) this.ObserveHandleTimeout(_engine.HandleTimeout);
+                 return result;
+             }
+             finally
+             {
+                 try { this.ReconcileTransaction(); }
+                 finally { CloseDatabase(use); }
+             }
+         });
+ 
+         /// <summary>Run a public call; the admission it made, if any, ends when it returns.</summary>
+         private T Call<T>(Func<T> call)
+         {
+             using var budget = new TransactionWaitBudget(SharedHandleTimeout);
+-            this.ThrowIfTeardownReentry();
+-            // Parked (Shared linger): no call reaches the connection, not even a read served from the participant's cache.
+-            if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
+-            if (Volatile.Read(ref _disposed) == 0) _admission?.EnsureValid();
+-            var depth = this.AdmittedDepth();
+-            var frame = this.OwnershipFrame(this.CallRetains);
+-            try
+-            {
+-                return call();
+-            }
+-            finally
++            var readers = default(ConversionTurns);
++            while (true)
+             {
+-                frame.Dispose();
+-                this.EndAdmissions(depth);
+-                if (depth == 0 && ReferenceEquals(Volatile.Read(ref _disposeAfterCall), Thread.CurrentThread))
++                this.ThrowIfTeardownReentry();
++                // Parked (Shared linger): no call reaches the connection, not even a read served from the participant's cache.
++                if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
++                if (Volatile.Read(ref _disposed) == 0) _admission?.EnsureValid();
++                var depth = this.AdmittedDepth();
++                var frame = this.OwnershipFrame(this.CallRetains);
++                try
++                {
++                    return call();
++                }
++                // Only an open that would convert a 5.x file and met an open reader is repeated. It ran before
++                // the operation, changed nothing, and has given back the mutex and the fence by now.
++                catch (LiteException error) when (IsReaderRefusal(error))
++                {
++                    if (!readers.Next()) throw;
++                }
++                finally
+                 {
+-                    Volatile.Write(ref _disposeAfterCall, null);
+-                    this.CompleteDeferredDispose();
++                    frame.Dispose();
++                    this.EndAdmissions(depth);
++                    if (depth == 0 && ReferenceEquals(Volatile.Read(ref _disposeAfterCall), Thread.CurrentThread))
++                    {
++                        Volatile.Write(ref _disposeAfterCall, null);
++                        this.CompleteDeferredDispose();
++                    }
+                 }
++                readers.Pause();
+             }
+         }
+ 
+         private Func<bool> CallRetains => _callRetains ?? (_callRetains = this.RetainsOwnershipOnCurrentThread);
+ 
+         /// <summary>
+         /// Whether a call of this connection executing on the current thread keeps the native
+         /// mutex: its ownership belongs to this thread, or this thread's operation is inside
+         /// the pin. Either ends only after that call, and any callback it runs, returns.
+         /// </summary>
+         private bool RetainsOwnershipOnCurrentThread()
+         {
+             if (_owner.IsOwnedByCurrentThread) return true;
+             var pin = _pin;
+             return pin != null && pin.IsOperatingOn(Thread.CurrentThread);
+         }
+ 
+         // A holder thread owns the OS mutex until the close it runs has returned.
+         private static readonly Func<bool> HolderRetains = () => true;
+ 
+         /// <summary>
+         /// Frame for work outside a public call that can run user code (a caller stream while
+         /// an engine closes) under the mutex; <paramref name="retains"/> tells whether it still holds it.
+         /// </summary>
+         private SharedCallFrames.Scope OwnershipFrame(Func<bool> retains) =>
+             SharedCallFrames.Enter(_mutexName, this, retains);
+ 
+         /// <summary>
+         /// A reader streaming under the ownership of <paramref name="use"/>, or else of the
+         /// connection's ownership <paramref name="generation"/>, which it keeps until disposed.
+         /// </summary>
+         private SharedDataReader RetainingReader(IBsonDataReader reader, Action dispose, SharedMutexPin use, int generation)
+         {
+             Func<bool> retains = use != null
+                 ? () => ReferenceEquals(_pin, use)
+                 : (Func<bool>)(() => _owner.Generation == generation);
+             return new SharedDataReader(reader, () =>
+             {
+                 try { if (retains()) this.ReconcileTransaction(); }
+                 finally
+                 {
+                     this.AtOwnershipStage("result-reconciled");
+                     dispose();
+                 }
+             }, _mutexName, this, retains,
+                 () => this.ReadRetained(reader, use, generation));
+         }
+ 
+         /// <summary>
+         /// Before any blocking acquisition of the native mutex: refuse when a call or reader of
+         /// another connection to this database retains the mutex on this thread, for example
+         /// when its input sequence or ReadTransform callback calls this connection. The wait
+         /// could never end, because that ownership is released only after the callback returns.
+         /// An idle owner (a reader, pin or transaction between calls) is not in a frame and is
+         /// still waited for: a pin ends for the waiter and a result may be disposed on any thread.
+         /// An explicit transaction completes only on its own thread (#3073).
+         /// </summary>
+         private void ThrowIfCallerRetainsOwnership()
+         {
+             if (_handleLease != null && _pin?.IsOperatingOn(Thread.CurrentThread) == true)
+                 throw new InvalidOperationException("Cannot wait for this Shared handle from its executing callback.");
+             if (!SharedCallFrames.RetainedByOther(_mutexName, this)) return;
+             Reachability.Sometimes("refusal:shared-peer-waits-for-own-ownership");
+             throw new InvalidOperationException(
+                 "Cannot wait for shared-mode ownership of this database from inside an operation of another " +
+                 "connection to it that holds the ownership on this thread, such as its input sequence or " +
+                 "ReadTransform callback. Use that connection for nested operations, or run them after it returns.");
+         }
+ 
+         private void ThrowIfTeardownReentry()
+         {
+             if (!SharedCallFrames.IsTearingDown(this)) return;
+             if (Volatile.Read(ref _disposed) != 0)
+             {
+                 Reachability.Sometimes("refusal:shared-teardown-reentry-after-dispose");
+                 throw new ObjectDisposedException(nameof(SharedEngine));
+             }
+             Reachability.Sometimes("refusal:shared-teardown-reentry");
+             throw new InvalidOperationException("Cannot reenter a shared connection from inside its executing core teardown.");
+         }
+diff --git a/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs b/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs
+index ee9b9f7bd..b4486d972 100644
+--- a/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs
++++ b/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs
+@@ -274,115 +274,115 @@ namespace LiteDB
+             Thread local = null;
+             var released = false;
+             try
+             {
+ #if DEBUG || TESTING
+                 CoordinationStage?.Invoke("admitted");
+ #endif
+                 reader = snapshot.Engine.Query(collection, query);
+                 var buffered = TryBuffer(reader, out var prefix);
+                 if (buffered != null)
+                 {
+                     reader.Dispose();
+                     reader = null;
+                     released = true;
+                     this.ReleaseCached(snapshot, null);
+                     return buffered;
+                 }
+                 local = this.AddLocalReader();
+                 lock (_snapshotGate) snapshot.HadStreamingReader = true;
+                 IBsonDataReader continued = new PrefixedDataReader(prefix, reader);
+                 if (workStarted != 0)
+                 {
+                     continued = new MeasuredSharedReader(continued, this.RecordCachedWork);
+ #if DEBUG || TESTING
+                     Interlocked.Increment(ref MeasuredStreamingReaders);
+ #endif
+                 }
+                 var result = new SharedDataReader(continued, () => this.ReleaseCached(snapshot, local),
+                     ownsResources: true, leaseFiles: (_readers as SharedReaderRegistry)?.LeaseFiles);
+                 // The escaping result now owns disposal; a lease finalizer must
+                 // not unregister it before the cursor releases its pages.
+                 GC.SuppressFinalize(snapshot.Lease);
+                 return result;
+             }
+             catch
+             {
+                 try { reader?.Dispose(); }
+                 finally
+                 {
+                     lock (_snapshotGate)
+                     {
+                         snapshot.Retired = true;
+                         if (ReferenceEquals(snapshot, _cachedSnapshot)) _cachedSnapshot = null;
+                     }
+                     if (!released) this.ReleaseCached(snapshot, local);
+                 }
+                 throw;
+             }
+             finally { if (workStarted != 0) this.RecordCachedWork(Stopwatch.GetTimestamp() - workStarted); }
+         }
+ 
+         private void ReleaseCached(CachedSharedSnapshot snapshot, Thread local)
+         {
+             var checkpoint = false;
+             try
+             {
+                 lock (_snapshotGate)
+                 {
+                     snapshot.Readers--;
+                     snapshot.LastUse = Environment.TickCount64;
+                     if (snapshot.Readers == 0)
+                     {
+                         // Idle cache state is untrusted and cannot delay checkpointing.
+                         // The next use republishes a lease and validates its storage fence.
+                         snapshot.Lease?.Dispose();
+                         snapshot.Lease = null;
+                         if (!snapshot.Engine.CanRetainSharedSnapshot)
+                         {
+                             snapshot.Retired = true;
+                             if (ReferenceEquals(snapshot, _cachedSnapshot)) _cachedSnapshot = null;
+                         }
+                         checkpoint = snapshot.HadStreamingReader;
+                         snapshot.HadStreamingReader = false;
+                         if (snapshot.Retired) snapshot.Close();
+                         if (_cachedSnapshot == null) { _snapshotIdle?.Dispose(); _snapshotIdle = null; }
+                     }
+                 }
+             }
+             finally
+             {
+-                if (local != null) this.RemoveLocalReader(local);
+-                else if (checkpoint) this.CheckpointAfterLastReader();
++                if (local != null) this.RemoveLocalReader(local, snapshot.Engine);
++                else if (checkpoint) this.CheckpointAfterLastReader(snapshot.Engine);
+             }
+         }
+ 
+         private void ExpireSnapshot() => _readCache.Expire();
+ 
+         private void RetireCachedSnapshot()
+         {
+             lock (_snapshotGate)
+             {
+                 _snapshotIdle?.Dispose();
+                 _snapshotIdle = null;
+                 RetireSnapshot(_cachedSnapshot);
+                 _cachedSnapshot = null;
+             }
+         }
+ 
+         private static void RetireSnapshot(CachedSharedSnapshot snapshot)
+         {
+             if (snapshot == null) return;
+             snapshot.Retired = true;
+             if (snapshot.Readers == 0) snapshot.Close();
+         }
+ 
+         private bool TryReadStatus(out SharedCoordinationStatus status, bool hint = false)
+         {
+             status = default;
+             var mapped = MappedReads;
+             if (mapped != null) return !_mappedReadsDisabled && mapped.TryRead(out status);
+             return _coordination != null && (hint ? _coordination.TryReadHint(out status) : _coordination.TryRead(out status));
+         }
+     }
+ }
+ #endif
+diff --git a/LiteDB/Client/Shared/SharedEngine.Coordination.cs b/LiteDB/Client/Shared/SharedEngine.Coordination.cs
+index f29f63feb..16d6b6239 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Coordination.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Coordination.cs
+@@ -1,115 +1,117 @@
+ using System;
+ using LiteDB.Client.Shared;
+ 
+ namespace LiteDB
+ {
+     public partial class SharedEngine
+     {
+         /// <summary>
+         /// Why this connection could not attach to mapped Shared reads. Null means
+         /// no fallback has been recorded, not that mapped reads are active. Available
+         /// on .NET 8+; other targets always use protected reads and return null.
+         /// </summary>
+         public string CoordinationFallbackReason { get; private set; }
+ 
+         private void OpenEngine(bool recoveredAbandonedOwner, bool final = false, bool writing = false)
+         {
+             LiteDB.Engine.RebuildRecovery.EnsureAvailable(_settings);
+             LiteDB.Engine.LiteEngine opened = null;
+ #if NET8_0_OR_GREATER
+             var writableMapped = _settings.SharedOneFile && !_settings.ReadOnly && !_settings.ReadOnlyStorage;
+             var recovering = false;
+             SharedMemoryReaderTable mapped = null;
+ #endif
++            this.BeginConversionWait(final);
+             try
+             {
+ #if NET8_0_OR_GREATER
+                 if (writableMapped) this.EnterMappedWriter(recoveredAbandonedOwner);
+                 this.EnsureCoordination(allowCreate: !final, writing: true);
+                 if (writing) this.StartWriterPressure();
+                 recovering = _coordination?.BeginOpenRecovery() ?? false;
+                 mapped = _settings.SharedOneFile ? _settings.CoordinationSignals as SharedMemoryReaderTable : null;
+                 if (mapped != null && writableMapped)
+                 {
+                     _settings.SharedWriterTenure = mapped.WriterTenure;
+                     mapped.BeginOpenRecovery();
+                 }
+ #else
+                 SharedCoordinationFallback.RevokeIfPresent(_settings.Filename);
+ #endif
+ #if (DEBUG || TESTING) && NET8_0_OR_GREATER
+                 this.CoordinationStage?.Invoke("opening");
+ #endif
+                 opened = this.CreateEngine(recoveredAbandonedOwner);
+                 SharedOwnershipEvents.Core(this, opened, SharedOwnershipEvents.Opened);
+ #if (DEBUG || TESTING) && NET8_0_OR_GREATER
+                 this.CoordinationStage?.Invoke("opened");
+ #endif
+ #if NET8_0_OR_GREATER
+                 if (_coordination != null) _coordination.Opened(opened.ReadVersion, endStructural: recovering);
+                 else if (mapped != null && writableMapped)
+                 {
+                     opened.SyncSharedRecovery();
+                     mapped.Opened(opened.ReadVersion);
+                 }
+ #endif
+                 _engine = opened;
+                 this.ObserveHandleTimeout(opened.HandleTimeout);
+             }
+-            catch
++            catch (Exception error)
+             {
+                 // Opening is not complete until publication succeeds. Keep failed
+                 // engines out of connection state and preserve the original error.
++                this.EndConversionWait(error, final);
+ #if NET8_0_OR_GREATER
+                 try { if (writableMapped && _mappedWriterHeld) mapped?.Stopped(_settings.SharedWriterTenure); }
+                 catch (Exception) { /* Unavailable authority already refuses readers. */ }
+ #endif
+                 try { if (opened != null) this.CloseRetainedCore(opened, checkpoint: false); }
+                 catch (Exception) { /* Best effort after a failed open; no checkpoint. */ }
+ #if NET8_0_OR_GREATER
+                 try { if (recovering) _coordination.StructuralEnd(-1); }
+                 catch (Exception) { /* A damaged authority remains untrusted. */ }
+                 try { if (writableMapped) this.ExitMappedWriter(false); }
+                 catch (Exception) { /* Release runs in finally; retain the opening failure. */ }
+ #endif
+                 throw;
+             }
+ #if DEBUG || TESTING
+             this.EngineOpens++;
+ #endif
+             _recoveryReport = _engine.RecoveryReport ?? _recoveryReport;
+             _engine.RecoveryReport = _recoveryReport;
+         }
+ 
+         private void RetireCoordinatedReads()
+         {
+ #if NET8_0_OR_GREATER
+             if (_settings.SharedOneFile && System.Threading.Volatile.Read(ref _disposed) != 0) return;
+             lock (_snapshotGate)
+             {
+                 _readCacheDemand = 0;
+                 this.RetireCachedSnapshot();
+             }
+ #endif
+         }
+ 
+         private void DisposeCoordination()
+         {
+ #if NET8_0_OR_GREATER
+             lock (_snapshotGate)
+             {
+                 if (_coordination == null) return;
+                 _coordination.Dispose();
+                 _coordination = null;
+                 _settings.CoordinationSignals = null;
+             }
+             if (_owner.TryEnter(out _, scoped: this.CanScope))
+             {
+                 try { SharedCoordinationFallback.TryRetire(_settings.Filename); }
+                 finally { _owner.Exit(); }
+                 _owner.WaitForRelease();
+             }
+ #endif
+         }
+     }
+ }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Handles.cs b/LiteDB/Client/Shared/SharedEngine.Handles.cs
+index 7a817cf29..7bde95360 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Handles.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Handles.cs
+@@ -1,160 +1,161 @@
+ using System;
+ using System.Threading;
+ using LiteDB.Client.Shared;
+ using LiteDB.Engine;
+ 
+ namespace LiteDB
+ {
+     public partial class SharedEngine
+     {
+         private SharedHandleLease _handleLease;
+         private EngineSettings _retainedCoreSettings;
+         private long _handleTimeoutTicks = TimeSpan.TicksPerMinute;
+ 
+         // Safe observations only: never read a dirty header to bootstrap admission.
+         private TimeSpan SharedHandleTimeout
+         {
+             get
+             {
+ #if NET8_0_OR_GREATER
+                 var table = (_readers as SharedMemoryReaders)?.Table;
+                 if (table != null) return table.HandleTimeout;
+ #endif
+                 return TimeSpan.FromTicks(Interlocked.Read(ref _handleTimeoutTicks));
+             }
+         }
+ 
+         private void ObserveHandleTimeout(TimeSpan timeout)
+         {
+             Interlocked.Exchange(ref _handleTimeoutTicks, timeout.Ticks);
+ #if NET8_0_OR_GREATER
+             var table = (_readers as SharedMemoryReaders)?.Table;
+             if (table != null) table.HandleTimeout = timeout;
+ #endif
+         }
+ 
+         internal SharedHandleLease BeginHandle()
+         {
+             if (!NativeAdmission.IsFile(_settings))
+                 throw new NotSupportedException("Shared transaction handles require filename-backed storage without caller streams.");
+             TransactionHolderContext.Validate();
+             using var budget = new TransactionWaitBudget(SharedHandleTimeout);
+             return this.Call(() =>
+             {
+                 this.ThrowIfForeignLocalTransaction(writing: true);
+                 if (_transactionRunning && ReferenceEquals(_transactionThread, Thread.CurrentThread))
+                     throw LiteException.SameThreadTransaction();
+                 this.ThrowIfCallerRetainsOwnership();
+                 var identity = TransactionLease.Handle(new object());
+                 SharedLocalTransactionOwner.Lease local = null;
+                 SharedMutexPin pin = null;
+                 var held = false;
+                 try
+                 {
+                     local = (_localTransactions ?? _admission?.RegistryKey.HandleAdmissions)?.Enter(identity, SharedHandleTimeout);
+                     // Reuse only an idle tenure. A live legacy reader/transaction is
+                     // never converted into a handle's independent transaction.
+                     var retained = _pin;
+                     pin = retained?.IsIdle == true && this.TryEnterPin(retained) ? retained : this.StartPin();
+                     var timeout = _engine.HandleTimeout;
+                     this.ObserveHandleTimeout(timeout);
+                     TransactionWaitBudget.Clamp(timeout);
+                     var context = _engine.BeginHandleTransaction();
+                     pin.BindHandle(identity);
+                     pin.ToHold();
+                     held = true;
+                     return _handleLease = new SharedHandleLease(this, pin, identity, local, context);
+                 }
+                 catch
+                 {
+                     if (pin != null) this.CloseDatabase(pin, hold: held);
+                     local?.Dispose();
+                     throw;
+                 }
+             });
+         }
+ 
+         private EngineSettings RetainedCoreSettings()
+         {
+             var settings = _settings.Clone();
+             var weak = new WeakReference(this, true);
++            settings.ConversionWait = _conversionWait;
+             settings.AutoRebuildAllowed = () => (weak.Target as SharedEngine)?._readers.OldestVersion().HasValue == false;
+             if (_settings.ReadTransform != null)
+             {
+                 var transform = new WeakReference<Func<string, BsonValue, BsonValue>>(_settings.ReadTransform);
+                 settings.ReadTransform = (collection, value) => transform.TryGetTarget(out var callback)
+                     ? callback(collection, value) : throw new ObjectDisposedException(nameof(SharedEngine));
+             }
+ #if NET8_0_OR_GREATER
+             if (_readers is SharedMemoryReaders mapped)
+             {
+                 var table = mapped.Table;
+                 settings.SharedMaintenance = () => table.Maintain(settings);
+             }
+ #endif
+             return _retainedCoreSettings = settings;
+         }
+ 
+         private void ObserveRebuiltSettings()
+         {
+             // The core settings intentionally contain no strong facade callback.
+             // Rebuild mutates those settings even when rollback leaves a new file
+             // live; publish them before the outer maintenance scope rekeys it.
+             _settings.Password = _retainedCoreSettings.Password;
+             _settings.Collation = _retainedCoreSettings.Collation;
+         }
+ 
+         // Holder infrastructure must not keep an abandoned facade (and callback
+         // closures capturing its database) alive. Finalization schedules normal
+         // cleanup; resurrection tracking keeps the callback available until it drains.
+         private Func<bool> WeakPinWaiters()
+         {
+             var weak = new WeakReference(this, true);
+             return () => (weak.Target as SharedEngine)?.HasMutexWaiters() ?? false;
+         }
+ 
+         private Action<SharedMutexPin, bool> WeakPinClose()
+         {
+             var weak = new WeakReference(this, true);
+             return (pin, abandoned) => (weak.Target as SharedEngine)?.ClosePin(pin, abandoned);
+         }
+ 
+         // The pin's wait for main ends once this facade is disposed (phase 3). Weak as the
+         // other pin callbacks: a collected facade counts as disposed (its finalizer queued Dispose).
+         private Func<bool> WeakPinCancelled()
+         {
+             var weak = new WeakReference(this, true);
+             return () => (weak.Target as SharedEngine)?.IsDisposed() ?? true;
+         }
+ 
+         // One logical lease over the existing facade core/participant. The OS
+         // mutex stays on its holder; creator-thread death cannot abandon this lease.
+         internal sealed class SharedHandleLease : IDisposable
+         {
+             private readonly SharedEngine _shared;
+             private readonly SharedMutexPin _pin;
+             private readonly TransactionLease _identity;
+             private SharedLocalTransactionOwner.Lease _local;
+             private IDisposable _frame;
+             private int _depth;
+             private int _released;
+ #if NET8_0_OR_GREATER
+             private readonly long _tenure;
+ #endif
+             internal readonly TransactionContext Context;
+ 
+             internal SharedHandleLease(SharedEngine shared, SharedMutexPin pin, TransactionLease identity,
+                 SharedLocalTransactionOwner.Lease local, TransactionContext context)
+             {
+                 _shared = shared; _pin = pin; _identity = identity; _local = local; Context = context;
+ #if NET8_0_OR_GREATER
+                 _tenure = (shared._readers as SharedMemoryReaders)?.Table.WriterTenure ?? 0;
+ #endif
+             }
+ 
+             internal void Enter()
+             {
+                 _shared.ThrowIfTeardownReentry();
+                 _depth = _shared.AdmittedDepth();
+                 if (!_pin.TryEnter(_identity))
+                 {
+diff --git a/LiteDB/Client/Shared/SharedEngine.Linger.cs b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+index 5a31cf246..244bf7d82 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Linger.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+@@ -1,95 +1,100 @@
+ using System;
+ using LiteDB.Client.Shared;
+ using LiteDB.Engine;
+ using LiteDB.Utils;
+ 
+ namespace LiteDB
+ {
+     public partial class SharedEngine
+     {
+         // Caller owns main. Protected snapshots never bypass ordinary admission.
+         private LiteEngine TakeLingerSnapshot(bool abandoned)
+         {
+ #if NET8_0_OR_GREATER
+             if (this.CanScope && _settings.SharedOneFile && _settings.SharedLinger > 0)
+-                return (_readers as SharedMemoryReaders)?.Table.ProtectedSnapshot.Take(abandoned);
++            {
++                var snapshot = (_readers as SharedMemoryReaders)?.Table.ProtectedSnapshot.Take(abandoned);
++                // A connection that may scan an unmigrated file parked it. One that refuses such a file opens its own, which throws.
++                if (snapshot == null || snapshot.IndexesOrdered || !_settings.ReadOnly || _settings.LegacyIndexScan) return snapshot;
++                snapshot.Dispose();
++            }
+ #endif
+             return null;
+         }
+ 
+         private LiteEngine ParkLingerSnapshot(LiteEngine snapshot)
+         {
+ #if NET8_0_OR_GREATER
+             if (this.CanScope && _settings.SharedOneFile && _settings.SharedLinger > 0 && snapshot.CanRetainSharedSnapshot)
+             {
+                 (_readers as SharedMemoryReaders).Table.ProtectedSnapshot.Park(snapshot);
+                 return null;
+             }
+ #endif
+             return snapshot;
+         }
+ 
+         /// <summary>
+         /// The idle checkpoint (linger design v2.1 section 3.2, rule of the orchestrator's decision
+         /// after review r-linger-onp5): the last connection of a process, when it is writable and the
+         /// WAL has content, completes the data file before its participant may go idle, whether or
+         /// not this process committed, unless another process that may write is attached and in use.
+         /// Runs on the disposing thread before the connection is marked disposed, inside the writer
+         /// tenure this connection holds and can enter without waiting. A connection whose tenure has
+         /// ended (a read-only or idle peer asked for main, for a read) or that never took one makes
+         /// ONE attempt to take it again, bounded by <see cref="IdleReacquireBound"/>. Anything else,
+         /// and an attempt that does not get main within the bound, means "not done": Dispose
+         /// continues as without linger and the close reports the lapse. Never throws.
+         /// </summary>
+         private void IdleCheckpoint()
+         {
+ #if NET8_0_OR_GREATER
+             // Shared linger off: nothing of this step exists.
+             if (_settings.SharedLinger <= 0) return;
+             var table = (_readers as SharedMemoryReaders)?.Table;
+             if (table == null) return;
+             // A read-only connection never writes, so it is never made to; it leaves the decision of
+             // the participant's last writable connection, which the close reports, as it is.
+             if (!this.UsesMappedTenure) { IdleStage("skip:not-due"); return; }
+             // The close that follows reports this decision if it leaves WAL content.
+             table.IdleDecision = null;
+             try
+             {
+                 // The participant's last writable connection (read-only connections of this process may
+                 // remain: the step uses this connection's own tenure and core, never theirs).
+                 if (!table.LastWritableFacade) { IdleStage("skip:not-due"); return; }
+                 // A result of this process is still open: the step is not attempted, and the close
+                 // that ends with that result says so if it leaves WAL content.
+                 if (table.HasReaders)
+                 {
+                     table.IdleDecision = SharedIdleSkip.NotAttempted;
+                     IdleStage("skip:not-due");
+                     return;
+                 }
+                 // From here on this process is leaving: another writable leaver does not count it in use.
+                 table.PublishLeaving();
+                 // WAL truncation's one definition of empty: an emptied encrypted log keeps its preamble.
+                 if (_settings.SharedLogIsEmpty()) { IdleStage("skip:log-empty"); return; }
+                 // Not from inside one of this connection's own calls or callbacks.
+                 if (this.AdmittedDepth() != 0)
+                 {
+                     table.IdleDecision = SharedIdleSkip.Reentrant;
+                     IdleStage("skip:reentrant");
+                     return;
+                 }
+                 // Another attached process in use that may write is the later writable leaver: the
+                 // duty is its own. Peers that are all idle (or draining), leaving, or in use with
+                 // read-only access only do not prevent the step: this is the last writable leaver.
+                 // The checkpoint backfills and syncs everything no reader lease of any process still
+                 // needs, and empties the WAL where truncation is allowed. Idle peers leave at their
+                 // next tick because the content words moved; whoever detaches last empties the WAL.
+                 if (table.HasPeerInUse())
+                 {
+                     Reachability.Sometimes("refusal:linger-idle-checkpoint-peer");
+                     table.IdleDecision = SharedIdleSkip.PeerAttached;
+                     IdleStage("skip:peer");
+                     return;
+                 }
+                 // Q2 (owner decision 2026-12-17): a connection that opted out of durable commits, of a
+                 // participant that made such commits, defers the checkpoint of a small WAL to the
+                 // participant's drain. Its tenure ends with a synced, published WAL (Q1), the participant
+diff --git a/LiteDB/Client/Shared/SharedEngine.Query.cs b/LiteDB/Client/Shared/SharedEngine.Query.cs
+index 9d6907c6e..9e4c7129b 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Query.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Query.cs
+@@ -61,336 +61,338 @@ namespace LiteDB
+                 bool needsEngine;
+                 lock (_useLock)
+                 {
+                     try { this.AdmitLocked(); }
+                     catch { _owner.Exit(); throw; }
+                     needsEngine = !_transactionRunning && _engine == null;
+ #if DEBUG || TESTING
+                     if (!needsEngine) this.BeforeCountingUser?.Invoke();
+ #endif
+                     if (!needsEngine) _databaseUsers++;
+                 }
+                 if (needsEngine)
+                 {
+                     var readOnly = this.TakeLingerSnapshot(recoveredAbandonedOwner) ?? this.TryOpenSnapshot(recoveredAbandonedOwner);
+                     if (readOnly != null) return this.QuerySnapshot(collection, query, readOnly);
+                     // The file needs a writable open first (creation, upgrade, index
+                     // migration, format promotion, auto-rebuild): proceed as before.
+                     lock (_useLock)
+                     {
+                         try
+                         {
+                             this.EnterMappedWriter(recoveredAbandonedOwner);
+                             this.OpenEngine(recoveredAbandonedOwner, writing: true);
+                         }
+                         catch { this.ExitMappedWriter(false); _owner.Exit(); throw; }
+                         _databaseUsers++;
+                     }
+                 }
+                 use = null;
+             }
+             else use = this.OpenDatabase(writing: !reads);
+ 
+             // Write queries and explicit transactions retain their writer ownership.
+             if (_transactionRunning || !reads)
+             {
+                 return this.QueryUnderMutex(collection, query, use);
+             }
+ 
+             LiteEngine snapshot = null;
+             IDisposable lease = null;
+             var closeDatabase = true;
+             try
+             {
+                 // A direct owner must establish protection before executing the query: a
+                 // reader cannot escape its thread if registration subsequently fails.
+                 if (_owner.OwnsDirectly || _settings.SharedOneFile)
+                 {
+                     lease = this.TryRegisterLease();
+                     if (lease == null)
+                     {
+                         closeDatabase = false;
+                         this.CloseDatabase(use);
+                         return this.QueryCore(collection, query);
+                     }
+                 }
+ 
+                 // A user callback can be stateful. Speculative buffering followed
+                 // by snapshot replay would execute it twice for the discarded
+                 // prefix, so transformed queries always take the one-pass path.
+                 if (_settings.ReadTransform == null)
+                 {
+                     var buffered = this.TryBufferResult(collection, query);
+                     if (buffered != null)
+                     {
+                         this.ProbeLeases(_engine.ReadVersion);
+                         return buffered;
+                     }
+                 }
+ 
+                 // Replay and registration are ordered with commits/checkpoints by
+                 // the mutex. This engine's index never changes for the query lifetime.
+                 lease = lease ?? this.TryRegisterLease();
+                 if (lease == null)
+                 {
+                     // No lease can protect a snapshot (for example, a read-only
+                     // directory). Stream under the mutex, as before v13.
+                     closeDatabase = false;
+                     return this.QueryUnderMutex(collection, query, use);
+                 }
+                 var settings = _settings.Clone();
++                // The snapshot is read-only, but the connection's own answer to a legacy file stands.
++                settings.LegacyIndexScan = _settings.LegacyIndexScan;
+                 settings.ReadOnly = true;
+                 settings.Upgrade = false;
+                 settings.AutoRebuild = false;
+                 settings.SharedReadSnapshot = true;
+                 settings.CoordinationSignals = null;
+                 snapshot = new LiteEngine(settings);
+                 var reader = snapshot.Query(collection, query);
+                 var ownedSnapshot = snapshot;
+                 var ownedLease = lease;
+                 var owner = this.AddLocalReader();
+                 var result = new SharedDataReader(reader, () =>
+                 {
+                     try { ownedSnapshot.Dispose(); }
+                     finally
+                     {
+                         try { ownedLease.Dispose(); }
+-                        finally { this.RemoveLocalReader(owner); }
++                        finally { this.RemoveLocalReader(owner, ownedSnapshot); }
+                     }
+                 }, ownsResources: true, leaseFiles: (_readers as SharedReaderRegistry)?.LeaseFiles);
+                 // The escaping result now owns disposal; a lease finalizer must
+                 // not unregister it before the cursor releases its pages.
+                 GC.SuppressFinalize(ownedLease);
+                 snapshot = null;
+                 lease = null;
+                 return result;
+             }
+             finally
+             {
+                 try { snapshot?.Dispose(); }
+                 finally
+                 {
+                     try { lease?.Dispose(); }
+                     finally { if (closeDatabase) this.CloseDatabase(use); }
+                 }
+             }
+         }
+ 
+         /// <summary>
+         /// Stream from this process' engine while retaining the mutex (or the
+         /// caller's pin) until the reader is disposed. The caller has opened the database.
+         /// </summary>
+         private IBsonDataReader QueryUnderMutex(string collection, Query query, SharedMutexPin use)
+         {
+             try
+             {
+                 var reader = _engine.Query(collection, query);
+                 use?.ToHold();
+                 // Any thread may dispose the reader and so end its mutex ownership.
+                 var generation = use == null ? _owner.Generation : -1;
+                 return this.RetainingReader(reader, () => this.CloseDatabase(use, hold: true, generation), use, generation);
+             }
+             catch
+             {
+                 try { this.ReconcileTransaction(); }
+                 finally { this.CloseDatabase(use); }
+                 throw;
+             }
+         }
+ 
+         private IDisposable TryRegisterLease() => this.TryRegisterLease(_engine.ReadVersion);
+ 
+         private IDisposable TryRegisterLease(int version)
+         {
+             try
+             {
+                 var lease = _readers.Register(version);
+                 _leaseState = LEASES_AVAILABLE;
+                 return lease;
+             }
+             catch (Exception ex) when (!(ex is SharedGenerationCapacityException) && (ex is IOException || ex is UnauthorizedAccessException))
+             {
+                 _leaseState = LEASES_UNAVAILABLE;
+                 return null;
+             }
+         }
+ 
+         /// <summary>
+         /// A connection's first pure reads may never need a lease (small results). Register
+         /// and drop one once, under the mutex and at this snapshot's own version, to learn
+         /// whether later reads may use a scoped ownership.
+         /// </summary>
+         private void ProbeLeases(int version)
+         {
+             if (_leaseState != LEASES_UNKNOWN) return;
+             try
+             {
+                 _readers.Probe(version);
+                 _leaseState = LEASES_AVAILABLE;
+             }
+             catch (Exception ex) when (!(ex is SharedGenerationCapacityException) && (ex is IOException || ex is UnauthorizedAccessException))
+             {
+                 _leaseState = LEASES_UNAVAILABLE;
+             }
+         }
+ 
+         /// <summary>
+         /// A pure read while no engine of this connection is open. It runs on a read-only
+         /// snapshot engine opened under the mutex, the same configuration a leased reader
+         /// always used (private sort space, never writes or deletes the WAL). A result
+         /// within the buffer budget completes under the mutex. A larger one registers a
+         /// lease for exactly this engine's read version before the mutex is released and
+         /// continues the same reader, so the query is not executed a second time.
+         /// The caller owns one mutex recursion, which this method releases or hands over.
+         /// </summary>
+         private IBsonDataReader QuerySnapshot(string collection, Query query, LiteEngine snapshot, SharedMutexPin use = null)
+         {
+ #if NET8_0_OR_GREATER
+             var coordinated = this.TryInstallCoordinated(collection, query, snapshot, use);
+             if (coordinated != null) return coordinated;
+ #endif
+             IBsonDataReader reader = null;
+             IDisposable lease = null;
+             var release = true;
+             try
+             {
+                 if (_owner.OwnsDirectly || _settings.SharedOneFile)
+                 {
+                     lease = this.TryRegisterLease(snapshot.ReadVersion);
+                     if (lease == null)
+                     {
+                         snapshot.Dispose();
+                         snapshot = null;
+                         release = false;
+                         if (use != null) return this.QueryUnderMutex(collection, query, use);
+                         this.ReleaseSnapshotUse(use);
+                         // Nothing has executed. Retry through the holder so an unleased
+                         // streaming reader can still be disposed on any thread.
+                         return this.QueryCore(collection, query);
+                     }
+                 }
+                 reader = snapshot.Query(collection, query);
+ 
+                 List<BsonValue> prefix = null;
+                 // A stateful user callback must not see a discarded prefix; with one the
+                 // snapshot streams in one pass, as before.
+                 if (_settings.ReadTransform == null)
+                 {
+                     var buffered = TryBuffer(reader, out prefix);
+                     if (buffered != null)
+                     {
+                         this.ProbeLeases(snapshot.ReadVersion);
+                         snapshot = this.ParkLingerSnapshot(snapshot);
+                         return buffered;
+                     }
+                 }
+                 IBsonDataReader continued = prefix == null ? reader : new PrefixedDataReader(prefix, reader);
+ 
+                 lease = lease ?? this.TryRegisterLease(snapshot.ReadVersion);
+                 if (lease == null)
+                 {
+                     // No lease can protect the snapshot (for example, a read-only
+                     // directory). Stream under the mutex, as before v13.
+                     var generation = _owner.Generation;
+                     var locked = snapshot;
+                     lock (_useLock) _mutexSnapshots.Add(locked);
+                     SharedOwnershipEvents.Core(this, locked, SharedOwnershipEvents.Opened);
+                     snapshot = null;
+                     reader = null;
+                     release = false;
+                     return this.RetainingReader(continued, () =>
+                     {
+                         try { this.CloseMutexSnapshot(locked); }
+                         finally { _owner.Exit(generation); }
+                     }, null, generation);
+                 }
+ 
+                 var ownedSnapshot = snapshot;
+                 var ownedLease = lease;
+                 var owner = this.AddLocalReader();
+                 var result = new SharedDataReader(continued, () =>
+                 {
+                     try { ownedSnapshot.Dispose(); }
+                     finally
+                     {
+                         try { ownedLease.Dispose(); }
+-                        finally { this.RemoveLocalReader(owner); }
++                        finally { this.RemoveLocalReader(owner, ownedSnapshot); }
+                     }
+                 }, ownsResources: true, leaseFiles: (_readers as SharedReaderRegistry)?.LeaseFiles);
+                 // The escaping result now owns disposal; a lease finalizer must
+                 // not unregister it before the cursor releases its pages.
+                 GC.SuppressFinalize(ownedLease);
+                 snapshot = null;
+                 lease = null;
+                 reader = null;
+                 return result;
+             }
+             finally
+             {
+                 try { reader?.Dispose(); }
+                 finally
+                 {
+                     try { snapshot?.Dispose(); }
+                     finally
+                     {
+                         try { lease?.Dispose(); }
+                         finally
+                         {
+                             if (release)
+                             {
+                                 this.ForgetEndedTransactionThread();
+                                 this.ReleaseSnapshotUse(use);
+                             }
+                         }
+                     }
+                 }
+             }
+         }
+ 
+         /// <summary>
+         /// Open the read-only snapshot engine for a pure read, or return null when this
+         /// file needs the writable operation engine first: a read-only open that fails
+         /// (missing or empty file, pending upgrade, index migration or format promotion)
+         /// wrote nothing, and an invalid-state header must reach AutoRebuild.
+         /// </summary>
+         private LiteEngine TryOpenSnapshot(bool recoveredAbandonedOwner)
+         {
+             LiteEngine snapshot;
+             try
+             {
+                 RebuildRecovery.EnsureAvailable(_settings);
+ #if NET8_0_OR_GREATER
+                 this.EnsureReadCoordination();
+ #endif
+                 this.AtOwnershipStage("before-snapshot-open");
+                 snapshot = this.CreateEngine(recoveredAbandonedOwner, this.SnapshotSettings());
+             }
+             catch (Exception ex) when (!(ex is OutOfMemoryException))
+             {
+                 return null;
+             }
+             if (_settings.AutoRebuild && snapshot.InvalidDatafileState)
+             {
+                 snapshot.Dispose();
+                 return null;
+             }
+ #if DEBUG || TESTING
+             this.SnapshotOpens++;
+ #endif
+ #if NET8_0_OR_GREATER
+             _coordination?.Opened(snapshot.ReadVersion);
+ #endif
+             _recoveryReport = snapshot.RecoveryReport ?? _recoveryReport;
+             snapshot.RecoveryReport = _recoveryReport;
+             return snapshot;
+         }
+ 
+         private EngineSettings SnapshotSettings()
+         {
+             var settings = _settings.Clone();
+             // A writable connection migrates legacy index ordering on its writable open;
+             // only a read-only connection may choose to scan instead.
+             settings.LegacyIndexScan = _settings.ReadOnly && _settings.LegacyIndexScan;
+             settings.ReadOnly = true;
+             settings.Upgrade = false;
+             settings.AutoRebuild = false;
+             settings.SharedReadSnapshot = true;
+diff --git a/LiteDB/Client/Shared/SharedEngine.Readers.cs b/LiteDB/Client/Shared/SharedEngine.Readers.cs
+index 1371c0a77..bac028a99 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Readers.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Readers.cs
+@@ -1,151 +1,151 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.IO;
+ using System.Threading;
+ using LiteDB.Client.Shared;
+ 
+ namespace LiteDB
+ {
+     public partial class SharedEngine
+     {
+         private volatile bool _releaseNativeAfterPin;
+ 
+         private void DeferNativeRelease()
+         {
+             _releaseNativeAfterPin = true;
+             _handles?.Dispose();
+         }
+ 
+         // Leased streaming readers of this instance, per creating thread.
+         private readonly Dictionary<Thread, int> _localReaders = new Dictionary<Thread, int>();
+         // Holder of the mutex for the thread iterating a leased reader; null when none.
+         private volatile SharedMutexPin _pin;
+         // Time the last pin took to close its engine; ending the next pin costs as much.
+         private TimeSpan _lastPinClose;
+ 
+ #if DEBUG || TESTING
+         internal TimeSpan PinIdleLimit { get; set; } = SharedMutexPin.IdleLimit;
+ 
+         internal TimeSpan PinHoldLimit { get; set; } = SharedMutexPin.HoldLimit;
+ 
+         internal SharedMutexPin Pin => _pin;
+ #else
+         private TimeSpan PinIdleLimit => SharedMutexPin.IdleLimit;
+ 
+         private TimeSpan PinHoldLimit => SharedMutexPin.HoldLimit;
+ #endif
+ 
+         private Thread AddLocalReader()
+         {
+             var thread = Thread.CurrentThread;
+             lock (_localReaders)
+             {
+                 _localReaders.TryGetValue(thread, out var count);
+                 _localReaders[thread] = count + 1;
+             }
+             return thread;
+         }
+ 
+-        private void RemoveLocalReader(Thread owner)
++        private void RemoveLocalReader(Thread owner, Engine.LiteEngine snapshot)
+         {
+             lock (_localReaders)
+             {
+                 if (--_localReaders[owner] > 0) return;
+                 _localReaders.Remove(owner);
+             }
+ 
+             // Any thread may dispose the owner's last reader and so end its pin.
+             var pin = _pin;
+             if (!this.UsesMappedTenure && pin != null && ReferenceEquals(pin.Owner, owner))
+             {
+                 pin.RequestRelease(force: false);
+                 if (!pin.CanWaitFrom(Thread.CurrentThread))
+                 {
+                     this.NoteReaderCleanup("pin-left-to-holder");
+                     return;
+                 }
+                 pin.WaitReleased();
+                 this.NoteReaderCleanup("pin-released");
+             }
+-            this.CheckpointAfterLastReader();
++            this.CheckpointAfterLastReader(snapshot);
+         }
+ 
+         private bool HasLocalReaders(Thread thread)
+         {
+             lock (_localReaders) return _localReaders.ContainsKey(thread);
+         }
+ 
+         /// <summary>
+         /// Run a write while owning the mutex. A write issued by a thread that is
+         /// still iterating one of this instance's leased readers pins the engine:
+         /// a holder thread keeps the mutex between that thread's calls, as the
+         /// pre-v13 reader did. Otherwise every such write would reopen and replay
+         /// a WAL that the open reader keeps growing, which is quadratic in the loop.
+         /// </summary>
+         private T WriteDatabase<T>(Func<T> write, bool scoped = false) => this.Call(() =>
+         {
+             this.ThrowIfForeignLocalTransaction(writing: true);
+             var pin = _pin;
+             var use = this.TryEnterPin(pin) ? pin
+                 : this.CanPin() ? this.StartPin()
+                 : this.OpenDatabase(scoped && this.CanScope, writing: true);
+             try
+             {
+                 // Reused pins still validate the live authority before every
+                 // write, just like OpenDatabase's ordinary ownership path.
+                 if (_mappedWriterHeld) this.EnterMappedWriter();
+                 this.StartWriterPressure();
+                 var result = write();
+                 if (!_engine.HasActiveTransaction) this.ObserveHandleTimeout(_engine.HandleTimeout);
+                 return result;
+             }
+             finally
+             {
+                 try { this.ReconcileTransaction(); }
+                 finally { this.CloseDatabase(use); }
+             }
+         });
+ 
+         // Every use of an existing pin is a new facade admission. Taking the
+         // operation first keeps close from racing this check; refusal returns it.
+         private bool TryEnterPin(SharedMutexPin pin)
+         {
+             if (pin == null || !pin.TryEnter()) return false;
+             try
+             {
+                 lock (_useLock) this.AdmitLocked();
+                 return true;
+             }
+             catch { this.CloseDatabase(pin); throw; }
+         }
+ 
+         /// <summary>
+         /// A thread iterating a leased reader pins; an ending pin of its own is
+         /// replaced directly. A holder cannot acquire a mutex this thread owns.
+         /// </summary>
+         private bool CanPin() =>
+             !_transactionRunning && (this.UsesMappedTenure || this.HasLocalReaders(Thread.CurrentThread)) && !_owner.IsOwnedByCurrentThread;
+ 
+         /// <summary>
+         /// Acquire the mutex on a holder thread and open the engine for this thread.
+         /// Returns the pin with the calling operation entered.
+         /// </summary>
+         private SharedMutexPin StartPin()
+         {
+             this.ThrowIfForeignLocalTransaction();
+             this.ThrowIfCallerRetainsOwnership();
+             this.RetireCoordinatedReads();
+             var other = _pin;
+             if (other != null) other.RequestRelease(force: false);
+ 
+             // A pin that ended for a waiting thread of this instance must not be replaced
+             // ahead of it: let the waiters take the mutex first. This cannot deadlock. A
+             // pin starts only where CanPin holds, so this thread does not own the
+             // connection's mutex ownership; a pin it could not enter has stopped accepting,
+             // which it does only without operations in flight, so this thread is not
+             // inside one of its operations either. Nothing a waiter needs is held here.
+             this.WaitForMutexWaiters();
+             // From the writer request until the pin is published or given back, this thread holds
+             // participant references; Dispose ends the wait and waits for it.
+             using (this.EnterAcquiring()) return this.AcquireAndPublishPin();
+@@ -219,217 +219,230 @@ namespace LiteDB
+                     try { _readers.Dispose(); }
+                     finally
+                     {
+                         try { this.DisposeCoordination(); }
+                         finally { _admission?.Dispose(); }
+                     }
+                 }
+             }
+         }
+ 
+         private void ClosePinEngine(SharedMutexPin pin, bool abandoned)
+         {
+             if (abandoned) _handleLease?.Dispose();
+             if (ReferenceEquals(_pin, pin)) _pin = null;
+             this.NoteEndingPin(pin);
+             if (!pin.Counted) return;
+ 
+             try
+             {
+                 if (abandoned) _databaseUsers = 0;
+                 else _databaseUsers--;
+ 
+                 if (_databaseUsers == 0 && (abandoned || !_transactionRunning) && _engine != null)
+                 {
+                     var engine = _engine;
+                     _engine = null;
+                     var close = Stopwatch.StartNew();
+                     // Q1: an ordinary end of the tenure repairs a fence only its opted-out commits set.
+                     // Dispose forces the end of a live owner's pin and is ordinary too; a dead owner,
+                     // a failed completion or a failed Rebuild (each forces it first) leaves the fence
+                     // to protected recovery. A stopped core never repairs (LiteEngine.Close checks).
+                     var repair = !abandoned || (Volatile.Read(ref _disposed) != 0 && pin.Owner?.IsAlive == true);
+ #if (DEBUG || TESTING) && NET8_0_OR_GREATER
+                     var previous = SharedMemoryReaderTable.PublicationStage;
+                     SharedMemoryReaderTable.PublicationStage = HandoffPublication;
+ #endif
+                     try
+                     {
+                         try { this.AtOwnershipStage("tenure-handoff"); }
+                         // Mapped handoff leaves committed WAL authoritative. Close storage
+                         // and publish its fence before WRITE/main release; final-reference
+                         // cleanup retains the separately protected checkpoint.
+                         // The tenure's writer turn ends with its core, as in CloseDatabase: a request
+                         // left published would make readers of every process yield, and sleep, to a
+                         // writer that is gone until the advisory request expires (f-linger-nd).
+                         finally
+                         {
+                             try { this.CloseRetainedCore(engine, checkpoint: !abandoned && !this.UsesMappedTenure, repair: repair); }
+                             finally { this.EndWriterPressure(); }
+                         }
+                     }
+                     finally
+                     {
+ #if (DEBUG || TESTING) && NET8_0_OR_GREATER
+                         SharedMemoryReaderTable.PublicationStage = previous;
+ #endif
+                     }
+                     _lastPinClose = close.Elapsed;
+                 }
+             }
+             finally
+             {
+                 if (abandoned)
+                 {
+                     // A forced end of a live owner's pin is terminal in either
+                     // Shared mode. Only a dead legacy owner retains its diagnostic
+                     // marker; its foreign-facade refusal lease still ends here.
+                     if (_localTransactions != null || _transactionThread?.IsAlive != false)
+                         this.EndTransaction(releaseHold: false);
+                     else this.ReleaseTransactionLease();
+                 }
+             }
+         }
+ 
+         /// <summary>
+         /// Writes made while readers were leased leave a WAL that only a full
+         /// checkpoint can remove. Once the last reader anywhere is gone, close an
+         /// engine here so the data file alone is again the whole database, as it
+         /// was after the pre-v13 reader closed its engine. Best effort: it never
+         /// waits for another owner of the mutex, whose own close checkpoints.
++        /// Beside a <paramref name="snapshot"/> of a log of 5.x there were no such writes: the first one
++        /// converts the file, which waits for the reader. Closing an engine here would do the same, for a
++        /// caller that only read, and its refusal would reach that caller after the last row. Only a torn log
++        /// has no page to wait for: what a writer adds beside its reader stays in the log until the final
++        /// close, or the next automatic checkpoint.
+         /// </summary>
+-        private void CheckpointAfterLastReader()
++        private void CheckpointAfterLastReader(Engine.LiteEngine snapshot)
+         {
+-            if (_settings.ReadOnly || !LogHasContent(_settings.Filename))
++            if (snapshot.ReadsLegacyLog)
++            {
++                this.NoteReaderCleanup("legacy-log");
++                return;
++            }
++            if (_settings.ReadOnly || !this.LogHasContent())
+             {
+                 this.NoteReaderCleanup(_settings.ReadOnly ? "read-only" : "no-log-content");
+                 return;
+             }
+             if (!this.TryEnterForCleanup(out var abandoned))
+             {
+                 this.NoteReaderCleanup("try-enter-failed");
+                 return;
+             }
+             if (abandoned)
+             {
+                 this.NoteReaderCleanup("abandoned-owner");
+                 // Leave abandoned-owner recovery to the next ordinary open.
+                 _owner.Exit();
+                 return;
+             }
+ 
+             var depth = this.AdmittedDepth();
+             try
+             {
+                 lock (_useLock)
+                 {
+                     // A disposed connection's final close does this cleanup itself.
+                     if (Volatile.Read(ref _disposed) != 0)
+                     {
+                         this.NoteReaderCleanup("disposed");
+                         return;
+                     }
+                     this.AdmitLocked();
+                 }
+                 if (_engine != null || _transactionRunning || _readers.OldestVersion().HasValue)
+                 {
+                     this.NoteReaderCleanup(_engine != null ? "engine-live" : _transactionRunning ? "transaction-running" : "live-versions");
+                     return;
+                 }
+                 using (this.OwnershipFrame(this.CallRetains)) this.CloseFinally();
+-                this.NoteReaderCleanup(LogHasContent(_settings.Filename) ? "closed-log-left" : "truncated");
++                this.NoteReaderCleanup(this.LogHasContent() ? "closed-log-left" : "truncated");
+             }
+             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+             {
+                 this.NoteReaderCleanup("io: " + ex.GetType().Name + ": " + ex.Message);
+                 // Reader disposal must not fail because the environment refused this
+                 // cleanup. The WAL remains authoritative and the next open recovers
+                 // and checkpoints it. Database errors, such as a damaged WAL, surface.
+             }
+             finally
+             {
+                 this.EndAdmissions(depth);
+                 _owner.Exit();
+             }
+         }
+ 
+         /// <summary>How long a final close waits for another connection's use of the mutex.</summary>
+         internal static readonly TimeSpan DisposeCheckpointWait = TimeSpan.FromSeconds(2);
+ 
+         /// <summary>
+         /// The connection's final close: checkpoint what its operations left below the
+         /// close threshold. The current owner of the mutex may be a read-only connection,
+         /// which never checkpoints, so wait for it instead of leaving the WAL to it. The
+         /// wait is bounded: this thread may itself keep that owner busy (another
+         /// connection's operation on the same thread). A WAL another close removed ends it.
+         /// </summary>
+         private void CheckpointOnDispose()
+         {
+             // Mapped final checkpoint belongs to the last table reference under
+             // exclusive DMS. A facade's cleanup must not reopen and bless a core
+             // whose holder just failed its close and left an uncertain fence.
+             if (_settings.SharedOneFile) return;
+-            if (_settings.ReadOnly || !LogHasContent(_settings.Filename)) return;
++            if (_settings.ReadOnly || !this.LogHasContent()) return;
+             if (!this.TryEnterForDispose(out var abandoned)) return;
+             try
+             {
+                 if (abandoned || _engine != null || _transactionRunning) return;
+                 using (this.OwnershipFrame(this.CallRetains)) this.CloseFinally();
+             }
+             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is LiteException)
+             {
+                 // Dispose must not fail because of this cleanup, including a database the
+                 // open refuses (an incomplete rebuild, damage): the WAL remains authoritative
+                 // and the next open reports the same condition. A close checkpoint's own
+                 // errors were never raised by Dispose either.
+             }
+             finally
+             {
+                 _owner.Exit();
+             }
+         }
+ 
+         private bool TryEnterForDispose(out bool abandoned)
+         {
+             var waited = Stopwatch.StartNew();
+             while (true)
+             {
+                 if (this.TryEnterForCleanup(out abandoned)) return true;
+-                if (waited.Elapsed >= DisposeCheckpointWait || !LogHasContent(_settings.Filename)) return false;
++                // An open BeginTrans of this thread cannot end while it waits; that connection's close checkpoints.
++                if (SharedTransactionOwnership.IsHeldByOther(_mutexName, this, Thread.CurrentThread)) return false;
++                if (waited.Elapsed >= DisposeCheckpointWait || !this.LogHasContent()) return false;
+                 Thread.Sleep(10);
+             }
+         }
+ 
+         /// <summary>
+         /// Best-effort cleanup takes the mutex like an operation, but when exclusion cannot be
+         /// established (an unusable Unix lock file) it skips the checkpoint instead of failing
+         /// reader or connection disposal. A failed acquisition holds neither the named mutex
+         /// nor the lock file: the turnstile gives the mutex back before the error propagates.
+         /// </summary>
+         private bool TryEnterForCleanup(out bool abandoned)
+         {
+             try { return _owner.TryEnter(out abandoned, scoped: this.CanScope); }
+             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is PlatformNotSupportedException)
+             {
+                 abandoned = false;
+                 return false;
+             }
+         }
+ 
+         /// <summary>Open an engine only to close it with its checkpoint. The caller owns the mutex.</summary>
+         private void CloseFinally()
+         {
+             this.OpenEngine(false, final: true, writing: true);
+             var engine = _engine;
+             _engine = null;
+             var errors = this.CloseRetainedCore(engine, final: true);
+             this.NoteFinalCloseErrors(errors);
+         }
+ 
+-        private static bool LogHasContent(string filename)
++        private bool LogHasContent()
+         {
+             SharedCoordinationDiagnostics.Operation();
+-            var log = new FileInfo(FileHelper.GetLogFile(filename));
+-            return log.Exists && log.Length > 0;
++            try { return !_settings.SharedLogIsEmpty(); }
++            // Not a log of this database, or not readable now: the open that needs it says why.
++            catch (Exception ex) when (ex is LiteException || ex is IOException || ex is UnauthorizedAccessException) { return true; }
+         }
+     }
+ }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Transactions.cs b/LiteDB/Client/Shared/SharedEngine.Transactions.cs
+index d7f36227d..0628ebc82 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Transactions.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Transactions.cs
+@@ -127,166 +127,169 @@ namespace LiteDB
+                 {
+                     if (!commit && Volatile.Read(ref _disposed) != 0) return false;
+                     this.AdmitLocked();
+                 }
+                 RejectAbandonedTransaction();
+                 // The core may already have discarded the transaction: an implicit abort,
+                 // or a stopped core, also one a read on another thread stopped, which
+                 // leaves the transaction to this owner. End it here first. Rolling it
+                 // back rolls back nothing. A commit of work a stopped core discarded
+                 // throws that stop's failure, whoever ended the facade transaction and
+                 // whenever: "my writes are gone" never reads as "nothing to commit".
+                 this.ReconcileTransaction();
+                 if (ReportLost(this.TakeLostTransaction(), commit)) return false;
+                 if (!_transactionRunning || _engine == null) return false;
+                 // Read the core once: a retained result released on another thread can
+                 // reconcile after the inner completion and close it (_engine = null).
+                 var engine = _engine;
+                 if (engine == null) return false;
+                 try
+                 {
+                     this.AtOwnershipStage(commit ? "before-commit" : "before-rollback");
+                     var result = commit ? engine.Commit() : engine.Rollback();
+                     this.ObserveHandleTimeout(engine.HandleTimeout);
+                     return result;
+                 }
+                 catch
+                 {
+                     failed = true;
+                     // A failed completion may leave an inner transaction alive.
+                     // It must be rolled back by close before this tenure is reused.
+                     pin?.RequestRelease(force: true);
+                     throw;
+                 }
+                 finally
+                 {
+                     this.EndTransaction(releaseHold: true);
+                     // This completion reports its own failure.
+                     this.TakeLostTransaction();
+                 }
+             }
+             finally
+             {
+                 if (pinned)
+                 {
+                     this.CloseDatabase(pin);
+                     if (failed && pin.CanWaitFrom(Thread.CurrentThread)) pin.WaitReleased();
+                 }
+                 else _owner.Exit();
+             }
+         }
+ 
+         private void RejectAbandonedTransaction()
+         {
+             // Called only while owning the named mutex. A live explicit owner
+             // retains a recursion, so acquisition on another thread proves that
+             // ownership was abandoned, even if another instance consumed the signal.
+             if (!_transactionRunning || ReferenceEquals(_transactionThread, Thread.CurrentThread)) return;
+             this.EndTransaction(releaseHold: false);
+             _databaseUsers = 0;
+             var orphan = _engine;
+             _engine = null;
+             // The mutex was free since the owner exited, so another process may have
+             // committed or checkpointed. This engine's WAL index and cache can be stale:
+             // release it without the close checkpoint; the next open recovers the WAL.
+             if (orphan != null) this.CloseRetainedCore(orphan, checkpoint: false);
+             _handles?.CloseIdle();
+             Reachability.Sometimes("refusal:shared-abandoned-transaction");
+             throw new LiteException(0, "The explicit transaction owner thread exited. Its uncommitted work was discarded; begin a new transaction on one thread.");
+         }
+ 
+         private static LiteException ForeignTransactionCompletion() =>
+             new LiteException(0, "Complete the explicit transaction on the same thread that called BeginTrans; do not await inside it.");
+ 
+         private void ThrowIfForeignLocalTransaction(bool writing = false)
+         {
+             if (writing)
+                 SharedTransactionOwnership.EnsureWriteAllowed(_mutexName, this, Thread.CurrentThread);
+             if (_localTransactions?.IsHeldByOther(this, Thread.CurrentThread) == true)
+             {
+                 if (writing) throw LiteException.SameThreadTransaction();
+-                throw new InvalidOperationException(
+-                    "Another connection (mapped Shared facade) owns the writable transaction on this thread. " +
+-                    "Complete it before using this facade on the same thread.");
++                throw ForeignLocalTransaction();
+             }
+         }
+ 
++        private static InvalidOperationException ForeignLocalTransaction() =>
++            new InvalidOperationException(
++                "Another connection (Shared facade) owns the writable transaction on this thread. " +
++                "Complete it before using this facade on the same thread.");
++
+         /// <summary>
+         /// The terminal transaction transition. The caller owns native main (or
+         /// its pin), so no successor can observe half-detached facade state. Capture
+         /// each resource before clearing it; stale result cleanup cannot release a
+         /// successor's generation. Abandon/dispose already drain native holds.
+         /// </summary>
+         private void EndTransaction(bool releaseHold, bool waitForStopped = true)
+         {
+             TransactionClaim claim;
+             lock (_transactionEnd) claim = this.ClaimTransaction();
+             this.ReleaseClaim(claim, releaseHold, waitForStopped);
+         }
+ 
+         // Serialises every end of a facade transaction (completion, reconcile,
+         // abandon, dispose, pin close, a BeginTrans replacing an aborted one) and the
+         // publication of a new one: its state is captured and cleared in one step.
+         // On phase 3 this is defence in depth: only the owner thread returns a
+         // transaction's hold (CompleteTransaction needs the owner's recursion or pin
+         // operation; ReconcileTransaction claims only on the owner thread), so no two
+         // claims can both return one hold. Other claimants (Dispose past its bound,
+         // a forced or abandoned pin close) return none. It matters once a claimant is
+         // not the owner thread: transaction handles (phase 4) end through
+         // SharedHandleLease.Dispose on any thread and share the pin's hold count,
+         // which carries no identity, so a doubled legacy release would consume a
+         // handle's hold. Leaf lock: never take another lock or wait while holding it.
+         private readonly object _transactionEnd = new object();
+ 
+         // The core the running transaction uses; a claim reads its stop even after
+         // the core was detached (a forced pin close detaches it before ending).
+         private LiteEngine _transactionCore;
+ 
+         // Under _transactionEnd: each owner thread whose transaction a stopped core
+         // discarded, with that stop's failure, until that owner completes or begins.
+         // One entry per owner: owners use the facade one after another, and a later
+         // owner's loss must not replace an earlier owner's unreported one. Weak keys:
+         // an entry never keeps its thread alive, and entries of exited or collected
+         // threads (which nobody can report to any more) are dropped on the next change.
+         private System.Collections.Generic.List<LostTransaction> _lost;
+ 
+         private sealed class LostTransaction
+         {
+             public WeakReference<Thread> Owner;
+             public Exception Failure;
+         }
+ 
+         private struct TransactionClaim
+         {
+             public bool Running;
+             public SharedMutexPin Use;
+             public SharedLocalTransactionOwner.Lease Local;
+             public SharedTransactionOwnership.Lease Shared;
+         }
+ 
+         /// <summary>Under <see cref="_transactionEnd"/>: take the transaction's state and clear it.</summary>
+         private TransactionClaim ClaimTransaction()
+         {
+             var claim = new TransactionClaim
+             {
+                 Use = _transactionUse,
+                 Local = Interlocked.Exchange(ref _localTransaction, null),
+                 Shared = Interlocked.Exchange(ref _transactionLease, null),
+                 Running = _transactionRunning
+             };
+             this.AtOwnershipStage(claim.Running ? "transaction-claim:running" : "transaction-claim:ended");
+             var core = _transactionCore;
+             if (claim.Running && core != null && core.StorageUncertain)
+             {
+                 // The stopped core discarded this transaction's work; its owner's Commit reports it.
+                 var owner = _transactionThread;
+                 if (owner != null)
+                 {
+                     this.RemoveLostLocked(owner);
+                     (_lost ??= new System.Collections.Generic.List<LostTransaction>()).Add(new LostTransaction
+                     {
+                         Owner = new WeakReference<Thread>(owner),
+                         Failure = core.StopFailure ?? new IOException(
+                             "The explicit transaction was discarded after a storage failure. Dispose and reopen the database before retrying.")
+                     });
+                 }
+             }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Waiters.cs b/LiteDB/Client/Shared/SharedEngine.Waiters.cs
+index 0fa62059b..a61929f99 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Waiters.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Waiters.cs
+@@ -1,117 +1,149 @@
+ using System.Threading;
++using LiteDB.Client.Shared;
+ 
+ namespace LiteDB
+ {
+     public partial class SharedEngine
+     {
+         // Threads of this instance blocked on the mutex. A pin ends for them and no new
+         // pin starts: a one-shot release request is lost when the owner re-pins first.
+         private int _mutexWaiters;
+         private readonly object _waitersLock = new object();
+ #if NET8_0_OR_GREATER
+         private long _writerRequest;
+ #endif
+ 
+         /// <summary>
+         /// Enter the connection's mutex ownership, counted as a waiter meanwhile so that
+         /// any pin of this instance, including one started after this call, ends for it.
+         /// </summary>
+         private bool EnterOwner(bool scoped = false, bool writing = false)
+         {
+             this.ThrowIfForeignLocalTransaction();
+             if (_owner.IsOwnedByCurrentThread) return _owner.Enter(scoped);
+             // Refuse before waiting at the gate too: another thread of this connection can
+             // hold it only while it waits for the same native mutex.
+             this.ThrowIfCallerRetainsOwnership();
++            // So can another connection's BeginTrans on this thread, which only this thread can complete.
++            if (SharedTransactionOwnership.IsHeldByOther(_mutexName, this, Thread.CurrentThread))
++                throw ForeignLocalTransaction();
+ #if NET8_0_OR_GREATER
+             long request = 0;
+             if (writing)
+                 lock (_snapshotGate) request = (MappedReads?.RequestWriterTurn(System.Environment.TickCount64) ??
+                     _coordination?.RequestWriterTurn(System.Environment.TickCount64) ?? 0);
+ #endif
+             this.AddMutexWaiter();
+             try
+             {
+                 bool abandoned;
+                 // The writer request holds a participant reference while this waits; Dispose ends the wait.
+                 using (this.EnterAcquiring())
+                 using (this.RequestMappedTurn()) abandoned = _owner.Enter(scoped);
+ #if NET8_0_OR_GREATER
+                 // A queued writer must not replace the current owner's local token.
+                 if (writing) Interlocked.Exchange(ref _writerRequest, request);
+ #endif
+                 return abandoned;
+             }
+             catch
+             {
+ #if NET8_0_OR_GREATER
+                 this.EndWriterTurn(request);
+ #endif
+                 throw;
+             }
+             finally
+             {
+                 this.RemoveMutexWaiter();
+             }
+         }
+ 
+         private void StartWriterPressure()
+         {
+ #if NET8_0_OR_GREATER
+             // Called only under ownership, including nested writes after a read-only
+             // BeginTrans. Page disposal serializes internally; avoid snapshotGate
+             // here because engine opening can already hold useLock.
+             if (Interlocked.Read(ref _writerRequest) == 0)
+                 Interlocked.Exchange(ref _writerRequest,
+                     (MappedReads?.RequestWriterTurn(System.Environment.TickCount64) ??
+                     _coordination?.RequestWriterTurn(System.Environment.TickCount64) ?? 0));
+ #endif
+         }
+ 
+         private void EndWriterPressure()
+         {
+ #if NET8_0_OR_GREATER
+             // Page disposal serializes with this call. Do not take snapshotGate
+             // while closing an engine under useLock (admission takes them in reverse).
+             this.EndWriterTurn(Interlocked.Exchange(ref _writerRequest, 0));
+ #endif
+         }
+ 
+ #if NET8_0_OR_GREATER
+         private void EndWriterTurn(long request)
+         {
+             if (MappedReads != null) MappedReads.EndWriterTurn(request);
+             else _coordination?.EndWriterTurn(request);
+         }
+ #endif
+ 
++        // What the open of the engine is told about its wait for readers of a 5.x log, and answers.
++        // One at a time: every open owns the mutex.
++        private readonly Engine.ConversionWait _conversionWait = new Engine.ConversionWait();
++
++        // The refusal of this thread's last open because of such a reader. Compared by reference, once: the
++        // same error out of a nested call must not repeat the outer operation, which has already begun.
++        [System.ThreadStatic] private static System.Exception _readerRefusal;
++
++        /// <summary>A final close takes only what is free: this connection has nothing of its own to lose.</summary>
++        private void BeginConversionWait(bool final) => _conversionWait.Begin(final ? 0 : Engine.ConversionTurns.Take());
++
++        private void EndConversionWait(System.Exception error, bool final)
++        {
++            _readerRefusal = !final && _conversionWait.ReaderOpen && !_conversionWait.Exhausted ? error : null;
++#if NET8_0_OR_GREATER
++            // Opened again, it is still one operation: a one-shot connection creates no coordination
++            // files, whose syncs could take longer than the whole wait.
++            if (_readerRefusal != null && _coordination == null) _coordinationDemand--;
++#endif
++        }
++
++        private static bool IsReaderRefusal(System.Exception error)
++        {
++            if (!ReferenceEquals(error, _readerRefusal)) return false;
++            _readerRefusal = null;
++            return true;
++        }
++
+         private bool HasMutexWaiters() => Volatile.Read(ref _mutexWaiters) > 0;
+ 
+         private void AddMutexWaiter()
+         {
+             lock (_waitersLock) _mutexWaiters++;
+         }
+ 
+         private void RemoveMutexWaiter()
+         {
+             lock (_waitersLock)
+             {
+                 if (--_mutexWaiters == 0) Monitor.PulseAll(_waitersLock);
+             }
+         }
+ 
+         /// <summary>Block until no thread of this instance waits for the mutex.</summary>
+         private void WaitForMutexWaiters()
+         {
+             lock (_waitersLock)
+             {
+                 while (_mutexWaiters > 0)
+                 {
+                     var remaining = Engine.TransactionWaitBudget.Remaining(System.TimeSpan.FromDays(20));
+                     if (remaining <= System.TimeSpan.Zero) throw LiteException.LockTimeout("Shared pin waiters", Engine.TransactionWaitBudget.Timeout(System.TimeSpan.FromSeconds(60)));
+                     Engine.TransactionWaitBudget.Wait(_waitersLock, remaining);
+                 }
+             }
+         }
+     }
+ }
+diff --git a/LiteDB/Client/Shared/SharedMemoryMaintenance.cs b/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
+index 8f2e9ff60..5f8c671b7 100644
+--- a/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
++++ b/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
+@@ -19,122 +19,124 @@ namespace LiteDB.Client.Shared
+         private bool _held, _exclusive, _converted, _structural, _disposed;
+         internal SharedMemoryMaintenance(SharedMemoryReaderTable table, EngineSettings settings)
+         {
+             _table = table;
+             _settings = settings;
+             table.BeginMaintenance();
+             try
+             {
+                 table.ValidateWrite();
+                 _path = NativeAdmission.EnterPath(settings.Filename);
+                 _bootstrap = SharedMutexFactory.Create(SharedMutexNameFactory.CreateUsingSha1(
+                     SharedMemoryAuthority.PathFor(settings.Filename)) + ".Bootstrap");
+                 // Another process that only lingers is asked to leave, and waited for, bounded
+                 // (Shared linger exclusive handoff, design 7.4); one in use refuses at once.
+                 SharedExclusiveRequest.RunAsParticipant(table.Authority, this.TryBecomeAlone);
+                 _exclusive = true;
+                 Stage("exclusive");
+                 table.ProtectedSnapshot.Dispose();
+                 table.StructuralBegin();
+                 _structural = true;
+                 settings.SharedFileHandles?.CloseIdle();
+                 Stage("fenced");
+             }
+             catch
+             {
+                 Dispose();
+                 throw;
+             }
+         }
+ 
+         // Bootstrap, then the only DMS. Refusals are another process's: they are marked so that a
+         // process that only lingers can be asked to leave. After it was asked, its native admission
+         // must be gone too: a participant that leaves drops DMS before native admission, and the
+         // replacement that follows (Rebuild) needs native admission alone.
+         private bool TryBecomeAlone(bool asked)
+         {
+             try { _held = _bootstrap.WaitOne(0); } catch (AbandonedMutexException) { _held = true; }
+             if (!_held) throw NotAlone();
+             if (!_table.Authority.Locks.ExclusiveDms)
+             {
+                 if (!_table.Authority.Locks.TryExclusiveDms()) { this.ReleaseBootstrap(); throw NotAlone(); }
+                 _converted = true;
+             }
+             if (asked && !_table.Admission.TryProbeExclusive())
+             {
+                 if (_converted) { _table.Authority.Locks.DowngradeDms(); _converted = false; }
+                 this.ReleaseBootstrap();
+                 throw NotAlone();
+             }
+             return true;
+         }
+ 
+         private void ReleaseBootstrap()
+         {
+             _held = false;
+             _bootstrap.ReleaseMutex();
+         }
+ 
+         private static Exception NotAlone() => NativeAdmission.MarkRefusedByAnotherProcess(
+             new InvalidOperationException("Shared maintenance requires the only participant. Close all other processes, facades and readers first."));
+ 
+         public void Dispose()
+         {
+             if (_disposed) return;
+             _disposed = true;
+             try
+             {
+                 if (_exclusive)
+                 {
+                     // Installation's native admission has already followed the live
+                     // inode, including bounded rollback which left a replacement live.
+                     var authority = _table.Authority;
+                     var identity = _table.Admission.Identity;
+                     if (!authority.Header.MatchesIdentity(identity))
+                     {
+                         Stage("before-rekey");
+                         authority.Rekey(_settings, identity);
+                         Stage("rekeyed");
+                     }
+                     _table.Settings.Password = _settings.Password;
+-                    _table.Settings.Collation = _settings.Collation;
++                    // Null: this connection never asked for one and no rebuild has set one. The table keeps
++                    // what it read from the file, which every later opener is compared with.
++                    if (_settings.Collation != null) _table.Settings.Collation = _settings.Collation;
+                     _table.Settings.CompactStorage = _settings.CompactStorage;
+                     if (_structural) _table.StructuralEnd(-1);
+                     Stage("published");
+                 }
+             }
+             catch
+             {
+                 _table.FenceUncertain();
+                 throw;
+             }
+             finally
+             {
+                 try
+                 {
+                     // A nested replacement lease must leave its outer DMS conversion
+                     // intact. Only the outermost scope returns to shared admission.
+                     _table.EndMaintenance();
+                     if (_converted) _table.Authority.Locks.DowngradeDms();
+                 }
+                 finally
+                 {
+                     try { if (_held) _bootstrap.ReleaseMutex(); }
+                     finally { try { _bootstrap?.Dispose(); } finally { _path?.Dispose(); } }
+                 }
+             }
+         }
+ 
+ #if DEBUG || TESTING
+         internal static Action<string> MaintenanceStage;
+ #endif
+         [System.Diagnostics.Conditional("DEBUG"), System.Diagnostics.Conditional("TESTING")]
+         internal static void Stage(string stage)
+         {
+ #if DEBUG || TESTING
+             Reachability.FaultPoint("MaintenanceStage");
+             MaintenanceStage?.Invoke(stage);
+ #endif
+         }
+     }
+ }
+ #endif
+diff --git a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+index 65e449b75..e1aeb3e85 100644
+--- a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
++++ b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+@@ -1,150 +1,151 @@
+ #if NET8_0_OR_GREATER
+ using System;
+ using System.Collections.Generic;
+ using System.IO;
+ using System.Linq;
+ using System.Threading;
+ using LiteDB.Engine;
+ using LiteDB.Utils;
+ 
+ namespace LiteDB.Client.Shared
+ {
+     // Lifetime references are facade/result edges, never per call or per row.
+     // Equal versions share one record. All distinct versions must remain visible.
+     internal sealed partial class SharedMemoryReaderTable : IOptOutRepairSignals
+     {
+         private readonly object _gate = new object();
+         private readonly Dictionary<int, Generation> _versions = new Dictionary<int, Generation>();
+         private readonly Stack<int> _free = new Stack<int>();
+         internal readonly SharedMemoryAuthority Authority;
+         internal readonly SharedLocalTransactionOwner LocalTransactions = new SharedLocalTransactionOwner();
+         private readonly NativeAdmission _admission;
+         internal NativeAdmission Admission => _admission;
+         internal readonly EngineSettings Settings;
+         internal TimeSpan HandleTimeout = TimeSpan.FromSeconds(60);
+         // Access is per facade (default protocol: read-only and writable facades share
+         // one table), so the first facade's captured ReadOnly cannot decide the final
+         // close. Once a writable facade attached, its acknowledged commits may still be
+         // only in the WAL when the last facade leaves; final close completes them.
+         private volatile bool _writableAttached;
+         internal void NoteAccess(EngineSettings requested)
+         {
+             if (!requested.ReadOnly && !requested.ReadOnlyStorage) _writableAttached = true;
+         }
+         /// <summary>Whether final close may open a writable core and checkpoint.</summary>
+         internal bool WritableFinalClose => _writableAttached || (!Settings.ReadOnly && !Settings.ReadOnlyStorage);
+         internal WeakReference<Func<string, BsonValue, BsonValue>> ReadTransform;
+         internal bool HasReadTransform;
+         internal readonly SharedProtectedSnapshot ProtectedSnapshot;
+         internal readonly SharedSnapshotCache ReadCache = new SharedSnapshotCache();
+         internal readonly SharedMemoryReadAdmission Reads;
+         internal Action ClosedCallback;
+         private int _references = 1;
+         private bool _closing;
+         private int _facades, _writableFacades;
+         private int _maintenanceDepth;
+         internal void AttachFacade(bool writable = false)
+         {
+             lock (_gate)
+             {
+                 if (_maintenanceDepth != 0) throw new InvalidOperationException("Shared maintenance requires the only participant; retry after maintenance completes.");
+                 _facades++;
+                 if (writable) _writableFacades++;
+             }
+ #if NET8_0_OR_GREATER
+             // A writable connection that attaches may write: this process is no longer leaving. A read-only
+             // one never writes, so it leaves the word as it is (review r-linger-g1 F1).
+             if (writable) this.WithdrawLeaving();
+ #endif
+         }
+         internal void DetachFacade(bool writable = false, bool stampRefused = false)
+         {
+             lock (_gate)
+             {
+                 _facades--;
+                 if (writable) _writableFacades--;
+             }
+             this.Release(stampRefused);
+         }
+         internal IDisposable Maintain(EngineSettings settings) => new SharedMemoryMaintenance(this, settings);
+         public IDisposable TryEnterTruncate() => SharedMemoryTruncate.TryEnter(Authority, Settings.Filename);
++        public int[] LocalReaders() { lock (_gate) return _versions.Keys.ToArray(); }
+         public bool TruncateWithPeers => Settings.SharedTruncateWithPeers;
+         public IDisposable TryEnterReset() => SharedMemoryTruncate.TryEnterReset(Authority, Settings.Filename);
+         private readonly SharedWalReport _walReport = new SharedWalReport();
+         public void WalHeld(long walBytes, long checkpointBytes, int oldestVersion) =>
+             _walReport.Held(Authority, Settings.Filename, walBytes, checkpointBytes, oldestVersion);
+         internal void BeginMaintenance()
+         {
+             lock (_gate)
+             {
+                 if (_facades > 1 || _versions.Count != 0)
+                     throw new InvalidOperationException("Shared maintenance requires the only participant. Close all other facades and readers first.");
+                 _maintenanceDepth++;
+             }
+         }
+         internal bool EndMaintenance() { lock (_gate) return --_maintenanceDepth == 0; }
+         private readonly SharedMemoryWriter _writer;
+         // Zero references starts final close, which can still checkpoint and open
+         // files. Completion observers must wait for its storage/native teardown.
+         internal bool Closed { get { lock (_gate) return _references == 0 && !_closing; } }
+         internal bool HasReaders { get { lock (_gate) return _versions.Count != 0; } }
+ 
+         private SharedMemoryReaderTable(SharedMemoryAuthority authority, NativeAdmission admission, EngineSettings settings)
+         {
+             Settings = settings;
+             if (settings.SharedLinger > 0) ReadCache.IdleLimit = TimeSpan.FromMilliseconds(settings.SharedLinger);
+             Authority = authority;
+             ProtectedSnapshot = new SharedProtectedSnapshot(authority);
+             _writer = new SharedMemoryWriter(authority);
+             Reads = new SharedMemoryReadAdmission(authority);
+             _admission = admission;
+             for (var i = authority.Header.Generations - 1; i >= 0; i--) _free.Push(i);
+         }
+ 
+         internal static SharedMemoryReaderTable Open(EngineSettings settings, NativeAdmission validatedAdmission = null)
+         {
+             var captured = settings.Clone();
+             // Preserve delegate identity for admission without publishing its
+             // request graph. Each facade/private cursor keeps its own transform.
+             var transform = captured.ReadTransform;
+             captured.ReadTransform = null;
+             captured.SharedMode = true;
+             // Retain only immutable opening choices, never facade callbacks/resources.
+             captured.SharedReaderVersions = null;
+             captured.AutoRebuildAllowed = null;
+             captured.SharedMaintenance = null;
+             captured.SharedAdmission = null;
+             captured.SharedFileHandles = null;
+             captured.CoordinationSignals = null;
+             captured.DurableCommitPublication = null;
+             captured.TransactionOwner = null;
+             var admission = validatedAdmission?.Retain() ?? NativeAdmission.Open(captured, true);
+             try
+             {
+                 SharedOfflineUpgrade.Run(captured, admission);
+                 SharedMemoryReaderTable table = null;
+                 SharedMemoryAuthority.Open(captured, admission.Identity, current =>
+                 {
+                     var name = SharedMutexNameFactory.Create(captured.Filename, captured.SharedMutexNameStrategy);
+                     // Main and, on Unix, its lock file: a peer whose named mutex lives in another store still excludes us.
+                     using var main = new SharedMainMutex(captured);
+                     // A participant that claimed its slot (bootstrap released) waits at the turnstile,
+                     // as every operation does: the holder sees it there for as long as it waits,
+                     // whether or not its request record is still renewed, and a dead one releases it.
+                     // The first opener holds bootstrap and sole DMS: nobody else is attached.
+                     using var turn = current.Slot >= 0 ? SharedMutexFactory.Create(name + ".Turn") : null;
+                     var held = false;
+                     var abandoned = false;
+                     try
+                     {
+                         // An attach has already spent part of the limit waiting for its request's turn.
+                         var limit = current.ValidationRemaining;
+                         held = turn == null ? main.TryEnter(limit, out abandoned) : main.TryEnterQueued(turn, limit, out abandoned);
+                         if (!held) throw new IOException(SharedMemoryAuthority.ValidationTimedOut);
+                         var coreSettings = captured.Clone();
+                         coreSettings.SharedAdmission = admission;
+                         table = new SharedMemoryReaderTable(current, admission, captured)
+                         {
+                             HasReadTransform = transform != null,
+                             ReadTransform = transform == null ? null : new WeakReference<Func<string, BsonValue, BsonValue>>(transform)
+                         };
+diff --git a/LiteDB/Client/Shared/SharedParticipantRegistry.cs b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+index 965111ebf..107d2e0ef 100644
+--- a/LiteDB/Client/Shared/SharedParticipantRegistry.cs
++++ b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+@@ -248,97 +248,98 @@ namespace LiteDB.Client.Shared
+                 SharedIdleTicker.Shutdown(Remaining());
+             }
+         }
+ 
+         internal static bool ReleaseIdle(string filename, bool waitForClose = true, bool waitForIdleClose = true)
+         {
+             var identity = DatabaseFileIdentity.CanonicalPath(System.IO.Path.GetFullPath(filename));
+             return Entries.TryGetValue(identity, out var entry) &&
+                 entry.Table?.ReleaseIdle(waitForClose, waitForIdleClose: waitForIdleClose) == true;
+         }
+ 
+         /// <summary>
+         /// An open's own release of this process's idle participant (<see cref="ReleaseIdle"/>). With no
+         /// registered entry, <see cref="ReleaseIdle"/> finds none for any identity and returns false:
+         /// skip its canonical lookup, a realpath walk or a CreateFileW and GetFinalPathNameByHandleW
+         /// on every Direct and legacy Shared open. A lookup failure would refuse only an open whose
+         /// normalization and admission canonicalize the same name again.
+         /// </summary>
+         internal static bool ReleaseIdleForOpen(string filename, bool waitForClose, bool waitForIdleClose = true) =>
+             !Entries.IsEmpty && ReleaseIdle(filename, waitForClose, waitForIdleClose);
+ 
+ #if DEBUG || TESTING
+         internal static bool IsEmpty => Entries.IsEmpty;
+ #endif
+ 
+         /// <summary>
+         /// Before an exclusive-family open, with no lock held: release this process's idle
+         /// participant, or wait (bounded) for its close that already began from idle.
+         /// </summary>
+         internal static void ReleaseIdleBeforeExclusive(EngineSettings settings)
+         {
+             if (!NativeAdmission.IsFile(settings)) return;
+             ReleaseIdleForOpen(settings.Filename, waitForClose: false);
+         }
+ 
+         internal static void ReleaseAllIdle()
+         {
+             foreach (var entry in Entries.Values) entry.Table?.ReleaseIdle();
+         }
+ 
+         // Test cleanup uses registered database names rather than enumerating
+         // sidecars that final-close may delete, or following malformed aliases.
+ #if DEBUG || TESTING
+         internal static void ReleaseIdleInDirectory(string directory)
+         {
+             var prefix = DatabaseFileIdentity.CanonicalPath(System.IO.Path.GetFullPath(directory))
+                 .TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
+             var comparison = DatabaseFileIdentity.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+             foreach (var pair in Entries)
+                 if (pair.Key.StartsWith(prefix, comparison)) pair.Value.Table?.ReleaseIdle();
+         }
+ #endif
+ 
+         private static void Retire(string identity, Entry entry)
+         {
+             entry.Retired = true;
+             // Conditional removal cannot erase a successor entry after close/retry.
+             ((ICollection<KeyValuePair<string, Entry>>)Entries).Remove(new KeyValuePair<string, Entry>(identity, entry));
+         }
+ 
+         private static void RequireCompatible(SharedMemoryReaderTable table, EngineSettings requested)
+         {
+             var captured = table.Settings;
+             try
+             {
+                 Func<string, BsonValue, BsonValue> transform = null;
+                 if (table.HasReadTransform && !table.ReadTransform.TryGetTarget(out transform) ||
+                     !ReferenceEquals(transform, requested.ReadTransform))
+                     throw new InvalidOperationException("Shared read transforms differ.");
+                 var opening = requested.Clone();
+                 opening.ReadTransform = null;
+                 // Access is enforced by each facade's own core/snapshot settings.
+                 // The table owns coordination, not a shared writable storage core.
+                 // Final close follows the most capable access that attached (NoteAccess),
+                 // not this first table's captured ReadOnly.
+                 if (!captured.SharedOneFileOverride.HasValue && !requested.SharedOneFileOverride.HasValue)
+                     opening.ReadOnly = captured.ReadOnly;
+                 // A sort-spill TempStream belongs to each facade's own core (CreateEngine uses the facade's
+                 // settings), as on the lease-file path. Direct's same-stream rule guards one shared engine.
+                 opening.TempStream = captured.TempStream;
+-                DirectHostSettings.RequireCompatible(captured, opening, captured.Collation.ToString());
++                // LegacyIndexScan is not compared: it acts in each facade's own core, which refuses an unmigrated file itself.
++                DirectHostSettings.RequireCompatible(captured, opening, captured.Collation.ToString(), legacyScan: false);
+                 if (captured.SharedLingerMilliseconds != requested.SharedLingerMilliseconds)
+                     throw new InvalidOperationException("Shared linger settings differ.");
+                 if (captured.SharedMutexNameStrategy != requested.SharedMutexNameStrategy ||
+                     !ReferenceEquals(captured.SharedReaderFiles, requested.SharedReaderFiles))
+                     throw new InvalidOperationException("Shared opening settings differ.");
+             }
+             catch (InvalidOperationException error)
+             {
+                 throw new InvalidOperationException("Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.", error);
+             }
+             // Capacity/size requests deliberately do not participate: live header
+             // declarations win for every later opener, including local facades.
+         }
+     }
+ }
+ #endif
+diff --git a/LiteDB/Client/Shared/SharedTransactionOwnership.cs b/LiteDB/Client/Shared/SharedTransactionOwnership.cs
+index aecfa8a6e..58cac5b14 100644
+--- a/LiteDB/Client/Shared/SharedTransactionOwnership.cs
++++ b/LiteDB/Client/Shared/SharedTransactionOwnership.cs
+@@ -1,85 +1,90 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Threading;
+ 
+ namespace LiteDB.Client.Shared
+ {
+     /// <summary>
+     /// Process-local visibility for legacy, thread-bound Shared transactions. The
+     /// native mutex still orders storage access; this registry only prevents a
+-    /// same-thread peer write from waiting on an owner that only that thread can
++    /// same-thread peer from waiting on an owner that only that thread can
+     /// complete.
+     /// </summary>
+     internal static class SharedTransactionOwnership
+     {
+         internal sealed class Entry
+         {
+             internal readonly string Namespace;
+             internal readonly object Facade;
+             internal readonly Thread Thread;
+ 
+             internal Entry(string ns, object facade, Thread thread)
+             {
+                 Namespace = ns;
+                 Facade = facade;
+                 Thread = thread;
+             }
+         }
+ 
+         internal sealed class Lease : IDisposable
+         {
+             private readonly Entry _entry;
+             private int _released;
+ 
+             internal Lease(Entry entry) => _entry = entry;
+ 
+             public void Dispose()
+             {
+                 if (Interlocked.Exchange(ref _released, 1) != 0) return;
+                 lock (Gate)
+                 {
+                     if (Entries.TryGetValue(_entry.Namespace, out var current) && ReferenceEquals(current, _entry))
+                     {
+                         Entries.Remove(_entry.Namespace);
+                         Monitor.PulseAll(Gate);
+                     }
+                 }
+             }
+         }
+ 
+         private static readonly object Gate = new object();
+         private static readonly Dictionary<string, Entry> Entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
+ 
+         internal static Lease Enter(string ns, object facade, Thread thread)
+         {
+             lock (Gate)
+             {
+                 RemoveDeadOwnerLocked(ns);
+                 if (Entries.ContainsKey(ns))
+                     throw LiteDB.LiteException.SameThreadTransaction();
+ 
+                 var entry = new Entry(ns, facade, thread);
+                 Entries.Add(ns, entry);
+                 return new Lease(entry);
+             }
+         }
+ 
+         internal static void EnsureWriteAllowed(string ns, object facade, Thread thread)
++        {
++            if (IsHeldByOther(ns, facade, thread)) throw LiteDB.LiteException.SameThreadTransaction();
++        }
++
++        /// <summary>Whether another facade's transaction on <paramref name="thread"/> owns the database.</summary>
++        internal static bool IsHeldByOther(string ns, object facade, Thread thread)
+         {
+             lock (Gate)
+             {
+                 RemoveDeadOwnerLocked(ns);
+-                if (Entries.TryGetValue(ns, out var entry) && !ReferenceEquals(entry.Facade, facade) &&
+-                    ReferenceEquals(entry.Thread, thread))
+-                    throw LiteDB.LiteException.SameThreadTransaction();
++                return Entries.TryGetValue(ns, out var entry) && !ReferenceEquals(entry.Facade, facade) &&
++                    ReferenceEquals(entry.Thread, thread);
+             }
+         }
+ 
+         private static void RemoveDeadOwnerLocked(string ns)
+         {
+             if (!Entries.TryGetValue(ns, out var entry) || entry.Thread.IsAlive) return;
+             Entries.Remove(ns);
+             Monitor.PulseAll(Gate);
+         }
+     }
+ }
+diff --git a/LiteDB/Engine/Services/ConversionWait.cs b/LiteDB/Engine/Services/ConversionWait.cs
+new file mode 100644
+index 000000000..519c85e53
+--- /dev/null
++++ b/LiteDB/Engine/Services/ConversionWait.cs
+@@ -0,0 +1,105 @@
++using System;
++using System.Diagnostics;
++using System.Threading;
++
++namespace LiteDB.Engine
++{
++    /// <summary>
++    /// How a writable open waits for the open readers of a 5.x log. A conversion replaces the log, so it
++    /// cannot run beside a reader. Most readers are short: refusing at the first one seen would fail a
++    /// write that a moment later succeeds. But the open holds the main mutex, and a reader can need it
++    /// once more before it ends (a loop that reads a second result for each row of the first). So a Shared
++    /// call does not wait in one piece: each open holds the mutex for a turn, is refused, gives everything
++    /// back and, after a pause, starts again from the file as it is then. An open outside such a call
++    /// (no <see cref="ConversionWait"/> in its settings) waits once, for the whole time.
++    /// </summary>
++    internal sealed class ConversionWait
++    {
++        /// <summary>From the first refusal of a call to its last, turns and pauses together.</summary>
++        internal const int TOTAL_MILLISECONDS = 1000;
++
++        /// <summary>How long this open may wait for readers, in milliseconds. 0 looks once.</summary>
++        internal int Hold;
++
++        /// <summary>This open was refused because of a reader, which may end; not because of another process.</summary>
++        internal bool ReaderOpen;
++
++        /// <summary>The TIMEOUT of the call is used up: do not open again.</summary>
++        internal bool Exhausted;
++
++        internal void Exhaust() => Exhausted = true;
++
++        internal void Begin(int hold)
++        {
++            Hold = hold;
++            ReaderOpen = Exhausted = false;
++        }
++    }
++
++    /// <summary>
++    /// The turns of one call. Most are short, because a loop with a read inside goes on only between them, and
++    /// ends in one only if the turn comes after its last inner read. A longer one now and then, and the rest of
++    /// the time at the end, are for longer reads on several threads, which overlap without a gap.
++    /// </summary>
++    internal struct ConversionTurns
++    {
++        internal const int SHORT_HOLD = 5;
++        private const int LONG_HOLD = 50;
++        private const int LONG_EVERY = 8;
++        // What is left when the last turn starts, at most.
++        private const int LAST_HOLD = 300;
++        private const int MIN_PAUSE = 5;
++        // Granted also when the time is up: one slow step of a reader between two turns (the first repeated
++        // read of a two-file connection creates and syncs its coordination files) can use all of it.
++        private const int MIN_TURNS = 4;
++        private const int MAX_PAUSE = 50;
++
++        // The next open of this thread belongs to its call. A leftover of a call that failed before
++        // it opened again is a turn like any other.
++        [ThreadStatic] private static int _next;
++        [ThreadStatic] private static long _until;
++        [ThreadStatic] private static long _began;
++
++        private int _count;
++        private int _pause;
++        private long _deadline;
++
++        /// <summary>How long the open that this thread starts now may wait.</summary>
++        internal static int Take()
++        {
++            var hold = _next;
++            _next = 0;
++            _began = Stopwatch.GetTimestamp();
++            // The call may have queued for the mutex since: many writers must not each add a long last turn.
++            return (int)Math.Max(SHORT_HOLD, Math.Min(hold, -Since(_until)));
++        }
++
++        /// <summary>After a refusal: whether the call opens once more, after <see cref="Pause"/>.</summary>
++        internal bool Next()
++        {
++            if (_count++ == 0)
++                _deadline = Stopwatch.GetTimestamp() + (ConversionWait.TOTAL_MILLISECONDS - SHORT_HOLD) * Stopwatch.Frequency / 1000;
++            // Opening a file with a long log takes time as well, and the readers wait for all of it.
++            _pause = (int)Math.Max(MIN_PAUSE, Math.Min(MAX_PAUSE, Since(_began) / 2));
++            if (TransactionWaitBudget.Remaining(TimeSpan.MaxValue).TotalMilliseconds <= _pause) return false;
++            var left = -Since(_deadline) - _pause;
++            if (left <= 0)
++            {
++                if (_count >= MIN_TURNS) return false;
++                left = SHORT_HOLD;
++            }
++            _next = left <= LAST_HOLD ? (int)left : _count % LONG_EVERY == 0 ? LONG_HOLD : SHORT_HOLD;
++            _until = _deadline;
++            return true;
++        }
++
++        /// <summary>The caller holds no lock of the database.</summary>
++        internal void Pause()
++        {
++            var pause = _pause;
++            TransactionWaitBudget.Block(() => Thread.Sleep(pause));
++        }
++
++        private static long Since(long timestamp) => (Stopwatch.GetTimestamp() - timestamp) * 1000 / Stopwatch.Frequency;
++    }
++}
+diff --git a/LiteDB/Engine/Services/WalIndexService.Drain.cs b/LiteDB/Engine/Services/WalIndexService.Drain.cs
+index fb02a0bad..ca5f3d899 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Drain.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Drain.cs
+@@ -1,55 +1,86 @@
+ using System;
+ using System.Diagnostics;
+ using System.Threading;
+ using static LiteDB.Constants;
+ 
+ namespace LiteDB.Engine
+ {
+     internal partial class WalIndexService
+     {
+         // One-file Shared, checkpoint next to attached processes. The structural fence is open
+         // and the main mutex is held: no reader of any process can publish a new lease, so the
+         // leases a scan shows can only end. Short reads that overlap without a gap therefore do
+         // not keep the WAL forever; a lease that outlives the deadline still does.
+         internal const int MIN_DRAIN_MILLISECONDS = 10;
+         internal const int MAX_DRAIN_MILLISECONDS = 250;
+         private const int DRAIN_SPIN_MILLISECONDS = 2;
+ 
+         /// <summary>
+         /// How long a waiting checkpoint attempt holds the fence for visible reader leases to end.
+         /// New reads of every process queue for the main mutex meanwhile, so the wait is short while
+         /// the WAL is near its threshold and grows with the square of the WAL's size in thresholds.
+         /// </summary>
+         internal static int DrainMilliseconds(long walBytes, long thresholdBytes)
+         {
+             var multiple = thresholdBytes <= 0 ? 1 : Math.Max(1, walBytes / thresholdBytes);
+             if (multiple >= 8) return MAX_DRAIN_MILLISECONDS;
+             return (int)Math.Max(MIN_DRAIN_MILLISECONDS, Math.Min(MAX_DRAIN_MILLISECONDS, 4 * multiple * multiple));
+         }
+ 
+         /// <summary>The CHECKPOINT pragma in bytes of logical WAL, or 0 when it is not known here.</summary>
+         private long CheckpointThreshold() =>
+             (_getCommitLock() as HeaderPage)?.Pragmas.Checkpoint * (long)PAGE_SIZE ?? 0;
+ 
+         /// <summary>
+         /// Repeat the lease scan under the caller's fence until it is empty or the deadline has
+         /// passed. Returns the last scan: empty, still leased, or null when it became unreadable.
+         /// </summary>
+         private int[] DrainLeases(int[] shared, Func<int[]> scan)
+         {
+             var deadline = DrainMilliseconds(_disk.GetFileLength(FileOrigin.Log), this.CheckpointThreshold());
+ #if DEBUG || TESTING
+             deadline = _disk.DrainOverride ?? deadline;
+ #endif
+             var waited = Stopwatch.StartNew();
+             while (shared != null && shared.Length != 0 && waited.ElapsedMilliseconds < deadline)
+             {
+                 _disk.CheckpointStage("drain-wait");
+                 if (waited.ElapsedMilliseconds < DRAIN_SPIN_MILLISECONDS) Thread.Yield();
+                 else Thread.Sleep(1);
+                 shared = scan();
+             }
+             return shared;
+         }
++
++        /// <summary>
++        /// Whether a drain would change nothing because another connection may read the WAL: it is
++        /// not empty and a shared reader holds a snapshot, or the registry cannot be inspected.
++        /// Open readers get as long to finish as <paramref name="wait"/> says (null: one whole wait),
++        /// within what is left of the call's TIMEOUT. The caller holds the main mutex and the
++        /// structural fence, so no new lease is accepted and the readers seen here can only end;
++        /// ending takes no lock the caller holds, but a reader that needs a second read first does.
++        /// A reader that the calling thread itself holds open costs the whole wait: any thread may
++        /// finish a result, so the thread that opened it does not tell who will.
++        /// </summary>
++        public bool DrainBlocked(bool soleParticipant = false, ConversionWait wait = null)
++        {
++            if (_disk.GetFileLength(FileOrigin.Log) == 0) return false;
++            var hold = wait?.Hold ?? ConversionWait.TOTAL_MILLISECONDS;
++            // A connection does not know the TIMEOUT of a database before it has opened it once.
++            var timeout = (_getCommitLock() as HeaderPage)?.Pragmas.Timeout ?? TimeSpan.MaxValue;
++            var waited = Stopwatch.StartNew();
++            while (true)
++            {
++                // Unknown can be a lease that is just being released: look again as well.
++                var shared = this.SharedReaders(soleParticipant);
++                if (shared != null && shared.Length == 0) return false;
++                var elapsed = waited.ElapsedMilliseconds;
++                var budget = TransactionWaitBudget.Remaining(TimeSpan.MaxValue, timeout);
++                if (budget <= TimeSpan.Zero) wait?.Exhaust();
++                if (elapsed >= hold || budget <= TimeSpan.Zero) return true;
++                _disk.CheckpointStage("conversion-wait");
++                TransactionWaitBudget.Block(() => Thread.Sleep((int)Math.Min(hold - elapsed, elapsed < 20 ? 1 : 10)));
++            }
++        }
+     }
+ }

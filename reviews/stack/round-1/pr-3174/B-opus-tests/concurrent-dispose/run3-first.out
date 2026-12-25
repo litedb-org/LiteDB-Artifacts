@@ -1,0 +1,21 @@
+    0 Error(s)
+readonly peer=False threads=1: rounds=200 log left=0 incomplete .db=0 still incomplete after linger=0
+readonly peer=False threads=2: rounds=200 log left=0 incomplete .db=0 still incomplete after linger=0
+readonly peer=False threads=4: rounds=200 log left=0 incomplete .db=0 still incomplete after linger=0
+readonly peer=True threads=1: rounds=200 log left=0 incomplete .db=0 still incomplete after linger=0
+   round 1: copy of .db has 3 of 5
+   round 2: copy of .db has 3 of 7
+readonly peer=True threads=2: rounds=200 log left=199 incomplete .db=199 still incomplete after linger=1
+   round 0: copy of .db has 1 of 5
+   round 1: copy of .db has 1 of 9
+readonly peer=True threads=4: rounds=200 log left=197 incomplete .db=197 still incomplete after linger=1
+peer lingers, move, open shared at 1 ms: IOException: Database admission refused: The physical database is already open through a different canonical path. Use one path for all connections so data, WAL and Shared mutex identities agree.
+peer lingers, move, open shared at 402 ms: IOException: Database admission refused: The physical database is already open through a different canonical path. Use one path for all connections so data, WAL and Shared mutex identities agree.
+peer lingers, move, open shared at 806 ms: IOException: Database admission refused: The physical database is already open through a different canonical path. Use one path for all connections so data, WAL and Shared mutex identities agree.
+peer lingers, move, open shared at 1219 ms: 3
+peer lingers, move, open direct at 1 ms: IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+peer lingers, move, open direct at 402 ms: IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+peer lingers, move, open direct at 802 ms: IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+peer lingers, move, open direct at 1203 ms: 3
+exit while lingering 16 ms rc 0 files e.db-lock,e.db-shm,e.db
+done

@@ -1,0 +1,77 @@
+roundtrip all => Filename="a \"b\;=c.db";index migration limit size=8589934592;Connection=Shared;Password="p\"w;=\\";InitialSize=24576;ReadOnly=True;legacy index scan=false;Collation=de-DE/IgnoreCase;Upgrade=True;Auto-Rebuild=True;Reject Invalid Local Time=True;Compact Storage=Legacy;Durable Commits=False;Checkpoint Syncs=2;Checkpoint Syncs Experimental=true;Admission=unsafe-shared-storage;Shared Linger=0;Shared One File=false;Shared Memory Size=1048576;Shared Process Capacity=3;Shared Generation Capacity=4;Memory Profile=LowMemory;Cache Size=5000B;Transaction Pages=77 DIFF[] redacted=Filename="a \"b\;=c.db";index migration limit size=8589934592;Connection=Shared;Password=********;InitialSize=24576;ReadOnly=True;legacy index scan=false;Collation=de-DE/IgnoreCase;Upgrade=True;Auto-Rebuild=True;Reject Invalid Local Time=True;Compact Storage=Legacy;Durable Commits=False;Checkpoint Syncs=2;Checkpoint Syncs Experimental=true;Admission=unsafe-shared-storage;Shared Linger=0;Shared One File=false;Shared Memory Size=1048576;Shared Process Capacity=3;Shared Generation Capacity=4;Memory Profile=LowMemory;Cache Size=5000B;Transaction Pages=77
+rt file «a.db» => a.db -> «a.db»
+rt file « a.db» => Filename=" a.db" -> « a.db»
+rt file «C:\x\» => C:\x\ -> «C:\x\»
+rt file «'a.db'» => 'a.db' -> «'a.db'»
+rt file «a'b.db» => a'b.db -> «a'b.db»
+rt file «filename=x» => Filename="filename=x" -> «filename=x»
+rt file «tenant=acme» => Filename="tenant=acme" -> «tenant=acme»
+rt file «a;b» => a;b -> «a;b»
+rt file «\\srv\share\a.db» => \\srv\share\a.db -> «\\srv\share\a.db»
+rt file «a"b.db» => a"b.db -> «a"b.db»
+cs «filename=a;shared linger=-1» => EX ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'value')
+cs «filename=a;shared linger=abc» => EX LiteException(0): Invalid connection string value type for `shared linger`
+cs «filename=a;shared linger=» => EX LiteException(0): Invalid connection string value type for `shared linger`
+cs «filename=a;shared linger=0» => file=a linger=0 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";Shared Linger=0
+cs «filename=a;sharedlinger=0» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => a
+cs «filename=a;shared linger checkpoint=true» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => a
+cs «filename=a;checkpoint syncs=2» => EX ArgumentException: Checkpoint Syncs=2 is experimental. Set "Checkpoint Syncs Experimental=true" in the connection string (EngineSettings.CheckpointSyncsExperimental) to use it: mode 2 keeps the power-loss safety of 4 but is weaker against media damage, mode 1 survives only a process crash (docs/checkpoint-modes.md). The default, Checkpoint Syncs=4, needs no opt-in. (Parameter 'checkpoint syncs experimental')
+cs «filename=a;checkpoint syncs=3» => EX ArgumentException: Checkpoint Syncs must be 4, 2 or 1. (Parameter 'checkpoint syncs')
+cs «filename=a;checkpoint syncs=1;checkpoint syncs experimental=true» => file=a linger=1000 cache=0 syncs=1 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";Checkpoint Syncs=1;Checkpoint Syncs Experimental=true
+cs «checkpoint syncs=2» => EX ArgumentException: Checkpoint Syncs=2 is experimental. Set "Checkpoint Syncs Experimental=true" in the connection string (EngineSettings.CheckpointSyncsExperimental) to use it: mode 2 keeps the power-loss safety of 4 but is weaker against media damage, mode 1 survives only a process crash (docs/checkpoint-modes.md). The default, Checkpoint Syncs=4, needs no opt-in. (Parameter 'checkpoint syncs experimental')
+cs «checkpoint syncs=4» => file= linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => 
+cs «filename=a;admission=none» => EX ArgumentException: Admission must be native or unsafe-shared-storage. (Parameter 'admission')
+cs «admission=native» => file= linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => 
+cs «filename=a;cache size=5000» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => a
+cs «filename=a;cache size=1048575» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => a
+cs «filename=a;cache size=1048576» => file=a linger=1000 cache=1048576 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";Cache Size=1048576
+cs «filename=a;cache size=512KB» => file=a linger=1000 cache=524288 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";Cache Size=524288B
+cs «filename=a;cache size=5000B» => file=a linger=1000 cache=5000 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";Cache Size=5000B
+cs «filename=a;cache size=-1» => EX LiteException(0): Invalid connection string value for `cache size`
+cs «filename=a;shared one file=yes» => EX LiteException(0): Invalid connection string value type for `shared one file`
+cs «filename=a;shared one file=true» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";Shared One File=true
+cs «filename=a;shared process capacity=0» => file=a linger=1000 cache=0 syncs=4 one=True cap=0 dur=True adm=Native lis=False cmp=Auto => Filename="a";Shared Process Capacity=0
+cs «filename=a;wait for same thread transaction=true» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => a
+cs «filename=a;durable commits=false» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=False adm=Native lis=False cmp=Auto => Filename="a";Durable Commits=False
+cs «durable commits=false» => file= linger=1000 cache=0 syncs=4 one=True cap=256 dur=False adm=Native lis=False cmp=Auto => Durable Commits=False
+cs «filename=a;legacy index scan=false;readonly=true» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";ReadOnly=True;legacy index scan=false
+cs «filename=a;legacy index scan=maybe» => EX LiteException(0): Invalid connection string value type for `legacy index scan`
+cs «filename=a;transaction pages=0» => EX LiteException(0): `cache size` must be non-negative and `transaction pages` must be greater than zero
+cs «filename=a;memory profile=foo» => EX LiteException(0): Invalid `memory profile`; expected Balanced, LowMemory, or Throughput
+cs «filename=a;compact storage=false» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Legacy => Filename="a";Compact Storage=Legacy
+cs «filename=a;index migration limit size=2GB» => file=a linger=1000 cache=0 syncs=4 one=True cap=256 dur=True adm=Native lis=False cmp=Auto => Filename="a";index migration limit size=2147483648
+cs «data/my.db;readonly=true» => EX FormatException: Expected '=' after a connection option name.
+ctor null linger => EX ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'value')
+ReleaseIdle null => EX ArgumentException: A filename is required. (Parameter 'filename')
+ReleaseIdle missing => ok
+ReleaseIdle missing dir => EX DirectoryNotFoundException: Database directory does not exist: <R>/nodir/none.db
+ReleaseIdle :memory: => ok
+ReleaseIdle fds => 5 -> 0 | x0.db-lock:0,x0.db-shm:1064960,x0.db:32768 -> x0.db-lock:0,x0.db-shm:1064960,x0.db:32768
+ReleaseIdle relative+symlink => 0|0
+ReleaseIdle after delete => 0 x2.db-lock:0,x2.db-shm:1064960
+ReleaseIdle active => 8 1
+linger expires => 5 -> 0 x4.db-lock:0,x4.db-shm:1064960,x4.db:32768
+linger=0 => 0 x5.db-lock:0,x5.db-shm:1064960,x5.db:32768
+nondurable bare => x6-log.db:40960,x6.db-lock:0,x6.db-shm:1064960,x6.db:8192 bare=0 -> bare=1 x6.db-lock:0,x6.db-shm:1064960,x6.db:32768,x6.db.bare7.db:8192,x6.db.bare8.db:32768
+durable bare => x9.db-lock:0,x9.db-shm:1064960,x9.db:32768 bare=30
+nondurable restore+ReleaseIdle => 1
+nondurable restore w/o => 2
+   [event LiteDB.Shared 2 IdleCheckpointSkipped] /tmp/scratchpad/data-x/x13.db|checkpoint-disabled
+checkpoint=0 linger => 0 x13-log.db:49152,x13.db-lock:0,x13.db-shm:1064960,x13.db:8192
+open reader then dispose + ReleaseIdle => 6|3000|0 x14.db-lock:0,x14.db-shm:1064960,x14.db:2408448
+engine syncs2 no optin => EX ArgumentException: Checkpoint Syncs=2 is experimental. Set "Checkpoint Syncs Experimental=true" in the connection string (EngineSettings.CheckpointSyncsExperimental) to use it: mode 2 keeps the power-loss safety of 4 but is weaker against media damage, mode 1 survives only a process crash (docs/checkpoint-modes.md). The default, Checkpoint Syncs=4, needs no opt-in. (Parameter 'CheckpointSyncsExperimental')
+engine syncs1 shared => EX NotSupportedException: Checkpoint Syncs=1 is not supported in Shared mode: it would remove the power-loss guarantee of every other connection to the file. Use 4 or 2.
+syncs2 direct $database => 2 true true "on" null
+syncs1 direct => 1 false
+nondurable $database => false
+sample select => 2
+sample QueryOrder => bob,Al
+sample OrderBy.Add => bob,Al
+sample DECIMAL => 1 1
+sample levels => 1
+sample null => 2
+coll expr repo => 2 1 3
+Directory.Delete recursive => ok False
+Directory.Delete + recreate within linger => 000
+10 dbs linger cap => 8 -> 0
+rebuild new RebuildOptions() on encrypted => EX LiteException(217): This data file is encrypted and needs a password to open

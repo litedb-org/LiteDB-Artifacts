@@ -1,0 +1,215 @@
+review-lock: started at 21:57:58 after 0 s
+#### v6
+== deleted mode=direct LiteDB 0.0.0.0
+second open: ok
+files: x-log.db=147456, x.db=8192
+old.Dispose: ok
+files: x-log.db=147456, x.db=8192
+new sees new:300 (count 300)
+files: x-log.db=311296, x.db=8192
+after a crash: new:300, new2:300 (count 600)
+now.Dispose: ok
+after a clean close: new:300, new2:300 (count 600)
+#### v6
+== deleted mode=legacy LiteDB 0.0.0.0
+second open: ok
+files: x-log.db=147456, x.db=8192, x.db-lock=0
+old.Dispose: ok
+files: x.db=139264, x.db-lock=0
+new sees new:300 (count 300)
+files: x-log.db=0, x.db=139264, x.db-lock=0
+after a crash: new:300 (count 300)
+now.Dispose: ok
+after a clean close: new:300 (count 300)
+#### v6
+== deleted mode=shared LiteDB 0.0.0.0
+second open: ok
+files: x-log.db=147456, x.db=8192, x.db-lock=0, x.db-shm=1064960
+old.Dispose: ok
+files: x-log.db=147456, x.db=8192, x.db-lock=0, x.db-shm=1064960
+new sees new:300 (count 300)
+files: x-log.db=311296, x.db=8192, x.db-lock=0, x.db-shm=1064960
+after a crash: new:300, new2:300 (count 600)
+now.Dispose: ok
+after a clean close: new:300, new2:300 (count 600)
+#### v6
+== replaced mode=direct LiteDB 0.0.0.0
+files: x-log.db=49152, x.db=65536
+old connection sees old:40 (count 40)
+child direct writer: admitted, wrote 50; sees backup:100, child:50 (count 150)
+files: x.db=81920
+old writes: ok
+old connection sees old:40, old-after:30 (count 70)
+old.Dispose: ok
+files: x.db=81920
+at the end: backup:100, child:50 (count 150)
+#### v6
+== replaced mode=legacy LiteDB 0.0.0.0
+files: x-log.db=81920, x.db=65536, x.db-lock=0, x.db-shared-live=128, x.db-shared-state=4096
+old connection sees backup:100 (count 100)
+child direct writer: admitted, wrote 50; sees backup:100, child:50 (count 150)
+files: x.db=81920, x.db-lock=0, x.db-shared-live=128, x.db-shared-state=4096
+old writes: ok
+old connection sees backup:100, child:50, old-after:30 (count 180)
+old.Dispose: ok
+files: x.db=98304, x.db-lock=0
+at the end: backup:100, child:50, old-after:30 (count 180)
+#### v6
+== replaced mode=shared LiteDB 0.0.0.0
+files: x-log.db=81920, x.db=65536, x.db-lock=0, x.db-shm=1064960
+old connection sees backup:100 (count 100)
+child direct writer: admitted, wrote 50; sees backup:100, child:50 (count 150)
+files: x.db=81920, x.db-lock=0, x.db-shm=1064960
+old writes: ok
+old connection sees backup:100, child:50 (count 150)
+old.Dispose: ok
+files: x.db=81920, x.db-lock=0, x.db-shm=1064960
+at the end: backup:100, child:50 (count 150)
+#### v6
+== replaced-held mode=direct LiteDB 0.0.0.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees old:20, old-after:30 (count 50)
+old.Dispose: ok
+now.Dispose: ok
+files: x-log.db=253952, x.db=65536
+at the end: backup:100 (count 100)
+#### v6
+== replaced-held mode=legacy LiteDB 0.0.0.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees backup:100, new:200, new2:200 (count 500)
+old.Dispose: ok
+now.Dispose: ok
+files: x.db=221184, x.db-lock=0
+at the end: backup:100, new:200, new2:200 (count 500)
+#### v6
+== replaced-held mode=shared LiteDB 0.0.0.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees backup:100 (count 100)
+old.Dispose: ok
+now.Dispose: ok
+files: x-log.db=253952, x.db=65536, x.db-lock=0, x.db-shm=1064960
+at the end: backup:100 (count 100)
+#### v6
+== renamed mode=direct LiteDB 0.0.0.0
+child y: IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+child x: admitted, wrote 50; sees child:50 (count 50)
+files: x.db=49152, y.db=32768
+old writes: ok
+old sees old:20, old2:20 (count 40)
+old.Dispose: ok
+files: x.db=49152, y.db=40960
+x: child:50 (count 50)
+y: old:20, old2:20 (count 40)
+#### v5
+== deleted mode=direct LiteDB 5.0.21.0
+second open: ok
+files: x-log.db=139264, x.db=8192
+old.Dispose: ok
+files: x.db=8192
+new sees new:300 (count 300)
+files: x-log.db=0, x.db=8192
+after a crash:  (count 0)
+now.Dispose: ok
+after a clean close:  (count 0)
+#### v5
+== deleted mode=legacy LiteDB 5.0.21.0
+second open: ok
+files: x-log.db=139264, x.db=8192
+old.Dispose: ok
+files: x-log.db=139264, x.db=8192
+new sees new:300 (count 300)
+files: x-log.db=303104, x.db=8192
+after a crash: new:300, new2:300 (count 600)
+now.Dispose: ok
+after a clean close: new:300, new2:300 (count 600)
+#### v5
+== deleted mode=shared LiteDB 5.0.21.0
+second open: ok
+files: x-log.db=139264, x.db=8192
+old.Dispose: ok
+files: x-log.db=139264, x.db=8192
+new sees new:300 (count 300)
+files: x-log.db=303104, x.db=8192
+after a crash: new:300, new2:300 (count 600)
+now.Dispose: ok
+after a clean close: new:300, new2:300 (count 600)
+#### v5
+== replaced mode=direct LiteDB 5.0.21.0
+files: x-log.db=40960, x.db=65536
+old connection sees old:40 (count 40)
+child direct writer: admitted, wrote 50; sees old:40, child:50 (count 90)
+files: x.db=65536
+old writes: ok
+old connection sees old:40, old-after:30 (count 70)
+old.Dispose: ok
+files: x.db=65536
+at the end: old:40, child:50 (count 90)
+#### v5
+== replaced mode=legacy LiteDB 5.0.21.0
+files: x.db=65536
+old connection sees backup:100 (count 100)
+child direct writer: admitted, wrote 50; sees backup:100, child:50 (count 150)
+files: x.db=81920
+old writes: ok
+old connection sees backup:100, child:50, old-after:30 (count 180)
+old.Dispose: ok
+files: x.db=98304
+at the end: backup:100, child:50, old-after:30 (count 180)
+#### v5
+== replaced mode=shared LiteDB 5.0.21.0
+files: x.db=65536
+old connection sees backup:100 (count 100)
+child direct writer: admitted, wrote 50; sees backup:100, child:50 (count 150)
+files: x.db=81920
+old writes: ok
+old connection sees backup:100, child:50, old-after:30 (count 180)
+old.Dispose: ok
+files: x.db=98304
+at the end: backup:100, child:50, old-after:30 (count 180)
+#### v5
+== replaced-held mode=direct LiteDB 5.0.21.0
+second open (direct): ok
+old writes: ok
+new sees old:20, new:200, new2:200 (count 420)
+old sees old:20, old-after:30 (count 50)
+old.Dispose: ok
+now.Dispose: ok
+files: x.db=65536
+at the end: backup:100 (count 100)
+#### v5
+== replaced-held mode=legacy LiteDB 5.0.21.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees backup:100, new:200, old-after:30 (count 330)
+old.Dispose: ok
+now.Dispose: ok
+files: x.db=155648
+at the end: backup:100, new:200, old-after:30 (count 330)
+#### v5
+== replaced-held mode=shared LiteDB 5.0.21.0
+second open (direct): ok
+old writes: ok
+new sees backup:100, new:200, new2:200 (count 500)
+old sees backup:100, new:200, old-after:30 (count 330)
+old.Dispose: ok
+now.Dispose: ok
+files: x.db=155648
+at the end: backup:100, new:200, old-after:30 (count 330)
+#### v5
+== renamed mode=direct LiteDB 5.0.21.0
+child y: admitted, wrote 50; sees old:20, child:50 (count 70)
+child x: admitted, wrote 50; sees child:50 (count 50)
+files: x.db=49152, y.db=49152
+old writes: LiteException: request page must be less or equals lastest page in data file
+old sees LiteException: request page must be less or equals lastest page in data file
+old.Dispose: ok
+files: x.db=49152, y.db=49152
+x: child:50 (count 50)
+y: old:20, child:50 (count 70)

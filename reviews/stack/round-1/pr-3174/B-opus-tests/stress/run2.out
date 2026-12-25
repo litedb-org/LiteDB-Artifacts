@@ -1,0 +1,90 @@
+kills=0
+a.db log=-1
+a.db: acked 806 have 806 missing 0
+b.db log=-1
+b.db: acked 882 have 882 missing 0
+p2 read LiteDB.LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/b-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+   at LiteDB.Engine.RebuildRecovery.EnsureAvailable(EngineSettings settings, String canonicalFilename) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Engine/Services/RebuildRecovery.cs:line 59
+   at LiteDB.Client.Shared.NativeAdmission.Normalize(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/NativeAdmission.cs:line 53
+   at LiteDB.SharedEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/SharedEngine.cs:line 51
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Structures/ConnectionString.cs:line 406
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Database/LiteDatabase.cs:line 56
+   at P.Work(Int32 t, Stopwatch until) in /tmp/scratchpad/s/Program.cs:line 37
+
+p1 tx LiteDB.LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/a-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+   at LiteDB.Engine.RebuildRecovery.EnsureAvailable(EngineSettings settings, String canonicalFilename) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Engine/Services/RebuildRecovery.cs:line 59
+   at LiteDB.Client.Shared.NativeAdmission.Normalize(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/NativeAdmission.cs:line 53
+   at LiteDB.SharedEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/SharedEngine.cs:line 51
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Structures/ConnectionString.cs:line 406
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Database/LiteDatabase.cs:line 56
+   at P.Work(Int32 t, Stopwatch until) in /tmp/scratchpad/s/Program.cs:line 42
+
+p2 readonly LiteDB.LiteException: Rebuild recovery is incomplete. A writable open is required to finish recovery. Preserve the data, WAL, backup, temporary and recovery files.
+   at LiteDB.Engine.MappedRebuildRecovery.TryRecover(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Engine/Services/MappedRebuildRecovery.cs:line 62
+   at LiteDB.Engine.RebuildRecovery.EnsureAvailable(EngineSettings settings, String canonicalFilename) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Engine/Services/RebuildRecovery.cs:line 55
+   at LiteDB.Client.Shared.NativeAdmission.Normalize(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/NativeAdmission.cs:line 53
+   at LiteDB.SharedEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/SharedEngine.cs:line 51
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Structures/ConnectionString.cs:line 406
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Database/LiteDatabase.cs:line 56
+   at P.Work(Int32 t, Stopwatch until) in /tmp/scratchpad/s/Program.cs:line 38
+
+p1 read LiteDB.LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/a-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+   at LiteDB.Engine.RebuildRecovery.EnsureAvailable(EngineSettings settings, String canonicalFilename) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Engine/Services/RebuildRecovery.cs:line 59
+   at LiteDB.Client.Shared.NativeAdmission.Normalize(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/NativeAdmission.cs:line 53
+   at LiteDB.SharedEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/SharedEngine.cs:line 51
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Structures/ConnectionString.cs:line 406
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Database/LiteDatabase.cs:line 56
+   at P.Work(Int32 t, Stopwatch until) in /tmp/scratchpad/s/Program.cs:line 37
+
+p2 insert LiteDB.LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/a-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+   at LiteDB.Engine.RebuildRecovery.EnsureAvailable(EngineSettings settings, String canonicalFilename) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Engine/Services/RebuildRecovery.cs:line 59
+   at LiteDB.Client.Shared.NativeAdmission.Normalize(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/NativeAdmission.cs:line 53
+   at LiteDB.SharedEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Shared/SharedEngine.cs:line 51
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Structures/ConnectionString.cs:line 406
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-17dbdf2f-655cff457c29f606/LiteDB/Client/Database/LiteDatabase.cs:line 56
+   at P.Work(Int32 t, Stopwatch until) in /tmp/scratchpad/s/Program.cs:line 36
+
+
+     35 max      0 err direct | IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+     92 max      0 err direct | IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or databas
+      5 max      0 err insert | IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+      4 max      0 err insert | IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or databas
+      1 max      0 err insert | LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/a-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+      7 max      0 err read | IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+      2 max      0 err read | IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database 
+      1 max      0 err read | LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/a-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+      1 max      0 err read | LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/b-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+      1 max      0 err readonly | LiteException: Rebuild recovery is incomplete. A writable open is required to finish recovery. Preserve the data, WAL, backup, temporary and recovery files.
+     41 max      0 err rebuild | InvalidOperationException: Shared maintenance requires the only participant. Close all other facades and readers first.
+     19 max      0 err rebuild | InvalidOperationException: Shared maintenance requires the only participant. Close all other processes, facades and readers first.
+      2 max      0 err rebuild | IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+      1 max      0 err tx | IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+      1 max      0 err tx | LiteException: Rebuild recovery is incomplete. Database access is blocked by '/tmp/b-opus-s-ff6734ef50204bcf86af0154abf3c404/a-rebuild.db'. Preserve the data, WAL, backup and temporary files; restore a complete database before removing this marker.
+    136 max    109 op direct
+    844 max    824 op insert
+    583 max    482 op read
+    202 max    423 op readonly
+     65 max    439 op rebuild
+     49 max      0 op release
+     40 max    282 op tx
+kills=52
+a.db log=-1
+a.db: acked 674 have 676 missing 0
+b.db log=-1
+b.db: acked 664 have 665 missing 0
+      5 max      0 err direct | IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+     33 max      0 err direct | IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or databas
+    260 max      0 err insert | InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+    188 max      0 err read | InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+     55 max      0 err readonly | InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+     16 max      0 err rebuild | InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+      2 max      0 err rebuild | InvalidOperationException: Shared maintenance requires the only participant. Close all other facades and readers first.
+      4 max      0 err rebuild | InvalidOperationException: Shared maintenance requires the only participant. Close all other processes, facades and readers first.
+     17 max      0 err tx | InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+     38 max    104 op direct
+    358 max    814 op insert
+    253 max    627 op read
+     73 max    284 op readonly
+     22 max    297 op rebuild
+     13 max      0 op release
+     20 max    140 op tx

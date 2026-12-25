@@ -1,0 +1,466 @@
+23:+        [Fact]
+47:+        [Fact]
+86:+        [Theory]
+121:+        [Theory]
+139:+        [Theory]
+160:+        [Theory]
+241:+                if (readOnly) TempFile.ReadAllBytesShared(file.Filename).Should().Equal(before);
+263:+        [Fact]
+267:+            int Skipped(ref CompactSampling state)
+270:+                while (state.Skip()) count++;
+277:+                    state.Skip().Should().BeFalse("every row between skips is sampled");
+282:+            Skipped(ref sampling).Should().Be(0, "fewer misses than a run never skip");
+284:+            var expected = CompactSampling.FirstSkip;
+287:+                Skipped(ref sampling).Should().Be(expected);
+289:+                expected = Math.Min(expected * 2, CompactSampling.MaxSkip);
+291:+            expected.Should().Be(CompactSampling.MaxSkip);
+292:+            Skipped(ref sampling).Should().Be(CompactSampling.MaxSkip);
+295:+            Skipped(ref sampling).Should().Be(CompactSampling.FirstSkip, "a useful row restores the first skip");
+298:+        [Fact]
+357:+        [Fact]
+384:+        [Fact]
+408:+        [Fact]
+424:+        [Fact]
+473:+        [Theory]
+514:+                if (commit) first.Commit().Should().BeTrue();
+532:+                    if (commit)
+611:+        [Fact]
+641:+        [Fact]
+688:+        [Fact]
+723:+        [Fact]
+757:+            DirectProcessHost.BeforeReleaseCompletion = _ => { if (Thread.CurrentThread == releasing) completing.Set(); };
+758:+            DirectProcessHost.MonitorEntryInterrupted = () => { if (Thread.CurrentThread == releasing) observed.Set(); };
+781:+                if (taken) Monitor.Exit(lifecycle);
+836:+        [Fact]
+847:+        [Fact]
+868:+        [Fact]
+881:+                if (!finished.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+896:+        [Fact]
+911:+        [Fact]
+918:+                if (Interlocked.Exchange(ref observed, 1) != 0) return;
+931:+        [Fact]
+953:+        [Fact]
+972:+        [Fact]
+995:+        [Fact]
+1013:+        [Fact]
+1037:+        [Fact]
+1063:+                if (Thread.CurrentThread != worker || commitStateSet.IsSet) return;
+1139:+        [Fact]
+1144:+            var windows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
+1162:+        [Fact]
+1211:+        [Fact]
+1248:+        [Fact]
+1288:+        [Theory]
+1311:+            if (stream == "temp-stream")
+1325:+        [Fact]
+1351:+                    if (value is BsonDocument document) document["t"] = 7;
+1357:+        [Fact]
+1365:+                if (file == DatabaseFileIdentity.CanonicalPath(Filename)) Interlocked.Increment(ref closed);
+1375:+                    if (Volatile.Read(ref closed) == 0) Thread.Sleep(10);
+1392:+        [Fact]
+1438:+                if (value is BsonDocument document && Engine != null) document["seen"] = true;
+1499:+        [Theory]
+1510:+            if (failClose) settings.CheckpointStage = stage =>
+1512:+                if (stage != "data-page") return;
+1525:+                if (file != canonical) return;
+1527:+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+1537:+                opening = Task.Factory.StartNew(() =>
+1554:+                if (closing != null)
+1558:+                if (opening != null) await opening;
+1604:+        [Theory]
+1621:+                    if (foreignThread)
+1633:+        [Theory]
+1658:+                    if (filename != canonical) return;
+1661:+                    if (stage == "replacement-published")
+1668:+                    if (filename != canonical) return;
+1670:+                    var opening = Task.Factory.StartNew(() =>
+1681:+                    if (failAfterRebuild) throw new IOException("maintenance completion probe");
+1688:+                        if (failAfterRebuild) action.Should().Throw<IOException>().WithMessage("maintenance completion probe");
+1710:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+1792:+        [Fact]
+1807:+        [Fact]
+1827:+        [Fact]
+1844:+        [Theory]
+1880:+        [Fact]
+1897:+        [Fact]
+1916:+        [Fact]
+1926:+                if (file != canonical) return;
+1928:+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+1945:+        [Fact]
+1952:+                if (file != DatabaseFileIdentity.CanonicalPath(Filename)) return;
+1954:+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+1990:+        [Fact]
+2028:+        [Fact]
+2048:+        [Fact]
+2059:+        [Fact]
+2075:+        [Fact]
+2117:+        [Fact]
+2120:+            if (!DatabaseFileIdentity.Windows) return;
+2132:+        [Theory]
+2144:+                var factory = new FileStreamFactory(name, null, false, hidden, setHiddenAttribute: path =>
+2180:+        [Theory]
+2208:+                    if (++writes != failAt) return;
+2214:+                if (failAt == 0) db.GetCollection("docs").DeleteMany("_id <= 80").Should().Be(80);
+2223:+            if (failAt != 0)
+2234:+        [Theory]
+2254:+                    if (current != phase) return;
+2302:+        [Theory]
+2341:+        [Theory]
+2357:+        [Theory]
+2388:+        [Theory]
+2399:+        [Fact]
+2415:+        [Theory]
+2566:+                if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return new CallbackFile(path);
+2595:+        [Theory]
+2643:+        [Fact]
+2666:+        [Theory]
+2678:+                if (explicitTransaction) db.BeginTrans();
+2685:+                if (explicitTransaction) db.Rollback();
+2695:+        [Fact]
+2712:+        [Fact]
+2806:+            if (!_checksum.Enabled)
+2811:+                if (_checksum.LegacyConfirmationPosition >= 0 && start <= confirmation && confirmation < start + length)
+2818:+            if (read == 0) return 0;
+2819:+            if (read != _frame.Length) throw new PageChecksumException(FileOrigin.Log, _position);
+2829:+            if (_checksum.JournalBytes != 0)
+2834:+            if (!_checksum.Enabled)
+2837:+                return;
+2858:+            if (!_checksum.Enabled || _checksum.JournalBytes != 0 || _stream.GetType() != typeof(FileStream))
+2861:+                return;
+2892:+            if (count != PAGE_SIZE || _position % PAGE_SIZE != 0)
+2898:+            if (!_checksum.Enabled) return _stream.Seek(offset, origin);
+2901:+            if (position < 0) throw new IOException("Cannot seek before the WAL.");
+2907:+            if (_checksum.Enabled && value % PAGE_SIZE != 0) throw new ArgumentException("WAL length must be page aligned.");
+2913:+            if (_stream.Position > length) _stream.Position = length;
+2914:+            if (_position > value) _position = value;
+2921:+            if (_checksum.Enabled && _checksum.JournalBytes == 0)
+2929:+            if (disposing) _stream.Dispose();
+2953:+        [Theory]
+2973:+                    if (nonzeroPadding)
+2996:+        [Theory]
+3049:+        [Theory]
+3091:+        [Theory]
+3096:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) return;
+3098:+            if (!newFile)
+3120:+                if (before == null) File.Exists(file.Filename).Should().BeFalse();
+3124:+                if (newFile) good.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1, ["value"] = "keep" });
+3130:+        [Theory]
+3135:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) return;
+3140:+                if (missingEntryPoint) throw new EntryPointNotFoundException();
+3155:+        [Theory]
+3163:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) return;
+3174:+                if (fallback) DatabaseMountIdentity.IsFileMount(file.Filename).Should().BeNull();
+3212:+        [Theory]
+3225:+                    if (phase != boundary) return;
+3275:+        [Theory]
+3296:+        [Theory]
+3322:+        [Theory]
+3356:+        [Theory]
+3381:+        [Fact]
+3384:+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+3441:+        [Theory]
+3461:+                if (phase == "wal-after-index-confirmation") appended.Signal();
+3465:+                if (path != logPath) return 0;
+3467:+                if (number == 1) { firstSync.Set(); Wait(releaseFirst); }
+3468:+                if (number == 2) { secondSync.Set(); Wait(releaseSecond); }
+3481:+                if (failingSync != 1)
+3493:+                if (failingSync == 0)
+3500:+                    tasks.Skip(failingSync - 1).Should().OnlyContain(task => task.Result is IOException);
+3534:+        [Theory]
+3557:+                if (phase == "wal-after-index-confirmation") appended.Signal();
+3558:+                if (phase == "wal-before-durable-flush") Interlocked.Increment(ref groupBarriers);
+3562:+                if (path != logPath) return 0;
+3564:+                if (number == 1) { firstSync.Set(); Wait(releaseFirst); }
+3565:+                if (number == 2) { secondSync.Set(); Wait(releaseSecond); }
+3603:+                tasks.Skip(1).Should().OnlyContain(task => task.Result is IOException);
+3606:+                if (checkpoint == 0) syncs.Should().Be(2);
+3668:+        internal static Task<Exception> Start(Action action) => Task.Factory.StartNew(() =>
+3704:+        [Theory]
+3730:+                    if (!syncStarted && phase == "wal-before-durable-flush")
+3738:+                    if (path != logPath) return 0;
+3740:+                    if (syncStarted) { captured.Set(); Wait(release); }
+3765:+                        if (phase == "wal-confirmation-after-write")
+3805:+                        if (leader != null) await Completes(leader);
+3806:+                        if (waiter != null) await Completes(waiter);
+3845:+        [Fact]
+3869:+        [Fact]
+3888:+        [Fact]
+3913:+        [Fact]
+3928:+        [Theory]
+3981:+        [Theory]
+3990:+            var windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+3994:+            if (readOnlyDirectory && Directory.Exists(locks)) Directory.Delete(locks, true);
+3995:+            if (windows) File.SetAttributes(Filename, FileAttributes.ReadOnly);
+3999:+                if (readOnlyDirectory) File.SetUnixFileMode(_directory, (UnixFileMode)0x16d); // 0555
+4014:+                if (readOnlyDirectory) Directory.Exists(locks).Should().BeFalse();
+4019:+        [Theory]
+4048:+        [Fact]
+4064:+        [Fact]
+4075:+        [Theory]
+4090:+        [Theory]
+4095:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
+4103:+            if (immutable) File.SetUnixFileMode(Filename, (UnixFileMode)0x124);
+4106:+                if (immutable)
+4153:+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) File.SetAttributes(Filename, FileAttributes.Normal);
+4163:+            if (File.Exists(Filename)) RestorePermissions();
+4190:+        [Fact]
+4193:+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+4205:+                if (path != filename || stage != "mode-shared-lock") return;
+4206:+                if (++locks != 2) return;
+4208:+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+4233:+                if (opening != null) await opening;
+4271:+        [Fact]
+4332:+                if (phase == "wal-after-index-confirmation") Interlocked.Increment(ref _confirmed);
+4333:+                if (phase != "wal-before-durable-flush" || Interlocked.Increment(ref _barriers) != 1) return;
+4373:+        public static Task<Exception> Run(Action action) => Task.Factory.StartNew(() =>
+4407:+        [Fact]
+4423:+                    if (point == "wal-before-durable-flush" && !held.IsSet)
+4428:+                    if (point == "wal-before-ticket-completion" && held.IsSet) waiting.Set();
+4507:+        [Theory]
+4547:+                if (phase == "wal-after-index-confirmation") appended.Set();
+4552:+                if (path != logPath) return 0;
+4554:+                if (failSync) return 5;
+4568:+                        if (operation == "drop-index") rows.DropIndex("value").Should().BeTrue();
+4569:+                        else if (operation.EndsWith("unique-error") || operation == "upsert-existing")
+4571:+                        else if (operation == "index-error" || operation == "ensure-index")
+4613:+                if (first != null) await Completes(first);
+4618:+            if (failSync)
+4628:+                if (operation.EndsWith("unique-error"))
+4630:+                else if (operation == "index-error") resultError.Should().BeOfType<LiteException>();
+4649:+                if (failSync || !deleted)
+4664:+        [Theory]
+4680:+                if (phase == "wal-after-index-confirmation") appended.Set();
+4685:+                if (path != logPath) return 0;
+4700:+                    if (promoteToWrite)
+4718:+                if (first != null) await Completes(first);
+4730:+        private static Task<Exception> Start(Action action) => Task.Factory.StartNew(() =>
+4775:+        [Fact]
+4821:+                    if (phase == "wal-after-index-confirmation") Interlocked.Increment(ref confirmed);
+4822:+                    if (phase != "wal-before-durable-flush" || Interlocked.Increment(ref barriers) != 1) return;
+4827:+                Task<Exception> Run(Action action) => Task.Factory.StartNew(() =>
+4930:+                if (origin == FileOrigin.Data) position = BasePage.GetPagePosition(pageID);
+4949:+                if (run >= 1000) return true;
+4999:+        [Fact]
+5017:+                if (point == "wal-before-durable-flush" && thread == Volatile.Read(ref firstThread))
+5022:+                if (point == "wal-before-ticket-completion" && thread == Volatile.Read(ref secondThread)) dependent.Set();
+5067:+        [Fact]
+5082:+                if (point != "wal-after-index-confirmation" || Environment.CurrentManagedThreadId != firstThread || ready.IsSet) return;
+5137:+        private static Task<Exception> Run(Action action) => Task.Factory.StartNew(() =>
+5185:+        [Theory]
+5207:+                if (durable) await CheckpointOverPendingTickets(engine, db, logPath, () => Interlocked.Increment(ref acknowledgements));
+5229:+        [Fact]
+5249:+                var missing = new HashSet<uint>(transactions.Skip(1));
+5271:+                if (phase == "wal-after-index-confirmation" && Interlocked.Increment(ref appended) == Writers) allAppended.Set();
+5275:+                if (path != logPath || !commitThreads.ContainsKey(Thread.CurrentThread.ManagedThreadId)) return 0;
+5276:+                if (Interlocked.Increment(ref syncs) != 1) return 0;
+5281:+            Task Start(int id) => Task.Factory.StartNew(() =>
+5320:+            using (var factory = new StreamFactory(raw, null))
+5342:+            if (damage == "checksum") torn[BasePage.P_TRANSACTION_ID] ^= 1;
+5343:+            else if (damage == "zero") Array.Clear(torn, 0, PAGE_SIZE);
+5367:+                    if (!readOnly) db.Checkpoint();
+5369:+                if (readOnly)
+5416:+        [Fact]
+5443:+                    if (phase != "wal-before-batch-flush" || Environment.CurrentManagedThreadId != Volatile.Read(ref aThread)) return;
+5444:+                    if (Interlocked.Increment(ref batches) != 1) return;
+5450:+                    if (Environment.CurrentManagedThreadId == Volatile.Read(ref bThread)) captured.Set();
+5456:+                    a = Task.Factory.StartNew(() =>
+5463:+                    b = Task.Factory.StartNew(() =>
+5471:+                    var c = Task.Factory.StartNew(() => db.GetCollection("c").FindAll()
+5482:+                    if (a != null) await a.WaitAsync(Wait);
+5483:+                    if (b != null) await b.WaitAsync(Wait);
+5533:+        [Theory]
+5569:+                    if (freed)
+5578:+                    if (view == "$dump")
+5605:+        [Fact]
+5653:+            if (freed) other.FindAll().Select(x => x["_id"].AsInt32).Should().Equal(1);
+5666:+            if (freed) empty.Should().BeEquivalentTo(pending);
+5700:+                    if (kind == 0) image[offset + 400] ^= 1;
+5701:+                    else if (kind == 1) Array.Clear(image, offset, WalChecksum.FrameSize);
+5761:+        [Theory]
+5780:+                if (phase == "after-first-ack") ids.Should().Contain(1);
+5811:+        [Theory]
+5830:+                if (phase != "wal-before-durable-flush" || Interlocked.Increment(ref syncs) != 1) return;
+5834:+            var writer = Task.Factory.StartNew<Exception>(() =>
+5849:+                maintenance = Task.Factory.StartNew(() =>
+5851:+                    if (dispose) engine.Dispose();
+5854:+                if (dispose) await Completes(maintenance);
+5863:+                if (dispose)
+5885:+                    if (maintenance != null) await Completes(maintenance);
+5922:+        [Theory]
+5942:+            if (engine is SharedEngine)
+5959:+        [Theory]
+5990:+                if (phase == "wal-after-index-confirmation") appended.Signal();
+5991:+                if (phase != "wal-before-durable-flush") return;
+5993:+                if (number == 1)
+6009:+            Task<Exception> Start(int value) => Task.Factory.StartNew(() =>
+6048:+                if (failSecond)
+6132:+        [Fact]
+6150:+                if (phase == "wal-after-index-confirmation") appended.Set();
+6155:+                if (path != logPath) return 0;
+6169:+                    first = Task.Factory.StartNew(() =>
+6188:+                if (first != null) await Completes(first);
+6200:+            if (secondAcknowledged)
+6211:+        [Theory]
+6231:+                if (phase == "wal-after-index-confirmation") appended.Set();
+6236:+                if (path != logPath) return 0;
+6247:+                    first = Task.Factory.StartNew(() =>
+6255:+                        if (explicitTransaction) db.BeginTrans().Should().BeTrue();
+6257:+                        if (explicitTransaction)
+6272:+                if (first != null) await Completes(first);
+6281:+            if (acknowledged)
+6317:+        [Fact]
+6375:+        [Theory]
+6402:+                if (!syncStarted && phase == "wal-before-durable-flush")
+6410:+                if (path != logPath) return 0;
+6412:+                if (syncStarted)
+6435:+                    if (phase == "wal-confirmation-after-write")
+6470:+                if (leader != null) await Completes(leader);
+6471:+                if (waiter != null) await Completes(waiter);
+6483:+        [Theory]
+6504:+                if (phase != "wal-before-batch-flush") return;
+6535:+                if (queued != null) await Completes(queued);
+6585:+        private static Task<Exception> Start(Action action) => Task.Factory.StartNew(() =>
+6622:+        [Theory]
+6636:+                if (laterWriteFirst)
+6648:+                if (!laterWriteFirst) scenario.Facades[2].GetCollection("rows").Insert(Row(3));
+6659:+        [Theory]
+6691:+        [Theory]
+6718:+        [Fact]
+6855:+                    if (point == pause && Thread.CurrentThread.ManagedThreadId == Volatile.Read(ref _followerThread))
+6860:+                    if (failure == point && point == "wal-before-batch-flush" && Syncs == 1)
+6865:+                    if (path != LogPath) return 0;
+6867:+                    if (number == 1) { _leaderAtSync.Set(); Wait(_releaseLeader); return errno; }
+6905:+                    if (expected.Contains(id)) Assert.Equal<BsonValue>(Row(id), row);
+6994:+        [Theory]
+7035:+                    if (b.IsCompleted) (await b).Should().BeNull("a pending foreign commit must not fail the census");
+7054:+        [Fact]
+7127:+            if (operation == "drop") indexes.Should().NotContain("vec_idx");
+7195:+        [Fact]
+7215:+        [Theory]
+7249:+                if (phase == "wal-after-index-confirmation") appended.Signal();
+7253:+                if (path != logPath || !commitThreads.ContainsKey(Thread.CurrentThread.ManagedThreadId)) return 0;
+7255:+                if (number == 1)
+7262:+                else if (number == 2)
+7271:+            Task<Exception> Start(int id) => Task.Factory.StartNew(() =>
+7276:+                    if (explicitTransaction) db.BeginTrans();
+7278:+                    if (explicitTransaction) db.Commit();
+7299:+                if (failingSync != 1)
+7307:+                    if (failingSync == 0 && !collections && writers == 4)
+7314:+                if (failingSync == 0)
+7324:+                    failures.Skip(failingSync == 2 ? 1 : 0).Should().OnlyContain(error => error is IOException);
+7335:+                    if (failingSync == 2) VerifyImage(durableData, firstWal, writers, collections, 1);
+7352:+        [Theory]
+7375:+                    var tasks = Enumerable.Range(1, 4).Select(worker => Task.Factory.StartNew(() =>
+7382:+                            if (step % 3 == 0) db.Rollback();
+7454:+        [Fact]
+7469:+                    if (length < 0 || offset + length > bytes.Length) continue;
+7505:+        [Theory]
+7533:+                combined.Skip(WalChecksum.FrameSize).Should().Equal(new byte[padding]);
+7543:+                        if (keepPrefix) Buffer.BlockCopy(combined, 0, torn, 0, Math.Min(cut, torn.Length));
+7544:+                        else if (cut < torn.Length) Buffer.BlockCopy(combined, cut, torn, cut, torn.Length - cut);
+7586:+        [Theory]
+7599:+                if (phase == "wal-page-before-write" && ++pages == 2)
+7604:+                    if (partialWrite)
+7612:+                if (phase == "wal-page-after-write" && pages == 2 && !partialWrite)
+7632:+        [Theory]
+7655:+                if (phase == "wal-confirmation-before-write")
+7668:+                    if (persisted == -1)
+7675:+                if (phase == "wal-confirmation-after-write")
+7731:+        [Theory]
+7734:+        public void AlignedPadding_SkipsSetLengthButStillInitializesRequestedZeros(bool initialize)
+7742:+            if (initialize) Array.Clear(expected, WalChecksum.FrameSize, expected.Length - WalChecksum.FrameSize);
+7746:+        [Theory]
+7763:+                if (phase != "wal-confirmation-after-write") return;
+7808:+        [Theory]
+7836:+                    var complete = image.Length >= end && image.Skip(source.Start).Take(WalChecksum.FrameSize)
+7837:+                        .SequenceEqual(source.After.Skip(source.Start).Take(WalChecksum.FrameSize));
+7845:+        [Theory]
+7882:+        [Fact]
+7903:+                        if (stage != "data-page") return;
+7973:+                if (phase == "wal-confirmation-before-write")
+7981:+                if (phase == "wal-confirmation-after-write")
+8072:+        [Theory]
+8090:+            var original = held.Array.Skip(held.Offset).Take(PAGE_SIZE).ToArray();
+8099:+                held.Array.Skip(held.Offset).Take(PAGE_SIZE).Should().Equal(original);
+8100:+                if (rollback) database.Rollback();
+8125:+        [Theory]
+8137:+                if (encrypted)
+8163:+                    if (i == count - 1)
+8228:+            if (enabled) checksum.Reset(Enumerable.Range(0, 16).Select(i => (byte)i).ToArray());
+8261:+        [Fact]
+8288:+        [Fact]
+8313:+        [Fact]
+8341:+        [Fact]
+8351:+        [Fact]
+8369:+        [Fact]
+8373:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux) || IntPtr.Size != 8) return;
+8393:+        [Fact]
+8413:+            IntPtr.Size == 8 && (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) || RuntimeInformation.IsOSPlatform(OSPlatform.Windows));
+8443:+        [Theory]
+8450:+            using var factory = settings.CreateLogFactory();
+8460:+                    stream.IsAsync.Should().Be(durable && RuntimeInformation.IsOSPlatform(OSPlatform.Windows));
+8465:+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+8491:+        [Fact]
+8496:+                FileShare.Read, 65536, RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+8517:+        [Fact]
+8521:+            using var factory = new FileStreamFactory(file.Filename, null, false, false, isLog: true);
+8534:+                    if (stream.IsAsync) writer.Write(expected, offset, 16384);
+8541:+                if (stream.IsAsync) writer.Write(expected, 16384, 16384);
+8554:+        [Fact]
+8560:+                FileShare.ReadWrite, 8192, RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+8565:+                if (stream.IsAsync) writer.Write(new byte[8192], 0, 8192);
+8568:+            if (stream.IsAsync) write.Should().Throw<IOException>().Which.HResult.Should().Be(unchecked((int)0x80070005));
+8574:+        [Theory]
+8618:+        [Theory]
+8638:+                    if (coalesced) writer.WriteFinalPadded(final, 0);
+8648:+        [Theory]
+8655:+            using (var factory = new StreamFactory(source, password))
+8672:+                using var factory = new StreamFactory(bytes, password);
+8677:+                if (throughCandidate) writer.WriteFinalPadded(final, 0);
+8707:+        [Fact]
+8711:+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+8752:+            var mutexName = SharedMutexNameFactory.Create(DatabaseFileIdentity.CanonicalPath(settings.Filename), settings.SharedMutexNameStrategy);
+8770:+            var mutexName = SharedMutexNameFactory.Create(DatabaseFileIdentity.CanonicalPath(settings.Filename), settings.SharedMutexNameStrategy);
+8807:+        [UnixFact]
+8829:+        [UnixFact]
+8847:+        [UnixFact]
+8917:+        [Fact]
+8953:+        [Fact]
+8972:+        [Fact]
+8993:+        [Fact]
+9005:+        [Fact]
+9031:+                if (File.Exists(path)) File.Delete(path);
+9033:+                if (File.Exists(log)) File.Delete(log);
+9037:+        [Fact]
+9056:+        [Fact]
+9096:+                    if (File.Exists(path)) File.Delete(path);
+9125:+                if (value is Row) document["hook"] = true;
+9135:+                if (value is Delegate || value is MemberInfo) return null;
+9140:+                if (type != runtimeType) document["_type"] = SerializeTypeName(runtimeType);
+9147:+                if (value is Row) document["hook"] = true;
+9179:+        [Theory]
+9221:+        [Theory]
+9253:+        [Theory]
+9306:+                if (Fail) throw new IOException("scan read failure");
+9328:+        [Theory]
+9398:+        [Fact]
+9414:+        [Theory]
+9422:+            if (indexed) rows.EnsureIndex("score", "Score");
+9426:+            if (!indexed) BorrowedQueryDiagnostics.BorrowedPredicateExecutions.Should().Be(72);
+9452:+        [Theory]
+9469:+        [Theory]
+9489:+        [Theory]
+9501:+        [Theory]
+9537:+        [Theory]
+9551:+            if (mode == CompactStorageMode.Compact)
+9588:+        [Fact]
+9608:+        [Theory]
+9623:+            if (forUpdate) query.ForUpdate();
+9642:+        [Theory]
+9666:+        [Fact]
+9706:+        [Theory]
+9760:+            [Fact]
+9776:+                        if (!path.EndsWith("-log.db", StringComparison.Ordinal)) return 0;
+9795:+            [Fact]
+9883:+                if (path == null) return;
+9884:+                if (_paths.AddOrUpdate(path, 0, (_, count) => count - 1) <= 0) _paths.TryRemove(path, out _);

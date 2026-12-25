@@ -1,0 +1,78 @@
+diff --git a/LiteDB/Engine/Engine/Delete.cs b/LiteDB/Engine/Engine/Delete.cs
+index dbfcafb94..b5e1d1bf6 100644
+--- a/LiteDB/Engine/Engine/Delete.cs
++++ b/LiteDB/Engine/Engine/Delete.cs
+@@ -73,7 +73,7 @@ namespace LiteDB.Engine
+             if (collection.IsNullOrWhiteSpace()) throw new ArgumentNullException(nameof(collection));
+ 
+             // Shared coordinated reads keep the established query/snapshot ownership path.
+-            if (!_settings.SharedMode && !_settings.DurableCommits && _header.Pragmas.IndexesOrdered && _settings.ReadTransform == null && !collection.StartsWith("$") &&
++            if (!MutX.On("off") && !_settings.SharedMode && !_settings.DurableCommits && _header.Pragmas.IndexesOrdered && (_settings.ReadTransform == null || MutX.On("rt")) && !collection.StartsWith("$") &&
+                 PrimaryKeyDeleteRange.HasShape(predicate))
+             {
+                 return this.DeleteRange(collection, predicate);
+diff --git a/LiteDB/Engine/Services/WalCommitGroup.cs b/LiteDB/Engine/Services/WalCommitGroup.cs
+index 291138905..9f41e125c 100644
+--- a/LiteDB/Engine/Services/WalCommitGroup.cs
++++ b/LiteDB/Engine/Services/WalCommitGroup.cs
+@@ -5,6 +5,7 @@ using System.Threading;
+ 
+ namespace LiteDB.Engine
+ {
++    internal static class MutX { static readonly string M = Environment.GetEnvironmentVariable("MUTX"); internal static bool On(string m) => M == m; }
+     /// <summary>
+     /// Appends are ordered by the header/writer monitors. Device barriers are
+     /// serialized separately and cover exactly the ticket captured before sync.
+@@ -59,7 +60,7 @@ namespace LiteDB.Engine
+         internal void CaptureDependency(TransactionPages pages)
+         {
+             var appended = Interlocked.Read(ref _appended);
+-            if (appended > pages.CommitTicket) pages.CommitTicket = appended;
++            if (!MutX.On("dep") && appended > pages.CommitTicket) pages.CommitTicket = appended;
+         }
+ 
+         internal bool TryCommit(TransactionService transaction, HeaderPage header)
+@@ -118,7 +119,7 @@ namespace LiteDB.Engine
+                     _disk.TestCrashPoint("wal-before-durable-flush");
+ #endif
+                     // Another appender can have stopped the engine since target capture.
+-                    _state.Validate();
++                    if (!MutX.On("stop")) _state.Validate();
+                     _disk.FlushCommitGroup(handle, path);
+ #if DEBUG || TESTING
+                     _disk.TestCrashPoint("wal-after-durable-flush");
+diff --git a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+index d611cbbbc..39c833974 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+@@ -38,7 +38,7 @@ namespace LiteDB.Engine
+             _indexLock.EnterWriteLock();
+             try
+             {
+-                var version = write != null ? _currentReadVersion : Math.Min(_currentReadVersion, _disk.CommitReadVersionLimit);
++                var version = write != null || MutX.On("cap2") ? _currentReadVersion : Math.Min(_currentReadVersion, _disk.CommitReadVersionLimit);
+                 if (write != null) _disk.CaptureCommitDependency(write);
+ #if DEBUG || TESTING
+                 SnapshotCaptured?.Invoke();
+@@ -68,7 +68,7 @@ namespace LiteDB.Engine
+         {
+             var limit = _disk.CommitReadVersionLimit;
+             return _snapshots.Keys.Concat(shared).Concat(limit == int.MaxValue ? Array.Empty<int>() : new[] { limit })
+-                .Concat(_disk.PendingCommitVersions)
++                .Concat(MutX.On("live") ? new int[0] : _disk.PendingCommitVersions)
+                 .Distinct().OrderBy(version => version).ToArray();
+         }
+ 
+diff --git a/LiteDB/Engine/Services/WalIndexService.cs b/LiteDB/Engine/Services/WalIndexService.cs
+index 1780ea5ae..b26aa957c 100644
+--- a/LiteDB/Engine/Services/WalIndexService.cs
++++ b/LiteDB/Engine/Services/WalIndexService.cs
+@@ -61,7 +61,7 @@ namespace LiteDB.Engine
+ 
+                 try
+                 {
+-                    return Math.Min(_currentReadVersion, _disk.CommitReadVersionLimit);
++                    return MutX.On("cap") ? _currentReadVersion : Math.Min(_currentReadVersion, _disk.CommitReadVersionLimit);
+                 }
+                 finally
+                 {

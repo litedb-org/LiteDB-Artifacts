@@ -1,0 +1,70 @@
+0.0.0.0
+      300 updated 300
+loop-update-same                         2411 ms  ok
+      left 257
+loop-delete-same                          335 ms  ok
+      iterated 300 count 600
+loop-insert-same                         2192 ms  ok
+      o 300 via1 300
+loop-other-instance                      1782 ms  ok
+      begin True again False
+      count in 1
+      rb True count 0 commit-none False rollback-none False
+      commit True 1
+trans-basic                                60 ms  ok
+      z 300
+trans-with-reader                          52 ms  ok
+      count 1
+trans-dispose-uncommitted                  97 ms  ok
+      other done while open: False
+      count 2
+trans-other-thread-write                 1574 ms  ok
+      read on 300
+      n 301
+dispose-open-reader                        90 ms  ok
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+delete-recreate                           206 ms  ok
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+delete-recreate-nd                        103 ms  ok
+      restored: {"_id":1,"v":"old","n":1}
+copy-restore                               76 ms  ok
+      restored: {"_id":1,"v":"new","n":1};{"_id":2,"v":"x","n":2}
+copy-restore-nd                            94 ms  ok
+move                                       44 ms  EX IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database alias. <- LocalConflictException: Incompatible local Direct/Shared access or database alias.
+      Upgrade=true: InvalidOperationException Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings. <- Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+      Initial Size=10MB: InvalidOperationException Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings. <- Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+      Auto-Rebuild=true: InvalidOperationException Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings. <- Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+      ReadOnly=true: 1
+      Collation=en-US/IgnoreCase: 1
+      Password=abc: InvalidOperationException Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings. <- Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+settings-differ                            52 ms  ok
+rebuild-with-peer                          41 ms  EX InvalidOperationException: Shared maintenance requires the only participant. Close all other facades and readers first.
+      to 00:01:00 cp 1000 uv 0 utc False
+      cp 200 uv 5 utc True
+pragma                                     57 ms  ok
+      1000000
+fs                                        149 ms  ok
+      1000
+fs-read-while-write                        54 ms  ok
+      exited True 239ms code 0
+      n 20
+exit-no-dispose                           282 ms  ok
+      end 5003
+open-during-long-op                      8320 ms  EX IOException: Protected Shared storage validation timed out.
+      end 5003
+open-during-long-trans                   8357 ms  EX IOException: Protected Shared storage validation timed out.
+      end 5002
+peer-paused-idle                         8427 ms  EX IOException: Protected Shared storage validation timed out.
+      n 1
+      insert finished within 8s: False 8000
+peer-paused-attached                    10456 ms  ok
+      cpu ms in 10 s idle: 140.766
+idle-cpu                                11547 ms  ok

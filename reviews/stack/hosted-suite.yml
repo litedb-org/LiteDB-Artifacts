@@ -1,0 +1,200 @@
+# Hosted test run for a throwaway branch of the fork. How to use it: HOSTED-SUITE.md next to this file.
+# Never commit it to a v6/review-fixes-* branch.
+name: tmp hosted suite
+on:
+  push:
+    branches: ['tmp/**']
+permissions:
+  contents: read
+
+# ---- Settings: edit these lines ------------------------------------------------------------------------------
+env:
+  # Any of: net8.0 net10.0 net481 net462. The last two always run on Windows.
+  FRAMEWORKS: 'net8.0'
+  # Any of: ubuntu-latest windows-latest macos-latest. For net8.0 and net10.0.
+  OSES: 'ubuntu-latest'
+  # Empty: the complete suite. Otherwise a VSTest filter for net8.0 and net10.0; all of it is one session of at
+  # most 300 seconds. Example: 'FullyQualifiedName~TransactionHandle|FullyQualifiedName~SharedLinger'
+  FILTER: ''
+  # Empty: the complete suite. Otherwise full class names, separated by spaces, for net481 and net462.
+  # Example: 'LiteDB.Tests.Engine.TransactionHandle_Tests LiteDB.Tests.Issues.Issue2814Backoff_Tests'
+  CLASSES: ''
+# --------------------------------------------------------------------------------------------------------------
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      core: ${{ steps.plan.outputs.core }}
+      framework: ${{ steps.plan.outputs.framework }}
+    steps:
+      - id: plan
+        shell: python3 {0}
+        run: |
+          import json, os
+          frameworks, oses = os.environ['FRAMEWORKS'].split(), os.environ['OSES'].split()
+          unknown = set(frameworks) - {'net8.0', 'net10.0', 'net481', 'net462'}
+          if unknown or not frameworks: raise SystemExit(f'FRAMEWORKS: {unknown or "empty"}')
+          shards = ['filter'] if os.environ['FILTER'].strip() else ['1/2', '2/2']
+          sessions = ['classes'] if os.environ['CLASSES'].strip() else ['engine', 'query-issues-regressions', 'complement']
+          core = [dict(os=o, framework=f, major=f[3:-2], shard=s, id=s[0]) for f in frameworks if '.' in f for o in oses for s in shards]
+          old = [dict(framework=f, session=s) for f in frameworks if '.' not in f for s in sessions]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'core={json.dumps(core)}\nframework={json.dumps(old)}\n')
+
+  core:
+    name: ${{ matrix.framework }} ${{ matrix.os }} ${{ matrix.shard }}
+    needs: plan
+    if: needs.plan.outputs.core != '[]'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.core) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      # Branches with #3228 fetch the fixtures with git; older ones still download them from raw.githubusercontent.com.
+      - if: hashFiles('.github/actions/pinned-fixtures/action.yml') != ''
+        uses: ./.github/actions/pinned-fixtures
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - run: dotnet build LiteDB.Tests/LiteDB.Tests.csproj -c Release -f ${{ matrix.framework }} -p:TestingEnabled=true
+      # The script and the limits of the CI: 300 s per session, 40 min per step.
+      - shell: pwsh
+        timeout-minutes: 40
+        run: |
+          if ($env:FILTER.Trim()) { ./scripts/run-ci-tests.ps1 -RuntimeMajor ${{ matrix.major }} -Framework ${{ matrix.framework }} -Filter $env:FILTER.Trim() -ResultFile TestResults-filter.trx }
+          else { ./scripts/run-ci-tests.ps1 -RuntimeMajor ${{ matrix.major }} -Framework ${{ matrix.framework }} -PartitionSuite -PartitionShard ${{ matrix.shard }} }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.framework }}-${{ matrix.os }}-${{ matrix.id }}
+          path: |
+            LiteDB.Tests/TestResults/*.trx
+            LiteDB.Tests/TestResults/discovered-tests.txt
+
+  framework:
+    name: ${{ matrix.framework }} windows-latest ${{ matrix.session }}
+    needs: plan
+    if: needs.plan.outputs.framework != '[]'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.framework) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      # Branches with #3228 fetch the fixtures with git; older ones still download them from raw.githubusercontent.com.
+      - if: hashFiles('.github/actions/pinned-fixtures/action.yml') != ''
+        uses: ./.github/actions/pinned-fixtures
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - run: dotnet build LiteDB.Tests/LiteDB.Tests.csproj -c Release -f ${{ matrix.framework }} -p:TestingEnabled=true
+      # Not "dotnet test": it finds no tests in this assembly and is green all the same.
+      - shell: pwsh
+        env:
+          LITEDB_EXPECTED_RUNTIME_MAJOR: '4'
+          LITEDB_EXPECTED_ARCHITECTURE: x64
+        run: |
+          $runner = Join-Path $env:USERPROFILE '.nuget\packages\xunit.runner.console\2.9.2\tools\${{ matrix.framework }}\xunit.console.exe'
+          $sessions = @{
+            'engine' = @('LiteDB.Tests.Engine')
+            'query-issues-regressions' = @('LiteDB.Tests.QueryTest', 'LiteDB.Tests.Issues', 'LiteDB.Tests.Regressions')
+          }
+          $session = '${{ matrix.session }}'
+          if ($session -eq 'classes') { $filters = @(-split $env:CLASSES | ForEach-Object { '-class'; $_ }) }
+          elseif ($session -eq 'complement') { $filters = @($sessions.Values | ForEach-Object { $_ } | ForEach-Object { '-nonamespace'; $_ }) }
+          else { $filters = @($sessions[$session] | ForEach-Object { '-namespace'; $_ }) }
+          New-Item -ItemType Directory -Force results | Out-Null
+          & $runner 'LiteDB.Tests\bin\Release\${{ matrix.framework }}\LiteDB.Tests.dll' -nologo -xml "results\$session.xml" @filters
+          exit $LASTEXITCODE
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.framework }}-windows-latest-${{ matrix.session }}
+          path: results/*.xml
+
+  # A green test job alone does not prove that anything ran. This job compares the results with what should have run.
+  executed:
+    needs: [plan, core, framework]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: results }
+      - shell: python3 {0}
+        env:
+          CORE: ${{ needs.plan.outputs.core }}
+          OLD: ${{ needs.plan.outputs.framework }}
+        run: |
+          import collections, glob, json, os, re, sys
+          import xml.etree.ElementTree as ET
+          problems, legs = [], collections.OrderedDict()
+          def outcome(leg, name, result): legs[leg].append((name, result))
+          for job in json.loads(os.environ['CORE']):
+              legs.setdefault(f"{job['framework']} {job['os']}", [])
+          for job in json.loads(os.environ['OLD']):
+              legs.setdefault(f"{job['framework']} windows-latest", [])
+          listed = collections.defaultdict(set)
+          def session(leg, name, count):
+              print(f'  {leg}: {name}: {count} results')
+              if not count: problems.append(f'{leg}: {name} ran no test')
+          for job in json.loads(os.environ['CORE']):
+              leg = f"{job['framework']} {job['os']}"
+              folder = f"results/results-{job['framework']}-{job['os']}-{job['id']}"
+              files = sorted(glob.glob(folder + '/**/*.trx', recursive=True))
+              if not files: problems.append(f"{leg}: no results of {job['shard']}")
+              for path in files:
+                  root = ET.parse(path).getroot()
+                  tag = lambda name: '{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}' + name
+                  methods = {}
+                  for test in root.iter(tag('UnitTest')):
+                      method = test.find(tag('TestMethod'))
+                      methods[test.get('id')] = method.get('className') + '.' + method.get('name').split('(')[0]
+                  ran = [(methods[r.get('testId')], r.get('outcome')) for r in root.iter(tag('UnitTestResult'))]
+                  # Every session repeats this class as a guard; it is counted where it belongs.
+                  own = [x for x in ran if '.TestHost_Tests.' not in x[0]]
+                  session(leg, os.path.basename(path), len(own))
+                  for name, result in own: outcome(leg, name, {'NotExecuted': 'skipped', 'Passed': 'passed'}.get(result, 'failed'))
+              for path in glob.glob(folder + '/**/discovered-tests.txt', recursive=True):
+                  listed[leg] |= {line.strip().split('(')[0] for line in open(path, encoding='utf-8-sig') if line.strip()}
+          for job in json.loads(os.environ['OLD']):
+              leg = f"{job['framework']} windows-latest"
+              files = glob.glob(f"results/results-{job['framework']}-windows-latest-{job['session']}/**/*.xml", recursive=True)
+              if not files: problems.append(f"{leg}: no results of {job['session']}")
+              for path in files:
+                  tests = list(ET.parse(path).getroot().iter('test'))
+                  session(leg, os.path.basename(path), len(tests))
+                  for test in tests: outcome(leg, test.get('type') + '.' + test.get('method'), {'Pass': 'passed', 'Skip': 'skipped'}.get(test.get('result'), 'failed'))
+          for leg, tests in legs.items():
+              count = collections.Counter(result for _, result in tests)
+              names = {name for name, _ in tests}
+              print(f"RESULT {leg}: {len(tests)} cases of {len(names)} methods, {count['passed']} passed, {count['failed']} failed, {count['skipped']} skipped")
+              if count['failed']: problems.append(f"{leg}: {count['failed']} failed")
+              for name in sorted({name for name, result in tests if result == 'failed'}): print('  FAILED ' + name)
+              modern = '.' in leg.split()[0]
+              if modern and not os.environ['FILTER'].strip():
+                  missing = sorted(name for name in listed[leg] - names if '.TestHost_Tests.' not in name)
+                  print(f'  listed by the assembly: {len(listed[leg])} methods, without a result: {len(missing)}')
+                  if missing or not listed[leg]: problems.append(f'{leg}: {len(missing)} listed methods have no result, for example {missing[:5]}')
+              elif modern:
+                  for part in re.findall(r'FullyQualifiedName~([^|&()]+)', os.environ['FILTER']):
+                      hits = sum(part.strip().lower() in name.lower() for name, _ in tests)
+                      print(f'  filter {part.strip()}: {hits} cases')
+                      if not hits: problems.append(f'{leg}: nothing ran for {part.strip()}')
+              else:
+                  for wanted in os.environ['CLASSES'].split():
+                      hits = sum(name.startswith(wanted + '.') for name, _ in tests)
+                      print(f'  class {wanted}: {hits} cases')
+                      if not hits: problems.append(f'{leg}: nothing ran for {wanted}')
+          for problem in problems: print('::error::' + problem)
+          sys.exit(1 if problems else 0)

@@ -1,0 +1,111 @@
+name: tmp 3187 platform facts
+on:
+  push:
+    branches: ['tmp/review-3187-platform']
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-latest] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "8.0.x\n10.0.x" }
+      - run: |
+          dotnet build plat/plat.csproj -c Release -o out/v6 -v q -nologo
+          rm -rf plat/obj plat/bin
+          dotnet build plat/plat.csproj -c Release -o out/v5 -p:V5=1 -v q -nologo
+      - if: always()
+        run: |
+          set +e
+          sw_vers; mkdir w
+          v6="dotnet $PWD/out/v6/plat.dll"; v5="dotnet $PWD/out/v5/plat.dll"
+          $v6 create w/seed6.db; $v5 create w/seed5.db; chmod 644 w/*.db
+          for fs in APFS HFS+ ExFAT MS-DOS; do
+            echo "=== $fs"
+            hdiutil create -size 40m -fs "$fs" -volname RO$$ w/img.dmg -quiet
+            hdiutil attach w/img.dmg -mountpoint $PWD/w/m -quiet
+            cp w/seed6.db w/m/a.db; cp w/seed5.db w/m/b.db
+            hdiutil detach $PWD/w/m -quiet
+            hdiutil attach w/img.dmg -readonly -mountpoint $PWD/w/m -quiet
+            mount | grep $PWD/w/m; ls -laO w/m
+            for o in "ReadOnly=true" "ReadOnly=true;Admission=unsafe-shared-storage" "ReadOnly=true;Connection=Shared"; do $v6 read $PWD/w/m/a.db "$o"; done
+            $v6 read $PWD/w/m/b.db "ReadOnly=true;Legacy Index Scan=true"
+            $v5 read $PWD/w/m/b.db "ReadOnly=true"
+            hdiutil detach $PWD/w/m -quiet; rm -f w/img.dmg
+          done
+          echo "=== replace while open"
+          for v in "$v6" "$v5"; do for o in "Connection=Shared"; do mkdir -p w/r; $v restore $PWD/w/r/x.db "$o"; rm -rf w/r; done; done
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "8.0.x\n10.0.x" }
+      - shell: pwsh
+        run: |
+          dotnet build plat/plat.csproj -c Release -o out/v6 -v q -nologo
+          Remove-Item -Recurse plat/obj,plat/bin -ErrorAction Ignore
+          dotnet build plat/plat.csproj -c Release -o out/v5 -p:V5=1 -v q -nologo
+      - shell: pwsh
+        if: always()
+        run: |
+          $ErrorActionPreference='Continue'; $PSNativeCommandUseErrorActionPreference=$false
+          $six="$pwd/out/v6/plat.dll"; $five="$pwd/out/v5/plat.dll"; $w="$pwd\w"; mkdir $w | Out-Null
+          echo "=== replace while open (NTFS)"
+          foreach ($v in $six,$five) { Remove-Item "$w\*" -Recurse -Force -EA Ignore; dotnet $v restore "$w\x.db" "Connection=Shared" }
+          echo "=== one share, Direct and Shared in one process"
+          New-SmbShare -Name rev -Path $w -FullAccess "Everyone" | Out-Null
+          foreach ($v in $six,$five) { Remove-Item "$w\*" -Recurse -Force -EA Ignore
+            $o = if ($v -eq $six) { "Admission=unsafe-shared-storage" } else { "" }
+            dotnet $v mixed "\\localhost\rev\m.db" $o
+            dotnet $v rebuild "\\localhost\rev\r.db" $o }
+          echo "=== ImDisk"
+          $env:IMDISK_SILENT_SETUP='1'
+          Invoke-WebRequest https://static.ltr-data.se/files/imdiskinst.exe -OutFile imdiskinst.exe
+          Get-AuthenticodeSignature imdiskinst.exe | Format-List Status,SignerCertificate
+          Start-Process ./imdiskinst.exe -ArgumentList '-y' -Wait -NoNewWindow
+          Start-Sleep 5
+          if (-not (Get-Command imdisk -EA Ignore)) { choco install imdisk -y --no-progress; $env:Path += ';C:\Windows\System32' }
+          imdisk -a -s 64M -m R: -p "/fs:ntfs /q /y"
+          fsutil fsinfo volumeinfo R:\; [IO.DriveInfo]::new('R') | Format-List Name,DriveType,DriveFormat,IsReady
+          foreach ($v in $six,$five) { dotnet $v write "R:\x$(if($v -eq $six){6}else{5}).db"; }
+          dotnet $six write "R:\y.db" "Admission=unsafe-shared-storage"
+          dotnet $six write "R:\z.db" "Connection=Shared"
+          echo "=== FAT32 and exFAT"
+          foreach ($fs in 'FAT32','exFAT') {
+            $vhd="$pwd\$fs.vhdx"
+            "create vdisk file=$vhd maximum=300`nselect vdisk file=$vhd`nattach vdisk`ncreate partition primary`nformat fs=$fs quick`nassign letter=T" | Out-File dp.txt -Encoding ascii
+            diskpart /s dp.txt | Select-Object -Last 3
+            [IO.DriveInfo]::new('T') | Format-List DriveType,DriveFormat
+            dotnet $six rebuildhold "T:\h.db"
+            dotnet $six rebuildhold "T:\s.db" "Connection=Shared"
+            "select vdisk file=$vhd`ndetach vdisk" | Out-File dp.txt -Encoding ascii; diskpart /s dp.txt | Select-Object -Last 1
+          }
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "8.0.x\n10.0.x" }
+      - run: dotnet build plat/plat.csproj -c Release -o out/v6 -v q -nologo
+      - run: |
+          set +e
+          sudo apt-get install -y -q ntfs-3g > /dev/null
+          truncate -s 64M n.img; mkfs.ntfs -F -Q n.img > /dev/null
+          for under in no yes; do
+            m=$PWD/m-$under; mkdir $m; echo "=== ntfs-3g, covered mount below: $under"
+            [ $under = yes ] && sudo mount -t tmpfs none $m
+            loop=$(sudo losetup --show -f n.img)
+            sudo ntfs-3g -o uid=$(id -u),gid=$(id -g) $loop $m
+            grep "$m" /proc/self/mountinfo
+            dotnet out/v6/plat.dll write $m/$under.db
+            sudo umount $m; sudo losetup -d $loop
+          done

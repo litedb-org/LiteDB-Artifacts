@@ -1,0 +1,29 @@
+diff --git a/LiteDB.Tests.SharedMutexHarness/SharedWriterTenureHarness.cs b/LiteDB.Tests.SharedMutexHarness/SharedWriterTenureHarness.cs
+index 0f6f5e6f3..0c9aeb40f 100644
+--- a/LiteDB.Tests.SharedMutexHarness/SharedWriterTenureHarness.cs
++++ b/LiteDB.Tests.SharedMutexHarness/SharedWriterTenureHarness.cs
+@@ -24,6 +24,24 @@ internal static class SharedWriterTenureHarness
+ 
+     internal static bool TryRun(string mode, string filename, string[] args)
+     {
++        if (mode == "review-c-default-open")
++        {
++            var settings = new EngineSettings { Filename = filename };
++            if (args[4] == "legacy") settings.SharedOneFile = false;
++            Console.WriteLine("starting");
++            var watch = System.Diagnostics.Stopwatch.StartNew();
++            SharedEngine reviewEngine = null;
++            try
++            {
++                reviewEngine = new SharedEngine(settings);
++                Console.WriteLine("opened " + watch.ElapsedMilliseconds);
++            }
++            catch (Exception ex) { Console.WriteLine("failed " + watch.ElapsedMilliseconds + " " + ex.GetType().Name + ": " + ex.Message); }
++            Console.ReadLine();
++            reviewEngine?.Dispose();
++            Console.WriteLine("done");
++            return true;
++        }
+         if (mode == "hold-turnstile")
+         {
+             // A waiter queued at the turnstile, to be killed there by the parent.

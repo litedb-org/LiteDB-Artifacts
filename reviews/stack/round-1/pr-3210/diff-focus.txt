@@ -1,0 +1,249 @@
+diff --git a/LiteDB/Client/Shared/SharedEngine.Disposal.cs b/LiteDB/Client/Shared/SharedEngine.Disposal.cs
+index c16d1ce81..c2b408518 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Disposal.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Disposal.cs
+@@ -48,6 +48,7 @@ namespace LiteDB
+             var closed = false;
+             try
+             {
++                this.AtOwnershipStage("before-connection-close");
+                 using (this.OwnershipFrame(() => _owner.IsHeld))
+                 lock (_useLock)
+                 {
+diff --git a/LiteDB/Engine/Disk/DiskReader.cs b/LiteDB/Engine/Disk/DiskReader.cs
+index 2d7578952..b6508bb78 100644
+--- a/LiteDB/Engine/Disk/DiskReader.cs
++++ b/LiteDB/Engine/Disk/DiskReader.cs
+@@ -28,6 +28,7 @@ namespace LiteDB.Engine
+         private readonly Lazy<Stream> _dataStream;
+         private readonly Lazy<Stream> _logStream;
+         private int _disposed;
++        private volatile bool _abandoned;
+         private readonly DataChecksumPolicy _checksums;
+ 
+         public DiskReader(EngineState state, MemoryCache cache, StreamPool dataPool, StreamPool logPool, DataChecksumPolicy checksums = null)
+@@ -44,7 +45,7 @@ namespace LiteDB.Engine
+ 
+         public PageBuffer ReadPage(long position, bool writable, FileOrigin origin)
+         {
+-            if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(DiskReader));
++            if (_abandoned || Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(DiskReader));
+             ENSURE(position % PAGE_SIZE == 0, "invalid page position");
+ 
+             var stream = origin == FileOrigin.Data ?
+@@ -106,6 +107,11 @@ namespace LiteDB.Engine
+         public void Dispose()
+         {
+             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
++            if (_abandoned)
++            {
++                this.CloseStreams();
++                return;
++            }
+             try
+             {
+                 if (_dataStream.IsValueCreated) _dataPool.Return(_dataStream.Value);
+@@ -115,5 +121,28 @@ namespace LiteDB.Engine
+                 if (_logStream.IsValueCreated) _logPool.Return(_logStream.Value);
+             }
+         }
++
++        /// <summary>
++        /// The engine closes while a call may still be reading here: release the files at once. The
++        /// streams never go back to their pools, where the closing checkpoint could rent one that this
++        /// call is still moving. A stream the call opens meanwhile is closed by <see cref="Dispose"/>.
++        /// </summary>
++        internal void Abandon()
++        {
++            _abandoned = true;
++            this.CloseStreams();
++        }
++
++        private void CloseStreams()
++        {
++            try
++            {
++                if (_dataStream.IsValueCreated) _dataPool.Close(_dataStream.Value);
++            }
++            finally
++            {
++                if (_logStream.IsValueCreated) _logPool.Close(_logStream.Value);
++            }
++        }
+     }
+ }
+diff --git a/LiteDB/Engine/Disk/DiskService.Dispose.cs b/LiteDB/Engine/Disk/DiskService.Dispose.cs
+index 1df2f03cd..27902e27a 100644
+--- a/LiteDB/Engine/Disk/DiskService.Dispose.cs
++++ b/LiteDB/Engine/Disk/DiskService.Dispose.cs
+@@ -1,6 +1,7 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Threading;
++using LiteDB.Utils;
+ 
+ namespace LiteDB.Engine
+ {
+@@ -17,8 +18,9 @@ namespace LiteDB.Engine
+             // its preamble, which a refused legacy conversion would then leave behind when the name
+             // is kept next to attached processes. Without a writer this engine wrote nothing, and
+             // the factory reports the same logical length; an open writer may still buffer bytes.
+-            TryAction(() => delete = !_readOnly && _checksums.JournalBytes == 0 && _logFactory.Exists() &&
+-                (_logPool.Writer.IsValueCreated ? _logPool.Writer.Value.Length : _logFactory.GetLength()) == 0, errors);
++            TryAction(() => delete = !_readOnly && this.IsLogEmpty(), errors);
++            // A grouped commit syncs outside the writer's lock, which the look above waited for.
++            TryAction(() => Volatile.Read(ref _commitGroup)?.WaitForSync(), errors);
+             // One-file Shared with truncation next to attached processes: another process may hold
+             // the emptied log open (a cached snapshot, a cached handle) or be attaching. Remove the
+             // name only when nobody else is attached, and keep it that way across the delete.
+@@ -45,6 +47,40 @@ namespace LiteDB.Engine
+             if (errors.Count > 0) throw new AggregateException(errors);
+         }
+ 
++        /// <summary>
++        /// Whether the log file has nothing to keep. A commit of another thread can have passed its last
++        /// check before this close was announced and not have written yet: wait for its batch, as the
++        /// close checkpoint does for a log that is not empty. Batches after it are refused. Otherwise the
++        /// commit could be acknowledged between this look and the deletion.
++        /// </summary>
++        private bool IsLogEmpty()
++        {
++            // A caller's stream is never deleted, and its callbacks may run inside a batch: no wait then.
++            var writer = _logPool.OpensByPath && _logPool.Writer.IsValueCreated ? _logPool.Writer.Value : new object();
++            using (UninterruptedLock.Enter(writer))
++            {
++                return _checksums.JournalBytes == 0 && _logFactory.Exists() &&
++                    (_logPool.Writer.IsValueCreated ? _logPool.Writer.Value.Length : _logFactory.GetLength()) == 0;
++            }
++        }
++
++        /// <summary>
++        /// The cache refuses to go while a page is in use, so a call that was running when the engine
++        /// closed releases it when it ends.
++        /// </summary>
++        internal void DisposeIdleCache()
++        {
++            if (Volatile.Read(ref _disposed) == 0) return;
++            try
++            {
++                _cache.Dispose();
++            }
++            catch (InvalidOperationException)
++            {
++                // Another call still holds a page.
++            }
++        }
++
+         private static void TryDispose(IDisposable disposable)
+         {
+             try
+diff --git a/LiteDB/Engine/Disk/DiskService.WriteFailures.cs b/LiteDB/Engine/Disk/DiskService.WriteFailures.cs
+index e8c1e9fc1..2940bd11d 100644
+--- a/LiteDB/Engine/Disk/DiskService.WriteFailures.cs
++++ b/LiteDB/Engine/Disk/DiskService.WriteFailures.cs
+@@ -37,6 +37,15 @@ namespace LiteDB.Engine
+             return false;
+         }
+ 
++        /// <summary>
++        /// A transaction that a Dispose cut off could not be rolled back: as for any other failed
++        /// rollback, nothing may be written after it. On a closing engine this only records a failed write.
++        /// </summary>
++        internal void StopAfterRollbackFailure(Exception error) => _state.StopAfter("A rollback", error);
++
++        /// <summary>See <see cref="EngineState.Closing"/>.</summary>
++        internal bool EngineClosing => _state.Closing;
++
+         /// <summary>See <see cref="EngineState.RequireNoWriteFailure"/>.</summary>
+         internal void RequireNoWriteFailure()
+         {
+diff --git a/LiteDB/Engine/Disk/StreamFactory/FileStreamFactory.cs b/LiteDB/Engine/Disk/StreamFactory/FileStreamFactory.cs
+index 34d8a90ef..95449c305 100644
+--- a/LiteDB/Engine/Disk/StreamFactory/FileStreamFactory.cs
++++ b/LiteDB/Engine/Disk/StreamFactory/FileStreamFactory.cs
+@@ -27,6 +27,10 @@ namespace LiteDB.Engine
+ #if DEBUG || TESTING
+         internal Action BeforeReadLength;
+         internal Action BeforeValidationOpen;
++
++        // Test hook for the sharing rules of another platform: called before an open (it may throw as the
++        // system would) and again with the stream.
++        internal static Action<string, FileAccess, FileShare, FileStream> AroundOpen;
+ #endif
+ 
+         public FileStreamFactory(
+@@ -106,6 +110,9 @@ namespace LiteDB.Engine
+             FileStream stream;
+             try
+             {
++#if DEBUG || TESTING
++                AroundOpen?.Invoke(_filename, fileAccess, cached ? SharedFileHandles.Share : fileShare, null);
++#endif
+                 stream = cached
+                     ? _handles.Open(_filename, fileMode, fileAccess, PAGE_SIZE, fileOptions)
+                     : new FileStream(_filename,
+@@ -114,6 +121,9 @@ namespace LiteDB.Engine
+                         fileShare,
+                         PAGE_SIZE,
+                         fileOptions);
++#if DEBUG || TESTING
++                AroundOpen?.Invoke(_filename, fileAccess, cached ? SharedFileHandles.Share : fileShare, stream);
++#endif
+             }
+             catch (IOException ex) when (_readonly && !canWrite &&
+                 (ex is FileNotFoundException || ex is DirectoryNotFoundException))
+diff --git a/LiteDB/Engine/LiteEngine.cs b/LiteDB/Engine/LiteEngine.cs
+index 4f2631a2d..479d1a9ca 100644
+--- a/LiteDB/Engine/LiteEngine.cs
++++ b/LiteDB/Engine/LiteEngine.cs
+@@ -438,7 +438,7 @@ namespace LiteDB.Engine
+             if (_host != null)
+             {
+                 _monitor.EnsureWriteAllowed();
+-                return _host.Maintain(() => _host.Engine.Checkpoint());
++                return _host.Maintain(() => _host.Engine.Checkpoint(), _lifetime);
+             }
+             // Fail before a checkpoint journals the header into a caller's log it cannot finish.
+             if (_settings.ReadOnlyStorage && !_settings.ReadOnly && _disk.GetFileLength(FileOrigin.Log) > 0)
+@@ -448,6 +448,7 @@ namespace LiteDB.Engine
+             catch (Exception ex)
+             {
+                 _state.Handle(ex);
++                if (_state.ClosedUnderCall(ex)) throw LiteException.CallCutOff(ex);
+                 throw;
+             }
+         }
+diff --git a/LiteDB/Engine/Services/WalCommitGroup.cs b/LiteDB/Engine/Services/WalCommitGroup.cs
+index 291138905..e0b74a430 100644
+--- a/LiteDB/Engine/Services/WalCommitGroup.cs
++++ b/LiteDB/Engine/Services/WalCommitGroup.cs
+@@ -2,6 +2,7 @@ using System;
+ using System.Collections.Generic;
+ using System.IO;
+ using System.Threading;
++using LiteDB.Utils;
+ 
+ namespace LiteDB.Engine
+ {
+@@ -76,6 +77,21 @@ namespace LiteDB.Engine
+             return true;
+         }
+ 
++        /// <summary>
++        /// The engine is closing: wait for the device sync that is running, if any. It uses the handle of the
++        /// log, so closing the stream does not close the file before the sync ends; the next engine could not
++        /// open its log for writing on Windows until then. No later sync starts, since the engine is disposed.
++        /// The sync needs only the writer monitor besides this one, and a failed sync ends the engine after it
++        /// has left both. Like the syncs of the close checkpoint, this has no time limit.
++        /// </summary>
++        internal void WaitForSync()
++        {
++#if DEBUG || TESTING
++            OwnershipAssertions.RequireNotHeld(_disk.WalWriterLock, "The running sync needs the WAL writer to end.");
++#endif
++            using (UninterruptedLock.Enter(_sync)) { }
++        }
++
+         internal void EnsureDurable(long ticket)
+         {
+             Exception failure = null;

@@ -1,0 +1,162 @@
+
+bb3e305e0b527af61bfda39fa0da8baf7c16f63c LiteDB/Engine/Services/RebuildService.cs
+100:                 reader.Open();
+101: 
+102:                 // open new engine to recive all data readed from FileReader
+103:                 using (var engine = new LiteEngine(new EngineSettings
+104:                 {
+105:                     Filename = tempFilename,
+106:                     RebuildCandidate = true,
+107:                     CompactStorage = compactStorage,
+108:                     Collation = options.Collation ?? currentCollation,
+109:                     Password = options.ResolvePassword(_settings.Password),
+110:                 }))
+111:                 {
+112:                     // copy all database to new Log file with NO checkpoint during all rebuild
+
+bb3e305e0b527af61bfda39fa0da8baf7c16f63c LiteDB/Client/Direct/DirectProcessHost.cs
+70: #endif
+71:             var platform = NativeAdmission.PlatformFailure(settings.Filename);
+72:             IDisposable path = null;
+73:             if (platform != null)
+74:             {
+75:                 // No native call: the full path keys the host, and no path fence can be taken.
+76:                 settings.Filename = Path.GetFullPath(settings.Filename);
+77:                 platform = NativeAdmission.RequirePlatformStorage(settings, platform);
+78:             }
+79:             else
+80:             {
+81:                 NativeAdmission.Normalize(settings);
+82: #if NET8_0_OR_GREATER
+83:                 // Wait for this process's idle Shared close before any gate or path mutex.
+84:                 Shared.SharedParticipantRegistry.ReleaseIdleBeforeExclusive(settings);
+
+bb3e305e0b527af61bfda39fa0da8baf7c16f63c LiteDB/Client/Shared/NativeAdmission.Storage.cs
+122:         /// <summary>A Direct open on a platform without the native lock ABI: an unlocked entry, no native call.</summary>
+123:         internal static NativeAdmission OpenPlatformUnlocked(EngineSettings settings, string reason)
+124:         {
+125:             lock (Gate) return OpenUnlocked(settings, reason);
+126:         }
+127: 
+128:         private static NativeAdmission OpenUnlocked(EngineSettings settings, string reason)
+129:         {
+130:             var key = PathKey(settings.Filename);
+131:             if (Entries.TryGetValue(key, out var entry))
+132:             {
+133:                 if (entry.Shared || entry.File != null) throw new LocalConflictException("Incompatible local Direct/Shared access or database alias.");
+134:                 if (entry.Faulted) throw new IOException("Native replacement failed. Close all local connections before reopening.");
+135:                 entry.References++;
+136:                 return new NativeAdmission(entry);
+137:             }
+138:             entry = new Entry { Key = key, Path = settings.Filename, OffReason = reason, References = 1 };
+139:             Entries.Add(key, entry);
+140:             return new NativeAdmission(entry);
+141:         }
+
+bce0a54311c34aaa993d814577a725a2c11b23b6 LiteDB/Engine/Services/RebuildService.cs
+100:                 reader.Open();
+101: 
+102:                 // open new engine to recive all data readed from FileReader
+103:                 using (var engine = new LiteEngine(new EngineSettings
+104:                 {
+105:                     Filename = tempFilename,
+106:                     RebuildCandidate = true,
+107:                     CompactStorage = compactStorage,
+108:                     Collation = options.Collation ?? currentCollation,
+109:                     Password = options.ResolvePassword(_settings.Password),
+110:                 }))
+111:                 {
+112:                     // copy all database to new Log file with NO checkpoint during all rebuild
+
+bce0a54311c34aaa993d814577a725a2c11b23b6 LiteDB/Client/Direct/DirectProcessHost.cs
+70: #endif
+71:             var platform = NativeAdmission.PlatformFailure(settings.Filename);
+72:             IDisposable path = null;
+73:             if (platform != null)
+74:             {
+75:                 // No native call: the full path keys the host, and no path fence can be taken.
+76:                 settings.Filename = Path.GetFullPath(settings.Filename);
+77:                 platform = NativeAdmission.RequirePlatformStorage(settings, platform);
+78:             }
+79:             else
+80:             {
+81:                 NativeAdmission.Normalize(settings);
+82: #if NET8_0_OR_GREATER
+83:                 // Wait for this process's idle Shared close before any gate or path mutex.
+84:                 Shared.SharedParticipantRegistry.ReleaseIdleBeforeExclusive(settings);
+
+bce0a54311c34aaa993d814577a725a2c11b23b6 LiteDB/Client/Shared/NativeAdmission.Storage.cs
+122:         /// <summary>A Direct open on a platform without the native lock ABI: an unlocked entry, no native call.</summary>
+123:         internal static NativeAdmission OpenPlatformUnlocked(EngineSettings settings, string reason)
+124:         {
+125:             lock (Gate) return OpenUnlocked(settings, reason);
+126:         }
+127: 
+128:         private static NativeAdmission OpenUnlocked(EngineSettings settings, string reason)
+129:         {
+130:             var key = PathKey(settings.Filename);
+131:             if (Entries.TryGetValue(key, out var entry))
+132:             {
+133:                 if (entry.Shared || entry.File != null) throw new LocalConflictException("Incompatible local Direct/Shared access or database alias.");
+134:                 if (entry.Faulted) throw new IOException("Native replacement failed. Close all local connections before reopening.");
+135:                 entry.References++;
+136:                 return new NativeAdmission(entry);
+137:             }
+138:             entry = new Entry { Key = key, Path = settings.Filename, OffReason = reason, References = 1 };
+139:             Entries.Add(key, entry);
+140:             return new NativeAdmission(entry);
+141:         }
+
+15992ab07 LiteDB/Engine/Services/RebuildService.cs
+100:                 reader.Open();
+101: 
+102:                 // open new engine to recive all data readed from FileReader
+103:                 using (var engine = new LiteEngine(new EngineSettings
+104:                 {
+105:                     Filename = tempFilename,
+106:                     RebuildCandidate = true,
+107:                     CompactStorage = compactStorage,
+108:                     Collation = options.Collation ?? currentCollation,
+109:                     Password = options.ResolvePassword(_settings.Password),
+110:                 }))
+111:                 {
+112:                     // copy all database to new Log file with NO checkpoint during all rebuild
+
+15992ab07 LiteDB/Client/Direct/DirectProcessHost.cs
+70: #endif
+71:             var platform = NativeAdmission.PlatformFailure(settings.Filename);
+72:             IDisposable path = null;
+73:             if (platform != null)
+74:             {
+75:                 // No native call: the full path keys the host, and no path fence can be taken.
+76:                 settings.Filename = Path.GetFullPath(settings.Filename);
+77:                 platform = NativeAdmission.RequirePlatformStorage(settings, platform);
+78:             }
+79:             else
+80:             {
+81:                 NativeAdmission.Normalize(settings);
+82: #if NET8_0_OR_GREATER
+83:                 // Wait for this process's idle Shared close before any gate or path mutex.
+84:                 Shared.SharedParticipantRegistry.ReleaseIdleBeforeExclusive(settings);
+
+15992ab07 LiteDB/Client/Shared/NativeAdmission.Storage.cs
+122:         /// <summary>A Direct open on a platform without the native lock ABI: an unlocked entry, no native call.</summary>
+123:         internal static NativeAdmission OpenPlatformUnlocked(EngineSettings settings, string reason)
+124:         {
+125:             lock (Gate) return OpenUnlocked(settings, reason);
+126:         }
+127: 
+128:         private static NativeAdmission OpenUnlocked(EngineSettings settings, string reason)
+129:         {
+130:             var key = PathKey(settings.Filename);
+131:             if (Entries.TryGetValue(key, out var entry))
+132:             {
+133:                 if (entry.Shared || entry.File != null) throw new LocalConflictException("Incompatible local Direct/Shared access or database alias.");
+134:                 if (entry.Faulted) throw new IOException("Native replacement failed. Close all local connections before reopening.");
+135:                 entry.References++;
+136:                 return new NativeAdmission(entry);
+137:             }
+138:             entry = new Entry { Key = key, Path = settings.Filename, OffReason = reason, References = 1 };
+139:             Entries.Add(key, entry);
+140:             return new NativeAdmission(entry);
+141:         }

@@ -1,0 +1,191 @@
+ver => LiteDB, Version=0.0.0.0, Culture=neutral, PublicKeyToken=4ee40123013c9f27
+linq StartsWith Ordinal => [1:bob]
+linq StartsWith OIC => [1:bob,2:Bobby]
+linq StartsWith plain => [1:bob,2:Bobby]
+linq Contains Ordinal => []
+linq Equals ordinal => []
+linq string.Equals ordinal => []
+linq ToLower == => [1:bob]
+linq CurrentCulture => [1:bob,2:Bobby]
+linq InvCulture => [2:Bobby]
+linq IndexOf => [1:bob,2:Bobby]
+linq IndexOf plain => [1:bob,2:Bobby]
+linq CompareTo => EX NotSupportedException: Invalid BsonExpression when converted from Linq expression: x => (x.Name.CompareTo("b") > 0) - Member/method CompareTo(string) is not supported when converting x => (x.Name.CompareTo("b") > 0): x.Name.CompareTo("b") <- NotSupportedException
+linq N<5 => [1:bob]
+linq N<5||null => [1:bob,2:Bobby]
+linq !(N>5) => [1:bob,2:Bobby]
+linq N!=1 => [2:Bobby,3:alice]
+linq N.HasValue => [1:bob,3:alice]
+linq N.Value => [1:bob,2:Bobby]
+linq enum >= => EX InvalidOperationException: Numeric operations are not supported for enums stored by name: Level values are stored as text, which sorts differently. List the wanted values instead, for example `x.Level == Level.Mid || x.Level == Level.High` or `levels.Contains(x.Level)`, or store the enum as a number from the start (BsonMapper.EnumAsInteger).
+linq enum == => [2:Bobby,3:alice]
+linq levels.Contains => [2:Bobby,3:alice]
+linq levelsList.Contains => [2:Bobby,3:alice]
+linq enum var == => [2:Bobby]
+linq enum != => [1:bob,3:alice]
+linq enum Equals => [2:Bobby]
+linq (int)enum => EX InvalidOperationException: Numeric operations are not supported for enums stored by name: Level values are stored as text, which sorts differently. List the wanted values instead, for example `x.Level == Level.Mid || x.Level == Level.High` or `levels.Contains(x.Level)`, or store the enum as a number from the start (BsonMapper.EnumAsInteger).
+linq (int)enum == => [2:Bobby]
+dec Find str => []
+dec EQ dbl => []
+dec EQ dec => [1:bob]
+dec (decimal)d => []
+dec (double)P==d => []
+dec linq dec => [1:bob]
+dec linq lit => [1:bob]
+dec DECIMAL() => [1:bob]
+dec >= => [3:alice]
+dec sql => 0
+dec sql DECIMAL => 1
+dec whole => [2:Bobby]
+dbl = int => [2:Bobby]
+dbl member dec => [1:bob]
+dbl >1 => [2:Bobby,3:alice]
+dec sum => 141.59
+EnsureIndex unique over nonunique => True|EX LiteException(135): Index name 'Name' already exist and is not unique. Try drop index first.|True|True
+EnsureIndex nonunique over unique => False
+EnsureIndex other expr same name => EX LiteException(135): Index name 'ix' already exist with a differnt expression. Try drop index first.
+EnsureIndex case expr => EX LiteException(135): Index name 'Name' already exist with a differnt expression. Try drop index first.
+EnsureIndex unique dup => EX LiteException(110): Cannot insert duplicate key in unique index 'Name'. The duplicate value is '"bob"'.
+EnsureIndex _id unique => False|False
+EnsureIndex Tags => True|True
+inherited id => {"_id":7,"T":"x"}
+inherited id Field fix => 7|_id,T,InvoiceId|2
+ulong => Int64
+ulong big => null
+ulong member => Int64
+ToDocument list => EX LiteException(221): Type 'System.Collections.Generic.List`1[[System.Int32, System.Private.CoreLib, Version=8.0.0.0, Culture=neutral, PublicKeyToken=7cec85d7bea7798e]]' cannot be mapped as a root document (serialized as Array). Use a document DTO or RegisterType with a document serializer.
+ToDocument array => EX LiteException(221): Type 'System.Int32[]' cannot be mapped as a root document (serialized as Array). Use a document DTO or RegisterType with a document serializer.
+Serialize list => [1]
+ToDocument dict => {"a":1}
+ToDocument null => EX ArgumentNullException: Value cannot be null. (Parameter 'entity')
+map fail => EX LiteException(221): Error deserializing 'Bad.V' from String: Unable to cast object of type 'System.String' to type 'System.Int32'. <- InvalidCastException
+map double->int => EX LiteException(221): Error deserializing 'Bad.V' from Double: Unable to cast object of type 'System.Double' to type 'System.Int32'. <- InvalidCastException
+map null->int => EX NullReferenceException: Object reference not set to an instance of an object.
+Min empty => null|null|0|null|null
+Min nonempty => null
+dict de => {"_id":1,"Map":{"9.9":1}}|9,9|EX LiteException(221): Error deserializing 'DictE.Map' from Document: 9,9 is not a valid value for Double. (Parameter 'value'). <- ArgumentException|EX ArgumentException: 9,9 is not a valid value for Double. (Parameter 'value') <- FormatException
+Global late => True
+Select First => [alice,Bobby]
+Select anon => 3
+Query.All desc => [2:Bobby,1:bob,3:alice]
+GroupBy => 3
+FindOne => 1:bob
+SQL agg => [{"c":3,"s":{"$numberDecimal":"141.59"},"m":9}]
+SQL insert/upd/del => null
+Count pred => 1|True|3
+Update miss => False|True|True|2
+Insert dup => EX LiteException(110): Cannot insert duplicate key in unique index '_id'. The duplicate value is '1'.
+UpdateMany => 1|bob!
+Include => [1:s]
+BeginTrans nested => True|False|True|False|False
+connection=direct tx => True|False|True|False|False|1
+connection=direct commit other thread => EX LiteException(0): No transaction belongs to this thread, but an explicit transaction is open on another thread. BeginTrans, writes, Commit and Rollback must run synchronously on the same thread; do not await inside the transaction.|True|1
+connection=direct rollback other thread => False|True
+connection=direct BeginTrans other thr dies => HANG>15s
+connection=direct 2nd db in BeginTrans => EX InvalidOperationException: Another Direct facade owns this thread's explicit transaction. Complete it before querying through this facade on the same thread.|EX LiteException(141): Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.|EX InvalidOperationException: Another Direct facade owns this thread's explicit transaction. Complete it before querying through this facade on the same thread.|True|2
+connection=direct after dispose => EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|disp2 ok
+connection=direct missing readonly => EX LiteException(101): File '<R>/f6.db' does not exist and cannot be created in read-only mode. <- FileNotFoundException
+connection=direct missing dir => EX DirectoryNotFoundException: Database directory does not exist: <R>/nodir/x.db
+connection=direct write on readonly => EX IOException: Cannot modify a read-only database.|True|EX IOException: Cannot modify a read-only database.|1|True|EX NotSupportedException: Cannot create an index in a read-only database.|cp|EX IOException: Cannot rebuild a read-only database.
+connection=direct files => [.litedb-admission,x.db]
+connection=direct files while open => [.litedb-admission,x-log.db,x.db]
+connection=direct delete & recreate => ok
+connection=direct restore over => 1|2
+connection=direct restore over move => 1|2
+connection=direct move then open => 1
+connection=direct twice same process => 2
+connection=direct rw + ro same process => EX InvalidOperationException: Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+connection=direct initsize differs => EX InvalidOperationException: Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+connection=direct upgrade differs => EX InvalidOperationException: Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+connection=direct collation differs => EX InvalidOperationException: Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+connection=direct rebuild => 0|1
+connection=direct rebuild w peer => EX InvalidOperationException: Close other Direct facades before checkpointing or replacing database files.|EX InvalidOperationException: Close other Direct facades before checkpointing or replacing database files.|1
+connection=direct rebuild pwd => 1|2
+connection=direct wrong pwd => EX LiteException(217): Invalid password.|EX LiteException(217): This data file is encrypted and needs a password to open
+connection=direct pwd on plain => EX LiteException(216): File is not encrypted.
+connection=direct v4 opts => 0|00:01:00
+connection=direct write in read loop => 5
+connection=direct reader open other write => 9|5
+connection=direct fs => EX LiteException(203): Unexpected token `[EOF]` in position 3.
+connection=direct pragmas => 5|True|00:00:03|10|10485760|EX LiteException(0): Pragma `NOPE` not exist|EX LiteException(0): Pragma CHECKPOINT must be greater or equal to zero|EX LiteException(0): Pragma LIMIT_SIZE must be at least 4 pages (32768 bytes)
+connection=direct async tx => x
+connection=direct collections => [a]|TrueTrue|True|False|TrueFalse
+connection=direct relative path => True
+connection=direct symlink => 1
+connection=direct hardlink/newline names => 1
+connection=direct empty file => 1
+connection=direct text file => EX LiteException(103): File is not a valid LiteDB database format or contains a invalid password.
+connection=direct text file 9k => EX LiteException(103): File is not a valid LiteDB database format or contains a invalid password.
+connection=direct dispose w open reader => EX LiteException(137): This engine instance already disposed.
+connection=shared tx => True|False|True|False|False|1
+connection=shared commit other thread => EX LiteException(0): Complete the explicit transaction on the same thread that called BeginTrans; do not await inside it.|True|1
+connection=shared rollback other thread => False|True
+connection=shared BeginTrans other thr dies => EX LiteException(0): The explicit transaction owner thread exited. Its uncommitted work was discarded; begin a new transaction on one thread.
+connection=shared 2nd db in BeginTrans => EX InvalidOperationException: Another connection (Shared facade) owns the writable transaction on this thread. Complete it before using this facade on the same thread.|EX LiteException(141): Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.|EX InvalidOperationException: Another connection (Shared facade) owns the writable transaction on this thread. Complete it before using this facade on the same thread.|True|2
+connection=shared after dispose => EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|EX LiteException(137): This engine instance already disposed.|disp2 ok
+connection=shared missing readonly => EX FileNotFoundException: Database does not exist.
+connection=shared missing dir => EX DirectoryNotFoundException: Database directory does not exist: <R>/nodir/x.db
+connection=shared write on readonly => EX IOException: Cannot modify a read-only database.|True|EX IOException: Cannot modify a read-only database.|1|True|EX NotSupportedException: Cannot create an index in a read-only database.|cp|EX IOException: Cannot rebuild a read-only database.
+connection=shared files => [.litedb-admission,x.db,x.db-lock]
+connection=shared files while open => [.litedb-admission,x-log.db,x.db,x.db-lock]
+connection=shared delete & recreate => ok
+connection=shared restore over => 1|2
+connection=shared restore over move => 1|2
+connection=shared move then open => 1
+connection=shared twice same process => 2
+connection=shared rw + ro same process => 1
+connection=shared initsize differs => 1
+connection=shared upgrade differs => 1
+connection=shared collation differs => EX LiteException(0): Datafile collation 'en-US/None' is different from engine settings. Use Rebuild database to change collation.
+connection=shared rebuild => -24576|1
+connection=shared rebuild w peer => -24576|cp|1
+connection=shared rebuild pwd => 1|4
+connection=shared wrong pwd => EX LiteException(217): Invalid password.|EX LiteException(217): This data file is encrypted and needs a password to open
+connection=shared pwd on plain => EX LiteException(216): File is not encrypted.
+connection=shared v4 opts => 0|00:01:00
+connection=shared write in read loop => 5
+connection=shared reader open other write => 9|5
+connection=shared fs => EX LiteException(203): Unexpected token `[EOF]` in position 3.
+connection=shared pragmas => 5|True|00:00:03|10|10485760|EX LiteException(0): Pragma `NOPE` not exist|EX LiteException(0): Pragma CHECKPOINT must be greater or equal to zero|EX LiteException(0): Pragma LIMIT_SIZE must be at least 4 pages (32768 bytes)
+connection=shared async tx => x
+connection=shared collections => [a]|TrueTrue|True|False|TrueFalse
+connection=shared relative path => True
+connection=shared symlink => 1
+connection=shared hardlink/newline names => 1
+connection=shared empty file => 1
+connection=shared text file => EX LiteException(103): File is not a valid LiteDB database format or contains a invalid password.
+connection=shared text file 9k => EX LiteException(103): File is not a valid LiteDB database format or contains a invalid password.
+connection=shared dispose w open reader => 500
+direct while shared same proc => EX IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database alias. <- LocalConflictException
+direct after shared => 1
+FileStream open after shared => True
+stream db => 1
+stream db readonly => 1|EX IOException: Cannot modify read-only storage without a caller-supplied writable log stream.
+FileStream db => 1
+repo => 2|y|EX InvalidOperationException: Sequence contains no elements|EX InvalidOperationException: Sequence contains no elements|2|True
+json => {"a":1.0,"b":{"$numberLong":"2"},"c":{"$numberDecimal":"3.5"},"d":{"$date":"2020-01-01T00:00:00.0000000Z"},"e":{"$guid":"00000000-0000-0000-0000-000000000000"},"f":{"$binary":"AQ=="},"g":null,"h":{"$minValue":"1"}}
+bson eq => True|-1|False|False
+collname bad => EX LiteException(130): Invalid collection name 'a b': Names cannot start with a digit; use letters, digits, underscores or dollar signs (initial dollar signs are reserved)|EX ArgumentNullException: Value cannot be null. (Parameter 'name')
+CS «filename=a.db;readonly=1» => EX LiteException(0): Invalid connection string value type for `readonly`
+CS «filename=a.db;connection=foo» => EX LiteException(0): Invalid connection string value type for `connection`
+CS «filename=a.db;initial size=abc» => a.db|null|False|Direct|0|False||
+CS «filename=a.db;foo=bar» => a.db|null|False|Direct|0|False||bar
+CS «filename=a.db;upgrade=yes» => EX LiteException(0): Invalid connection string value type for `upgrade`
+CS «filename=a.db;» => a.db|null|False|Direct|0|False||
+CS «filename=a.db;password=» => a.db|null|False|Direct|0|False||
+CS «filename=a.db;password=a;b» => EX FormatException: Expected '=' after a connection option name.
+CS «filename='a;b.db'» => a;b.db|null|False|Direct|0|False||
+CS «filename="a;b.db"» => a;b.db|null|False|Direct|0|False||
+CS «tenant=acme» => tenant=acme|null|False|Direct|0|False||
+CS «Data Source=a.db» => Data Source=a.db|null|False|Direct|0|False||
+CS «my;file.db» => my;file.db|null|False|Direct|0|False||
+CS «C:\x\y.db» => C:\x\y.db|null|False|Direct|0|False||
+CS «filename=C:\x\y.db» => C:\x\y.db|null|False|Direct|0|False||
+CS «filename = a.db ; password = x » => a.db|x|False|Direct|0|False||
+CS «password="a\"b";filename=a» => a|a"b|False|Direct|0|False||
+CS «filename=a.db;collation=en-US/IgnoreCase» => a.db|null|False|Direct|0|False|en-US/IgnoreCase|
+CS «filename=a.db;collation=xx» => EX LiteException(0): Invalid culture name
+CS «filename=a.db;filename=b.db» => b.db|null|False|Direct|0|False||
+CS «filename=a.db;readonly» => EX FormatException: Expected '=' after a connection option name.
+CS «=;» => EX FormatException: Expected a connection option name.

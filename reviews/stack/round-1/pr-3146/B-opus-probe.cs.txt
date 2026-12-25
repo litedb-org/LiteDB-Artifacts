@@ -1,0 +1,53 @@
+using System; using System.Diagnostics; using System.Linq; using System.Threading; using LiteDB;
+var file = args[1]; var cs = "filename=" + file + ";connection=shared" + (args.Length > 2 ? ";" + args[2] : "");
+var w = Stopwatch.StartNew();
+void Log(string s) => Console.WriteLine($"{w.ElapsedMilliseconds,6} ms [{args[0]}] {s}");
+switch (args[0])
+{
+  case "long": // one public transaction that runs for 8 s
+    using (var db = new LiteDatabase(cs)) { var c = db.GetCollection("a"); c.Insert(new BsonDocument{["x"]=1});
+      db.BeginTrans(); c.Insert(new BsonDocument{["x"]=2}); Log("transaction open"); Thread.Sleep(8000); db.Commit(); Log("committed"); }
+    break;
+  case "open":
+    try { using var db = new LiteDatabase(cs); Log("opened"); Log("count " + db.GetCollection("a").Count()); }
+    catch (Exception e) { Log(e.GetType().Name + ": " + e.Message); }
+    break;
+  case "late": // reader disposed after its connection
+    foreach (var tx in new[]{false,true}) {
+      var db = new LiteDatabase(cs); var c = db.GetCollection("b" + tx);
+      c.Insert(Enumerable.Range(0,3000).Select(i => new BsonDocument{["_id"]=i,["s"]=new string('x',500)}));
+      if (tx) db.BeginTrans();
+      var e = c.FindAll().GetEnumerator(); e.MoveNext();
+      try { db.Dispose(); Log("db disposed tx=" + tx); } catch (Exception ex) { Log("db.Dispose: " + ex); }
+      try { e.Dispose(); Log("reader disposed tx=" + tx); } catch (Exception ex) { Log("reader.Dispose: " + ex); }
+    }
+    break;
+  case "late2":
+    foreach (var mode in new[]{"forupdate","commit-then-dispose"}) {
+      var db = new LiteDatabase(cs); var c = db.GetCollection("c");
+      if (c.Count() == 0) c.Insert(Enumerable.Range(0,3000).Select(i => new BsonDocument{["_id"]=i,["s"]=new string('x',500)}));
+      if (mode != "forupdate") db.BeginTrans();
+      var r = mode == "forupdate" ? c.Query().ForUpdate().ExecuteReader() : c.Query().ExecuteReader();
+      r.Read();
+      if (mode != "forupdate") Log("commit " + db.Commit());
+      try { db.Dispose(); Log("db disposed " + mode); } catch (Exception ex) { Log("db.Dispose: " + ex); }
+      try { r.Dispose(); Log("reader disposed " + mode); } catch (Exception ex) { Log("reader.Dispose " + mode + ": " + ex); }
+    }
+    break;
+  case "hang": // a retained reader and a peer that wants the writer
+    { var db = new LiteDatabase(cs); var c = db.GetCollection("c"); c.Insert(Enumerable.Range(0,3000).Select(i => new BsonDocument{["s"]=new string('x',500)}));
+      var r = c.Query().ForUpdate().ExecuteReader(); r.Read(); Log("reader open"); Thread.Sleep(20000); r.Dispose(); db.Dispose(); Log("closed"); }
+    break;
+  case "victim": // killed while it holds the writer; its address space takes time to unmap
+    { var gb = int.Parse(Environment.GetEnvironmentVariable("MB") ?? "1") ; var m = new byte[gb][]; for (var i = 0; i < gb; i++) { m[i] = new byte[1 << 20]; for (var k = 0; k < m[i].Length; k += 4096) m[i][k] = 1; }
+      var db = new LiteDatabase(cs); var c = db.GetCollection("a"); c.Insert(new BsonDocument{["x"]=1}); Log("ready"); Console.ReadLine();
+      db.BeginTrans(); c.Insert(new BsonDocument{["x"]=2}); Log("holding"); Thread.Sleep(60000); GC.KeepAlive(m); }
+    break;
+  case "peer": // attach, then on each input line run one call
+    { var db = new LiteDatabase(cs); var c = db.GetCollection("a"); Log("ready");
+      string line; while ((line = Console.ReadLine()) != null) { Log("start " + line);
+        try { if (line == "read") Log("read ok " + c.FindAll().Count()); else { c.Insert(new BsonDocument{["x"]=9}); Log("write ok"); } }
+        catch (Exception e) { Log(line + " FAILED " + e.GetType().Name + ": " + e.Message + " | " + e.StackTrace.Split((char)10)[0]); } }
+      db.Dispose(); }
+    break;
+}

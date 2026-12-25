@@ -1,0 +1,17 @@
+diff --git a/LiteDB/Client/Direct/DirectProcessHost.cs b/LiteDB/Client/Direct/DirectProcessHost.cs
+index 6c23ddad8..fabcf4248 100644
+--- a/LiteDB/Client/Direct/DirectProcessHost.cs
++++ b/LiteDB/Client/Direct/DirectProcessHost.cs
+@@ -145,6 +145,12 @@ namespace LiteDB.Client.Direct
+ #endif
+                             Monitor.Wait(Gate);
+                         }
++                        else if (!settings.ReadOnly && admission.RegistryKey.File?.ReadOnly == true)
++                        {
++                            // The first admission joined the entry of a host that has closed since. Its lock is the
++                            // closed host's: give it back and take a new one under the gate.
++                            Thread.Yield();
++                        }
+                         else
+                         {
+                             openingKey = admission.RegistryKey;

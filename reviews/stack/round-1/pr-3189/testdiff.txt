@@ -1,0 +1,1257 @@
+diff --git a/LiteDB.Tests/Engine/LegacyConversionOpenReader_Tests.cs b/LiteDB.Tests/Engine/LegacyConversionOpenReader_Tests.cs
+new file mode 100644
+index 000000000..a9e3154a9
+--- /dev/null
++++ b/LiteDB.Tests/Engine/LegacyConversionOpenReader_Tests.cs
+@@ -0,0 +1,215 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using FluentAssertions;
++using LiteDB.Engine;
++using LiteDB.Tests.Regressions;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>
++    /// The first writable open converts a LiteDB 5.x file and empties its log. Another connection of the
++    /// same process may still read rows from that log, which being the only process does not exclude. The
++    /// fixture's 400 rows are in the log only, and a reader fetches them page by page: 100 per batch.
++    /// </summary>
++    public partial class LegacyConversionOpenReader_Tests
++    {
++        private const int Rows = 400;
++        private const string Fixture = "LegacyWalLarge_5_0_21.zip";
++
++        /// <summary>DefaultShared is one-file Shared on .NET 8+ where the platform supports it.</summary>
++        public enum Mode { DefaultShared, TwoFileShared, OneFileShared, Direct }
++
++        [Theory]
++        [InlineData(Mode.DefaultShared, null, true)]
++        [InlineData(Mode.DefaultShared, null, false)]
++        [InlineData(Mode.DefaultShared, "wal-secret", true)]
++        [InlineData(Mode.DefaultShared, "wal-secret", false)]
++        [InlineData(Mode.TwoFileShared, null, true)]
++        [InlineData(Mode.TwoFileShared, null, false)]
++        [InlineData(Mode.TwoFileShared, "wal-secret", true)]
++        [InlineData(Mode.TwoFileShared, "wal-secret", false)]
++        public void A_writable_open_is_refused_until_the_open_reader_is_done(Mode mode, string password, bool sameThread)
++        {
++            using var file = Extract(password, withLog: true, out var data, out var log);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            using (var rows = reading.GetCollection("rows").FindAll().GetEnumerator())
++            {
++                rows.MoveNext().Should().BeTrue();
++                for (var attempt = 0; attempt < 2; attempt++)
++                {
++                    // The writer gives short reads up to one second to finish. This one stays open, on the
++                    // same thread it even has to; the timeout of the database is 60 s.
++                    var clock = System.Diagnostics.Stopwatch.StartNew();
++                    var refused = Run(sameThread, () => InsertOther(file.Filename, password, mode));
++                    clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(30), "the wait for a reader is bounded");
++                    var error = refused.Should().BeOfType<LiteException>().Which;
++                    error.ErrorCode.Should().Be(LiteException.LOCK_TIMEOUT);
++                    error.Message.Should().StartWith("Cannot convert this legacy database").And.Contain("open results of this process");
++                    Read(file.Filename).Should().Equal(data, "a refused conversion changes neither file");
++                    Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++                }
++                Finish(rows).Should().Equal(Enumerable.Range(1, Rows), "the refused writer must not disturb the reader");
++            }
++            // The connection may stay open and may have read a moment ago: only an open result counts.
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            Run(sameThread, () => InsertOther(file.Filename, password, mode)).Should().BeNull();
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            reading.GetCollection("other").Count().Should().Be(1);
++        }
++
++        /// <summary>A transaction owns the write mutex, so a writer on another thread waits for it and then converts.</summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, null)]
++        [InlineData(Mode.DefaultShared, "wal-secret")]
++        [InlineData(Mode.TwoFileShared, null)]
++        public void A_writable_open_waits_for_an_open_transaction_and_then_converts(Mode mode, string password)
++        {
++            using var file = Extract(password, withLog: true, out var data, out var log);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            Task<Exception> writer;
++            using (var transaction = reading.BeginTransaction())
++            {
++                using var rows = transaction.GetCollection("rows").FindAll().GetEnumerator();
++                rows.MoveNext().Should().BeTrue();
++                writer = Task.Run(() => Record.Exception(() => InsertOther(file.Filename, password, mode)));
++                Thread.Sleep(200);
++                writer.IsCompleted.Should().BeFalse("the transaction is still open");
++                Read(file.Filename).Should().Equal(data);
++                Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++                Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++            }
++            writer.Wait(TimeSpan.FromSeconds(30)).Should().BeTrue();
++            writer.Result.Should().BeNull();
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            reading.GetCollection("other").Count().Should().Be(1);
++        }
++
++        /// <summary>In these modes one process opens a file with one access only, which protects the reader too.</summary>
++        [Theory]
++        [InlineData(null)]
++        [InlineData("wal-secret")]
++        public void Direct_mode_keeps_the_reader_as_well(string password) => OneAccessPerProcessKeepsTheReader(Mode.Direct, password);
++
++#if NET8_0_OR_GREATER
++        [OneFileTheory]
++        [InlineData(null)]
++        [InlineData("wal-secret")]
++        public void Explicit_one_file_shared_mode_keeps_the_reader_as_well(string password) => OneAccessPerProcessKeepsTheReader(Mode.OneFileShared, password);
++#endif
++
++        private static void OneAccessPerProcessKeepsTheReader(Mode mode, string password)
++        {
++            using var file = Extract(password, withLog: true, out var data, out var log);
++            using (var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true)))
++            using (var rows = reading.GetCollection("rows").FindAll().GetEnumerator())
++            {
++                rows.MoveNext().Should().BeTrue();
++                foreach (var sameThread in new[] { true, false })
++                    Run(sameThread, () => InsertOther(file.Filename, password, mode)).Should().BeOfType<InvalidOperationException>();
++                Read(file.Filename).Should().Equal(data);
++                Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++                Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++            }
++            InsertOther(file.Filename, password, mode);
++            using var reopened = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: false));
++            reopened.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32).Should().Equal(Enumerable.Range(1, Rows));
++        }
++
++        /// <summary>
++        /// With an empty log there is nothing a conversion could take from a reader, so it runs as in 5.x:
++        /// the reader keeps its snapshot of the data file while the writer converts, changes and checkpoints it.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, null, true)]
++        [InlineData(Mode.DefaultShared, null, false)]
++        [InlineData(Mode.DefaultShared, "wal-secret", true)]
++        [InlineData(Mode.TwoFileShared, null, true)]
++        public void An_open_reader_keeps_its_snapshot_when_a_file_without_a_log_is_converted(Mode mode, string password, bool sameThread)
++        {
++            using var file = Extract(password, withLog: false, out _, out _);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            using (var rows = reading.GetCollection("rows").FindAll().GetEnumerator())
++            {
++                rows.MoveNext().Should().BeTrue();
++                Run(sameThread, () =>
++                {
++                    using var writing = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: false));
++                    var target = writing.GetCollection("rows");
++                    target.DeleteMany("_id > 200").Should().Be(Rows - 200);
++                    target.Insert(Enumerable.Range(1000, 300).Select(id =>
++                        new BsonDocument { ["_id"] = id, ["value"] = -id, ["pad"] = new string('y', 1000) }));
++                    writing.Checkpoint();
++                }).Should().BeNull();
++                Finish(rows).Should().Equal(Enumerable.Range(1, Rows), "the reader sees the state it started from");
++            }
++            reading.GetCollection("rows").Count().Should().Be(500);
++        }
++
++        // Without a log: the same rows after the checkpoint of a clean close by 5.0.21.
++        private static TempFile Extract(string password, bool withLog, out byte[] data, out byte[] log)
++        {
++            var prefix = (withLog ? "" : "closed-") + (password == null ? "plain" : "encrypted");
++            data = ConvertedWalFiles.Entry(Fixture, prefix + ".db");
++            log = withLog ? ConvertedWalFiles.Entry(Fixture, prefix + "-log.db") : null;
++            var file = new TempFile();
++            File.WriteAllBytes(file.Filename, data);
++            if (withLog) File.WriteAllBytes(FileHelper.GetLogFile(file.Filename), log);
++            return file;
++        }
++
++        private static ConnectionString Connection(string filename, string password, Mode mode, bool readOnly)
++        {
++            var connection = new ConnectionString
++            {
++                Filename = filename, Password = password, ReadOnly = readOnly,
++                Connection = mode == Mode.Direct ? ConnectionType.Direct : ConnectionType.Shared
++            };
++            if (mode == Mode.TwoFileShared) connection.SharedOneFile = false;
++            if (mode == Mode.OneFileShared) connection.SharedOneFile = true;
++            return connection;
++        }
++
++        private static void InsertOther(string filename, string password, Mode mode)
++        {
++            using var db = new LiteDatabase(Connection(filename, password, mode, readOnly: false));
++            db.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 });
++        }
++
++        private static List<int> Finish(IEnumerator<BsonDocument> rows)
++        {
++            var ids = new List<int>();
++            do
++            {
++                var id = rows.Current["_id"].AsInt32;
++                rows.Current["value"].AsInt32.Should().Be(id * 7);
++                rows.Current["pad"].AsString.Should().Be(new string('x', 1000));
++                ids.Add(id);
++            }
++            while (rows.MoveNext());
++            return ids;
++        }
++
++        private static Exception Run(bool sameThread, Action action)
++        {
++            if (sameThread) return Record.Exception(action);
++            Exception failure = null;
++            var thread = new Thread(() => failure = Record.Exception(action)) { IsBackground = true };
++            thread.Start();
++            thread.Join(TimeSpan.FromMinutes(2)).Should().BeTrue();
++            return failure;
++        }
++
++        private static byte[] Read(string filename)
++        {
++            using var stream = new FileStream(filename, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
++            using var bytes = new MemoryStream();
++            stream.CopyTo(bytes);
++            return bytes.ToArray();
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/LegacyConversionReaderWait_Tests.cs b/LiteDB.Tests/Engine/LegacyConversionReaderWait_Tests.cs
+new file mode 100644
+index 000000000..c6783b2ea
+--- /dev/null
++++ b/LiteDB.Tests/Engine/LegacyConversionReaderWait_Tests.cs
+@@ -0,0 +1,414 @@
++using System;
++using System.Collections.Concurrent;
++using System.Diagnostics;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using FluentAssertions;
++using LiteDB.Engine;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>
++    /// Most reads are short, so a conversion gives the open ones up to one second before it refuses. In
++    /// 5.0.21 such reads never failed a writer. The writer waits in turns: between them it holds nothing,
++    /// so that a reader which needs a second read before it can end gets it.
++    /// </summary>
++    public partial class LegacyConversionOpenReader_Tests
++    {
++        [Theory]
++        [InlineData(Mode.DefaultShared, null, 1)]
++        [InlineData(Mode.DefaultShared, null, 4)]
++        [InlineData(Mode.DefaultShared, "wal-secret", 4)]
++        [InlineData(Mode.TwoFileShared, null, 1)]
++        [InlineData(Mode.TwoFileShared, null, 4)]
++        [InlineData(Mode.TwoFileShared, "wal-secret", 4)]
++        public void Short_reads_do_not_refuse_the_first_write(Mode mode, string password, int threads)
++        {
++            for (var attempt = 0; attempt < (mode == Mode.TwoFileShared ? 4 : 10); attempt++)
++            {
++                using var file = Extract(password, withLog: true, out _, out _);
++                using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++                using var stop = new CancellationTokenSource();
++                using var warm = new CountdownEvent(threads);
++                var readers = Enumerable.Range(0, threads).Select(reader => Task.Factory.StartNew(() =>
++                {
++                    for (var read = 0; !stop.IsCancellationRequested; read++)
++                    {
++                        var skip = (read * 37 + reader * 101) % (Rows - 20);
++                        reading.GetCollection("rows").Find(Query.All(), skip, 20).Count().Should().Be(20);
++                        if (read == 2) warm.Signal();
++                    }
++                }, TaskCreationOptions.LongRunning)).ToArray();
++                try
++                {
++                    warm.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                    Run(false, () => InsertOther(file.Filename, password, mode)).Should().BeNull();
++                }
++                finally { stop.Cancel(); }
++                Task.WaitAll(readers);
++                reading.GetCollection("rows").Count().Should().Be(Rows);
++                reading.GetCollection("other").Count().Should().Be(1);
++            }
++        }
++
++        /// <summary>The waiting writer keeps no lock that a reader needs to read on, to finish or to close.</summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, null, false, false)]
++        [InlineData(Mode.DefaultShared, null, false, true)]
++        [InlineData(Mode.DefaultShared, "wal-secret", false, false)]
++        [InlineData(Mode.DefaultShared, null, true, false)]
++        [InlineData(Mode.DefaultShared, null, true, true)]
++        [InlineData(Mode.TwoFileShared, null, false, false)]
++        [InlineData(Mode.TwoFileShared, null, false, true)]
++        [InlineData(Mode.TwoFileShared, "wal-secret", false, false)]
++        [InlineData(Mode.TwoFileShared, null, true, false)]
++        [InlineData(Mode.TwoFileShared, null, true, true)]
++        public void A_reader_that_ends_during_the_wait_lets_the_writer_convert(Mode mode, string password, bool ofTheWriter, bool abandon)
++        {
++            using var file = Extract(password, withLog: true, out var data, out var log);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            using var waits = new Waits();
++            using var writing = waits.Open(file.Filename, password, mode);
++            var rows = (ofTheWriter ? writing : reading).GetCollection("rows").FindAll().GetEnumerator();
++            rows.MoveNext().Should().BeTrue();
++            // A writable open converts the file. In two-file Shared every call is an open, so this read on the
++            // writable connection has done it. In one-file Shared the other connection prevents it.
++            var converted = ofTheWriter && !IsOneFile(mode);
++            if (converted) Read(file.Filename).Should().NotEqual(data, "the read opened the file for writing");
++            else Read(file.Filename).Should().Equal(data, "a read next to an open connection converts nothing");
++
++            Exception failure = null;
++            var writer = new Thread(() => failure = Record.Exception(() =>
++                writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 }))) { IsBackground = true };
++            writer.Start();
++            if (converted)
++            {
++                writer.Join(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                waits.Count.Should().Be(0, "a converted file has nothing to wait for");
++            }
++            else
++            {
++                waits.Started();
++                Read(file.Filename).Should().Equal(data);
++                Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++            }
++            if (!abandon) Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++            rows.Dispose();
++
++            writer.Join(TimeSpan.FromMinutes(1)).Should().BeTrue();
++            failure.Should().BeNull();
++            foreach (var db in new[] { reading, writing })
++            {
++                db.GetCollection("rows").Count().Should().Be(Rows);
++                db.GetCollection("other").Count().Should().Be(1);
++            }
++        }
++
++        /// <summary>
++        /// Reads that keep starting cannot keep the writer waiting: one that starts during a turn is answered
++        /// after it. In two-file Shared a connection that has read before would otherwise start it at once,
++        /// from its cached snapshot.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, null)]
++        [InlineData(Mode.TwoFileShared, null)]
++        [InlineData(Mode.TwoFileShared, "wal-secret")]
++        public void A_read_that_starts_during_a_turn_is_answered_after_it(Mode mode, string password)
++        {
++            using var file = Extract(password, withLog: true, out _, out _);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            for (var read = 0; read < 4; read++) reading.GetCollection("rows").Count().Should().Be(Rows);
++            var rows = reading.GetCollection("rows").FindAll().GetEnumerator();
++            rows.MoveNext().Should().BeTrue();
++            Task<int> late = null;
++            var answered = false;
++            using var waits = new Waits();
++            // Runs once, on the writer's thread and inside its turn.
++            waits.First = () =>
++            {
++                late = Task.Factory.StartNew(() => reading.GetCollection("rows").Count(), TaskCreationOptions.LongRunning);
++                answered = late.Wait(300);
++            };
++            using var writing = waits.Open(file.Filename, password, mode);
++            var writer = Task.Factory.StartNew(() => writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 }), TaskCreationOptions.LongRunning);
++            waits.Started();
++            Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++            rows.Dispose();
++
++            writer.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++            answered.Should().BeFalse("the writer holds back new reads during its turn");
++            late.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++            late.Result.Should().Be(Rows);
++            reading.GetCollection("other").Count().Should().Be(1);
++        }
++
++        /// <summary>
++        /// Loops over one result that read again for its rows, on the same or on a second connection. The inner
++        /// read needs the mutex that the waiting writer uses, and the outer result cannot end before it.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, null, 1, false)]
++        [InlineData(Mode.DefaultShared, null, 1, true)]
++        [InlineData(Mode.DefaultShared, null, 4, false)]
++        [InlineData(Mode.DefaultShared, "wal-secret", 4, true)]
++        [InlineData(Mode.TwoFileShared, null, 1, false)]
++        [InlineData(Mode.TwoFileShared, null, 1, true)]
++        [InlineData(Mode.TwoFileShared, null, 4, false)]
++        [InlineData(Mode.TwoFileShared, "wal-secret", 4, true)]
++        public void A_reader_that_reads_again_before_it_ends_lets_the_writer_convert(Mode mode, string password, int loops, bool secondConnection)
++        {
++            using var file = Extract(password, withLog: true, out _, out _);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            using var other = secondConnection ? new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true)) : null;
++            using var waits = new Waits();
++            using var writing = waits.Open(file.Filename, password, mode);
++            // Repeated reads of a two-file connection first create its coordination files, which takes as long as the disk needs.
++            foreach (var db in new[] { reading, other })
++                for (var read = 0; read < 3; read++) db?.GetCollection("rows").Count().Should().Be(Rows);
++            using var open = new CountdownEvent(loops);
++            var readers = Enumerable.Range(0, loops).Select(_ => Task.Factory.StartNew(() =>
++            {
++                using var rows = reading.GetCollection("rows").FindAll().GetEnumerator();
++                rows.MoveNext().Should().BeTrue();
++                open.Signal();
++                waits.Started();
++                for (var id = 1; id <= 2; id++)
++                    (other ?? reading).GetCollection("rows").FindById(id)["value"].AsInt32.Should().Be(id * 7);
++                Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++            }, TaskCreationOptions.LongRunning)).ToArray();
++            open.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++
++            Run(false, () => writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 })).Should().BeNull();
++            Task.WaitAll(readers, TimeSpan.FromMinutes(1)).Should().BeTrue();
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            reading.GetCollection("other").Count().Should().Be(1);
++        }
++
++        /// <summary>
++        /// Such loops without any pause may keep the writer out, which is documented. Then it is refused as
++        /// always, nothing changes, no read fails, and the write succeeds once the loops stop.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, 1)]
++        [InlineData(Mode.DefaultShared, 4)]
++        [InlineData(Mode.TwoFileShared, 1)]
++        [InlineData(Mode.TwoFileShared, 4)]
++        public void Endless_loops_that_read_again_are_never_harmed(Mode mode, int loops)
++        {
++            using var file = Extract(null, withLog: true, out var data, out var log);
++            using var reading = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true));
++            using var stop = new CancellationTokenSource();
++            using var warm = new CountdownEvent(loops);
++            var readers = Enumerable.Range(0, loops).Select(_ => Task.Factory.StartNew(() =>
++            {
++                for (var loop = 0; loop < 2 || !stop.IsCancellationRequested; loop++)
++                {
++                    var next = 0;
++                    foreach (var row in reading.GetCollection("rows").FindAll())
++                    {
++                        row["_id"].AsInt32.Should().Be(++next);
++                        if (next % 40 == 0) reading.GetCollection("rows").FindById(next)["value"].AsInt32.Should().Be(next * 7);
++                    }
++                    next.Should().Be(Rows);
++                    if (loop == 1) warm.Signal();
++                }
++            }, TaskCreationOptions.LongRunning)).ToArray();
++            Exception refused;
++            try
++            {
++                warm.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                // Open until the files are compared: its Dispose may convert the file, if it meets no result.
++                using var writing = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: false));
++                refused = Run(false, () => writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 }));
++                if (refused != null)
++                {
++                    refused.Should().BeOfType<LiteException>().Which.ErrorCode.Should().Be(LiteException.LOCK_TIMEOUT);
++                    Read(file.Filename).Should().Equal(data);
++                    Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++                }
++            }
++            finally { stop.Cancel(); }
++            Task.WaitAll(readers, TimeSpan.FromMinutes(1)).Should().BeTrue();
++            if (refused != null) InsertOther(file.Filename, null, mode);
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            reading.GetCollection("other").Count().Should().Be(1);
++        }
++
++        /// <summary>
++        /// Several writers wait at once. The first one converts the file between two turns of the others, which
++        /// must then see the file as it is: converted, written to, and in two-file Shared also rebuilt. The
++        /// result stays open until all of them have met it. On a slow machine that is more than the second one
++        /// writer waits; then it must have been refused for that reason, and its write works afterwards.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, null)]
++        [InlineData(Mode.DefaultShared, "wal-secret")]
++        [InlineData(Mode.TwoFileShared, null)]
++        [InlineData(Mode.TwoFileShared, "wal-secret")]
++        public void Waiting_writers_start_again_from_the_file_as_it_is(Mode mode, string password)
++        {
++            using var file = Extract(password, withLog: true, out _, out _);
++            using var reading = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true));
++            using var waits = new Waits(writers: 5);
++            var rows = reading.GetCollection("rows").FindAll().GetEnumerator();
++            rows.MoveNext().Should().BeTrue();
++            using var ended = new ManualResetEventSlim();
++            var end = 0L;
++            var writers = Enumerable.Range(1, 5).Select(id => Task.Factory.StartNew(() =>
++            {
++                using var writing = waits.Open(file.Filename, password, mode);
++                void Write()
++                {
++                    if (id == 5 && mode == Mode.TwoFileShared) writing.Rebuild(new RebuildOptions { Password = password });
++                    else if (id == 5) writing.Checkpoint();
++                    else writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = id });
++                }
++                try { Write(); }
++                catch (LiteException refused) when (refused.ErrorCode == LiteException.LOCK_TIMEOUT)
++                {
++                    ended.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                    // The last look at the readers comes almost a second after the first.
++                    TimeSpan.FromSeconds((end - waits.FirstOf(writing)) / (double)Stopwatch.Frequency)
++                        .Should().BeGreaterThan(TimeSpan.FromMilliseconds(800), "only a result that stays open refuses a writer");
++                    Write();
++                }
++            }, TaskCreationOptions.LongRunning)).ToArray();
++            waits.Started();
++            Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++            rows.Dispose();
++            end = Stopwatch.GetTimestamp();
++            ended.Set();
++
++            Task.WaitAll(writers, TimeSpan.FromMinutes(1)).Should().BeTrue();
++            reading.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32).Should().Equal(Enumerable.Range(1, Rows));
++            reading.GetCollection("other").Count().Should().Be(4);
++        }
++
++        /// <summary>
++        /// The wait is part of the call's TIMEOUT: a call that used it up elsewhere looks once and refuses. A call that
++        /// starts with nothing left may not even get so far: its connection's own last release of the mutex runs
++        /// on another thread and can still be under way. That is the same refusal by the same TIMEOUT.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared)]
++        [InlineData(Mode.TwoFileShared)]
++        public void The_wait_for_readers_counts_toward_the_timeout_of_the_call(Mode mode)
++        {
++            using var file = Extract(null, withLog: true, out _, out _);
++            using var reading = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true));
++            using var rows = reading.GetCollection("rows").FindAll().GetEnumerator();
++            rows.MoveNext().Should().BeTrue();
++            using var waits = new Waits();
++            using var writing = waits.Open(file.Filename, null, mode);
++            void Refused(bool spent = false)
++            {
++                var refused = Record.Exception(() => writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 }))
++                    .Should().BeOfType<LiteException>().Which;
++                refused.ErrorCode.Should().Be(LiteException.LOCK_TIMEOUT);
++                if (!spent || !refused.Message.StartsWith("Database lock timeout when entering in Shared local owner mode after 00:00:00", StringComparison.Ordinal))
++                    refused.Message.Should().StartWith("Cannot convert");
++            }
++
++            // A call inside another scope of this thread shares its budget.
++            using (new TransactionWaitBudget(TimeSpan.FromMinutes(5)))
++            {
++                Refused();
++                waits.Count.Should().BePositive();
++                // Each look at the readers is followed by a sleep of a millisecond or more.
++                (TimeSpan.FromMinutes(5) - TransactionWaitBudget.Remaining(TimeSpan.Zero)).Should().BeGreaterThan(TimeSpan.FromMilliseconds(waits.Count / 2));
++            }
++            waits.Count = 0;
++            using (new TransactionWaitBudget(TimeSpan.Zero)) Refused(spent: true);
++            waits.Count.Should().Be(0, "nothing is left of the TIMEOUT");
++            using (new TransactionWaitBudget(TimeSpan.FromMinutes(5)))
++            {
++                // The file says 60 s, which this call has spent; it learns that only when it reads the header.
++                TransactionWaitBudget.Charge(TimeSpan.FromSeconds(60));
++                Refused();
++            }
++            waits.Count.Should().Be(0, "nothing is left of the TIMEOUT of the file");
++        }
++
++        /// <summary>
++        /// After a refusal the connection closes at once and the reads of others go on as before, in two-file
++        /// Shared from their cached snapshots, which do not need the mutex.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared)]
++        [InlineData(Mode.TwoFileShared)]
++        public void A_refusal_leaves_no_wait_and_no_fence_behind(Mode mode)
++        {
++            using var file = Extract(null, withLog: true, out _, out _);
++            using var reading = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true));
++            // The fence is in the coordination page, which the second read of a connection creates.
++            for (var read = 0; read < 4; read++) reading.GetCollection("rows").Count().Should().Be(Rows);
++            using var rows = reading.GetCollection("rows").FindAll().GetEnumerator();
++            rows.MoveNext().Should().BeTrue();
++            using var waits = new Waits();
++            using (var writing = waits.Open(file.Filename, null, mode))
++            {
++                Run(false, () => writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 })).Should().BeOfType<LiteException>();
++                waits.Count.Should().BePositive();
++                waits.Count = 0;
++            }
++            waits.Count.Should().Be(0, "Dispose has nothing to convert the file for");
++
++            for (var read = 0; read < 4; read++) reading.GetCollection("rows").Count().Should().Be(Rows);
++            if (mode == Mode.TwoFileShared && UsesCachedSnapshots)
++            {
++                using var owner = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true));
++                using var transaction = owner.BeginTransaction();
++                transaction.GetCollection("rows").Count().Should().Be(Rows);
++                var cached = Task.Factory.StartNew(() => reading.GetCollection("rows").Count(), TaskCreationOptions.LongRunning);
++                cached.Wait(TimeSpan.FromSeconds(20)).Should().BeTrue("a cached read does not wait for the owner of the mutex");
++                cached.Result.Should().Be(Rows);
++            }
++            Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++        }
++
++#if NET8_0_OR_GREATER
++        private const bool UsesCachedSnapshots = true;
++#else
++        private const bool UsesCachedSnapshots = false;
++#endif
++
++        /// <summary>Default Shared is one-file only where the platform has it: .NET 8 or later, 64-bit.</summary>
++        private static bool IsOneFile(Mode mode) => Connection("any.db", null, mode, readOnly: false).SharedOneFile;
++
++        /// <summary>Writable connections that report when their open waits for a reader.</summary>
++        private sealed class Waits : IDisposable
++        {
++            private readonly CountdownEvent _started;
++            private readonly ConcurrentDictionary<LiteDatabase, long> _seen = new ConcurrentDictionary<LiteDatabase, long>();
++            internal int Count;
++            internal Action First;
++
++            internal Waits(int writers = 1) => _started = new CountdownEvent(writers);
++
++            internal LiteDatabase Open(string filename, string password, Mode mode)
++            {
++                LiteDatabase db = null;
++                db = new LiteDatabase(Connection(filename, password, mode, readOnly: false).CreateEngine(settings =>
++                    settings.CheckpointStage = stage =>
++                    {
++                        if (stage != "conversion-wait") return;
++                        Interlocked.Increment(ref Count);
++                        if (!_seen.TryAdd(db, Stopwatch.GetTimestamp())) return;
++                        First?.Invoke();
++                        _started.Signal();
++                    }));
++                return db;
++            }
++
++            /// <summary>When this connection met a reader for the first time.</summary>
++            internal long FirstOf(LiteDatabase db) => _seen[db];
++
++            internal void Started() => _started.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue("every writer meets the open reader");
++
++            public void Dispose() => _started.Dispose();
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/LegacyConversionTurns_Tests.cs b/LiteDB.Tests/Engine/LegacyConversionTurns_Tests.cs
+new file mode 100644
+index 000000000..55d543b11
+--- /dev/null
++++ b/LiteDB.Tests/Engine/LegacyConversionTurns_Tests.cs
+@@ -0,0 +1,143 @@
++using System;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using FluentAssertions;
++#if NET8_0_OR_GREATER
++using LiteDB.Client.Shared;
++using LiteDB.Internals;
++#endif
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>What the turns of a waiting writer mean for others, and which refusals have none.</summary>
++    public partial class LegacyConversionOpenReader_Tests
++    {
++        /// <summary>
++        /// A read that starts inside a turn of the writer is answered soon after that turn, not at the end of the
++        /// whole wait of a second. The best of a few attempts counts: a slow machine can only make a read slower.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared)]
++        [InlineData(Mode.TwoFileShared)]
++        public void A_read_inside_a_loop_is_answered_long_before_the_wait_is_over(Mode mode)
++        {
++            var fastest = TimeSpan.MaxValue;
++            for (var attempt = 0; attempt < 5 && fastest > TimeSpan.FromMilliseconds(700); attempt++)
++            {
++                using var file = Extract(null, withLog: true, out _, out _);
++                using var reading = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true));
++                for (var read = 0; read < 3; read++) reading.GetCollection("rows").Count().Should().Be(Rows);
++                using var rows = reading.GetCollection("rows").FindAll().GetEnumerator();
++                rows.MoveNext().Should().BeTrue();
++                using var waits = new Waits();
++                Task<TimeSpan> inner = null;
++                // Runs once, on the writer's thread and at the start of its first turn. The outer result stays
++                // open until the inner read is done, so that the writer has to go on waiting.
++                waits.First = () =>
++                {
++                    using var started = new ManualResetEventSlim();
++                    inner = Task.Factory.StartNew(() =>
++                    {
++                        started.Set();
++                        var clock = Stopwatch.StartNew();
++                        reading.GetCollection("rows").FindById(1)["value"].AsInt32.Should().Be(7);
++                        return clock.Elapsed;
++                    }, TaskCreationOptions.LongRunning);
++                    started.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                };
++                using var writing = waits.Open(file.Filename, null, mode);
++                var writer = Task.Factory.StartNew(() => Record.Exception(() =>
++                    writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 })), TaskCreationOptions.LongRunning);
++                waits.Started();
++                inner.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                if (inner.Result < fastest) fastest = inner.Result;
++                Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++                rows.Dispose();
++                writer.Wait(TimeSpan.FromMinutes(1)).Should().BeTrue();
++                // Only a slow attempt can end with a refusal.
++                if (writer.Result != null) writer.Result.Should().BeOfType<LiteException>().Which.ErrorCode.Should().Be(LiteException.LOCK_TIMEOUT);
++            }
++            fastest.Should().BeLessThan(TimeSpan.FromMilliseconds(700), "a turn is short, and between two turns the writer holds nothing");
++        }
++
++#if NET8_0_OR_GREATER
++        /// <summary>
++        /// One-file Shared converts only alone. Another process that is attached is no short read: the call is
++        /// refused at its first open and does not start again.
++        /// </summary>
++        [OneFileFact]
++        public async Task Another_attached_process_refuses_the_first_write_at_once()
++        {
++            using var file = Extract(null, withLog: true, out var data, out var log);
++            // Without this one the writable connection is refused when it opens, before any call.
++            using var reading = new LiteDatabase(Connection(file.Filename, null, Mode.DefaultShared, readOnly: true));
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            using (var other = new MvccProcess("legacy-readonly-attach", file.Filename, null))
++            {
++                await other.Expect("ready");
++                var opens = 0;
++                var engine = (SharedConnectionLease)Connection(file.Filename, null, Mode.DefaultShared, readOnly: false).CreateEngine();
++                engine.Engine.CoordinationStage = stage => { if (stage == "opening") opens++; };
++                using (var writing = new LiteDatabase(engine))
++                {
++                    var refused = Record.Exception(() => writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 }));
++                    refused.Should().BeOfType<LiteException>().Which.ErrorCode.Should().Be(LiteException.LOCK_TIMEOUT);
++                    refused.Message.Should().StartWith("Cannot convert");
++                    opens.Should().Be(1, "only an open result can end within the wait");
++                }
++                Read(file.Filename).Should().Equal(data);
++                Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++                await other.Finish(release: true);
++            }
++            InsertOther(file.Filename, null, Mode.DefaultShared);
++        }
++
++        /// <summary>
++        /// The end of a last result cleans up the log that writes beside it have left. Nothing was written to a file
++        /// that is still as 5.x left it, so a caller that only reads neither converts it nor gets the refusal of
++        /// that after its last row.
++        /// </summary>
++        [OneFileTheory]
++        [InlineData(null, -1)]
++        [InlineData("wal-secret", -1)]
++        [InlineData("wal-secret", 8192)] // 5.x stopped after a checkpoint: an encrypted log keeps its salt page
++        [InlineData("wal-secret", 1)] // or while it wrote that page
++        [InlineData(null, 100)] // or its first page
++        public async Task A_finished_read_does_not_fail_because_another_process_is_attached(string password, int logLength)
++        {
++            using var file = Extract(password, withLog: true, out var data, out var log);
++            if (logLength >= 0)
++            {
++                using var closed = Extract(password, withLog: false, out data, out _);
++                Array.Resize(ref log, logLength);
++                File.WriteAllBytes(file.Filename, data);
++                File.WriteAllBytes(FileHelper.GetLogFile(file.Filename), log);
++            }
++            using var reading = new LiteDatabase(Connection(file.Filename, password, Mode.DefaultShared, readOnly: true));
++            using var writing = new LiteDatabase(Connection(file.Filename, password, Mode.DefaultShared, readOnly: false));
++            using (var other = new MvccProcess("legacy-readonly-attach", file.Filename, password))
++            {
++                await other.Expect("ready");
++                foreach (var abandon in new[] { false, true, false })
++                {
++                    // The writable connection reads the file as it is through the read of the read-only one.
++                    reading.GetCollection("rows").Count().Should().Be(Rows);
++                    using var rows = writing.GetCollection("rows").FindAll().GetEnumerator();
++                    rows.MoveNext().Should().BeTrue();
++                    if (!abandon) Finish(rows).Should().Equal(Enumerable.Range(1, Rows));
++                }
++                Read(file.Filename).Should().Equal(data, "nothing was converted next to the other process");
++                Read(FileHelper.GetLogFile(file.Filename)).Should().Equal(log);
++                await other.Finish(release: true);
++            }
++            writing.GetCollection("other").Insert(new BsonDocument { ["_id"] = 1 });
++            reading.GetCollection("rows").Count().Should().Be(Rows);
++            reading.GetCollection("other").Count().Should().Be(1);
++        }
++#endif
++    }
++}
+diff --git a/LiteDB.Tests/Engine/LegacyIndexScanSharing_Tests.cs b/LiteDB.Tests/Engine/LegacyIndexScanSharing_Tests.cs
+new file mode 100644
+index 000000000..c00d81899
+--- /dev/null
++++ b/LiteDB.Tests/Engine/LegacyIndexScanSharing_Tests.cs
+@@ -0,0 +1,101 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using FluentAssertions;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>
++    /// Connections of one process may differ in <c>legacy index scan</c>. The option decides only how a
++    /// read-only connection treats a file that awaits the index migration, so on any other file no value,
++    /// set or not, may keep a second connection from opening, in either order.
++    /// </summary>
++    public class LegacyIndexScanSharing_Tests
++    {
++        /// <summary>DefaultShared is one-file Shared on .NET 8+ where the platform supports it.</summary>
++        public enum Mode { Direct, TwoFileShared, DefaultShared }
++
++        private static readonly bool?[] Settings = { null, true, false };
++
++        public static TheoryData<Mode, bool, bool> Accesses()
++        {
++            var data = new TheoryData<Mode, bool, bool>();
++            foreach (var first in new[] { false, true })
++            foreach (var second in new[] { false, true })
++                data.Add(Mode.DefaultShared, first, second);
++            // Two-file Shared never compares settings; each of its nine pairs takes over a second to close.
++            data.Add(Mode.TwoFileShared, true, false);
++            // One process opens a file in Direct mode with one access only.
++            data.Add(Mode.Direct, false, false);
++            data.Add(Mode.Direct, true, true);
++            return data;
++        }
++
++        [Theory]
++        [MemberData(nameof(Accesses))]
++        public void Every_setting_opens_next_to_every_other_on_a_migrated_file(Mode mode, bool firstReadOnly, bool secondReadOnly)
++        {
++            using var file = LegacyIndexFixtures.Extract("indexes", null);
++            using (var db = new LiteDatabase(new ConnectionString { SharedOneFile = false, Filename = file.Filename })) db.Checkpoint();
++
++            var failures = new List<string>();
++            foreach (var firstScan in Settings)
++            foreach (var secondScan in Settings)
++            {
++                try
++                {
++                    using var first = Open(file.Filename, mode, firstReadOnly, firstScan);
++                    Count(first).Should().Be(8);
++                    using var second = Open(file.Filename, mode, secondReadOnly, secondScan);
++                    Count(second).Should().Be(8);
++                    Count(first).Should().Be(8);
++                }
++                // A platform without this mode refuses every open; the Native AOT gate must see that refusal itself.
++                catch (Exception error) when (error is not PlatformNotSupportedException)
++                {
++                    failures.Add($"{Text(firstScan)} then {Text(secondScan)}: {error.GetType().Name} {error.Message}");
++                }
++            }
++            failures.Should().BeEmpty();
++        }
++
++        /// <summary>On an unmigrated file an explicit false still refuses, also next to a connection that scans.</summary>
++        [Theory]
++        [InlineData(Mode.Direct)]
++        [InlineData(Mode.TwoFileShared)]
++        [InlineData(Mode.DefaultShared)]
++        public void An_explicit_false_refuses_an_unmigrated_file_next_to_a_scanning_connection(Mode mode)
++        {
++            using var file = LegacyIndexFixtures.Extract("indexes", null);
++            var before = File.ReadAllBytes(file.Filename);
++            foreach (var scan in new bool?[] { null, true })
++            {
++                using var first = Open(file.Filename, mode, readOnly: true, legacyIndexScan: scan);
++                Count(first).Should().Be(8);
++                using (var second = Open(file.Filename, mode, readOnly: true, legacyIndexScan: scan == null ? true : (bool?)null))
++                    Count(second).Should().Be(8);
++
++                Action refused = () => { using var db = Open(file.Filename, mode, readOnly: true, legacyIndexScan: false); Count(db); };
++                refused.Should().Throw<LiteException>().WithMessage("*requires migration*");
++                Count(first).Should().Be(8);
++            }
++            File.ReadAllBytes(file.Filename).Should().Equal(before);
++        }
++
++        private static int Count(LiteDatabase db) => db.GetCollection("people").Count(Query.EQ("name", "a"));
++
++        private static string Text(bool? value) => value?.ToString() ?? "unset";
++
++        private static LiteDatabase Open(string file, Mode mode, bool readOnly, bool? legacyIndexScan)
++        {
++            var connection = new ConnectionString
++            {
++                Filename = file, ReadOnly = readOnly, Connection = mode == Mode.Direct ? ConnectionType.Direct : ConnectionType.Shared
++            };
++            if (mode == Mode.TwoFileShared) connection.SharedOneFile = false;
++            if (legacyIndexScan.HasValue) connection.LegacyIndexScan = legacyIndexScan.Value;
++            return new LiteDatabase(connection);
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/ReadOnlyThenRebuild_Tests.cs b/LiteDB.Tests/Engine/ReadOnlyThenRebuild_Tests.cs
+new file mode 100644
+index 000000000..5a4aabf03
+--- /dev/null
++++ b/LiteDB.Tests/Engine/ReadOnlyThenRebuild_Tests.cs
+@@ -0,0 +1,124 @@
++using System;
++using System.IO;
++using System.Linq;
++using FluentAssertions;
++using LiteDB.Client.Shared;
++using LiteDB.Engine;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>
++    /// A process holds its native locks through the descriptor of the first connection, until the last one
++    /// closes, also after the first one did. That descriptor was read-only when a read-only connection came
++    /// first, and Linux and macOS then refuse the exclusive lock a rebuild needs. 5.0.21 rebuilds in each case.
++    /// </summary>
++    public partial class ReadOnlyThenRebuild_Tests
++    {
++        public enum Mode { DefaultShared, TwoFileShared }
++
++        [Theory]
++        [InlineData(Mode.DefaultShared, true)]
++        [InlineData(Mode.DefaultShared, false)]
++        [InlineData(Mode.TwoFileShared, true)]
++        [InlineData(Mode.TwoFileShared, false)]
++        public void A_writable_connection_rebuilds_after_a_read_only_one_was_first(Mode mode, bool closedBefore)
++        {
++            using var file = Create();
++            var reading = new LiteDatabase(Connection(file.Filename, mode, readOnly: true));
++            reading.GetCollection("rows").Count().Should().Be(400);
++            // Closed at once, the default Shared mode keeps the participant for its linger time.
++            if (closedBefore) reading.Dispose();
++            using (var writing = new LiteDatabase(Connection(file.Filename, mode, readOnly: false)))
++            {
++                writing.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 401 });
++                reading.Dispose();
++                writing.Rebuild();
++                writing.GetCollection("rows").Count().Should().Be(401);
++                writing.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 402 });
++                writing.Rebuild();
++            }
++            foreach (var readOnly in new[] { true, false })
++            {
++                using var next = new LiteDatabase(Connection(file.Filename, mode, readOnly));
++                next.GetCollection("rows").Count().Should().Be(402);
++            }
++        }
++
++        /// <summary>The refused rebuild changes nothing, also not what the next connection is compared with.</summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared, false)]
++        [InlineData(Mode.DefaultShared, true)]
++        [InlineData(Mode.TwoFileShared, false)]
++        [InlineData(Mode.TwoFileShared, true)]
++        public void A_refused_read_only_rebuild_does_not_disturb_the_next_connection(Mode mode, bool inTransaction)
++        {
++            using var file = Create();
++            using (var db = new LiteDatabase(Connection(file.Filename, mode, readOnly: true)))
++            {
++#pragma warning disable CS0618 // the ordinary 5.0.21 call
++                if (inTransaction) db.BeginTrans().Should().BeTrue();
++#pragma warning restore CS0618
++                db.Invoking(x => x.Rebuild()).Should().Throw<IOException>().WithMessage("*read-only*");
++                db.GetCollection("rows").Count().Should().Be(400);
++            }
++            foreach (var readOnly in new[] { true, false })
++            {
++                using var next = new LiteDatabase(Connection(file.Filename, mode, readOnly));
++                next.GetCollection("rows").Count().Should().Be(400);
++            }
++        }
++
++        /// <summary>
++        /// The locks move to the writable connection's descriptor. Another descriptor, as another process has,
++        /// meets every one of them before and after, and none once all connections are closed.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.DefaultShared)]
++        [InlineData(Mode.TwoFileShared)]
++        public void The_process_keeps_every_native_lock_when_a_writable_connection_joins(Mode mode)
++        {
++            using var file = Create();
++            using (var other = new DatabaseFileLock(file.Filename, readOnly: false, create: false, admission: true))
++            {
++                if (other.FolderKeyed) return; // one lock file for the folder, always open for writing
++                bool[] Held() => new[]
++                {
++                    other.Conflicts(DatabaseFileLock.Admission), other.Conflicts(DatabaseFileLock.SharedParticipant),
++                    other.Conflicts(DatabaseFileLock.Family), other.Conflicts(DatabaseFileLock.MappedFamily),
++                    other.Conflicts(DatabasePathLock.DomainLength, 4 * DatabasePathLock.DomainLength),
++                    other.Conflicts(DatabaseCoordinationLock.Start, DatabaseCoordinationLock.End - DatabaseCoordinationLock.Start)
++                };
++                bool[] first;
++                using (var reading = new LiteDatabase(Connection(file.Filename, mode, readOnly: true)))
++                {
++                    reading.GetCollection("rows").Count().Should().Be(400);
++                    first = Held();
++                    first.Should().Contain(true);
++                    using var writing = new LiteDatabase(Connection(file.Filename, mode, readOnly: false));
++                    writing.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 401 });
++                    Held().Should().Equal(first);
++                    reading.Dispose();
++                    Held().Should().Equal(first);
++                }
++                LiteDatabase.ReleaseIdle(file.Filename);
++                Held().Should().OnlyContain(held => !held);
++            }
++        }
++
++        private static TempFile Create()
++        {
++            var file = new TempFile();
++            using var db = new LiteDatabase(file.Filename);
++            db.GetCollection("rows").Insert(Enumerable.Range(1, 400).Select(id => new BsonDocument { ["_id"] = id }));
++            return file;
++        }
++
++        private static ConnectionString Connection(string filename, Mode mode, bool readOnly)
++        {
++            var connection = new ConnectionString { Filename = filename, ReadOnly = readOnly, Connection = ConnectionType.Shared };
++            if (mode == Mode.TwoFileShared) connection.SharedOneFile = false;
++            return connection;
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/ReadOnlyTransaction_Tests.cs b/LiteDB.Tests/Engine/ReadOnlyTransaction_Tests.cs
+new file mode 100644
+index 000000000..b7f36ec80
+--- /dev/null
++++ b/LiteDB.Tests/Engine/ReadOnlyTransaction_Tests.cs
+@@ -0,0 +1,158 @@
++using System;
++using System.IO;
++using System.Linq;
++using FluentAssertions;
++using LiteDB.Engine;
++using LiteDB.Tests.Regressions;
++using Xunit;
++#pragma warning disable CS0618 // the ordinary 5.0.21 calls are the subject
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>
++    /// 5.0.21 accepted BeginTrans, Commit and Rollback on a read-only connection, in Direct and in Shared
++    /// mode, so code that reads in a transaction worked there. Its writes failed at Commit; they are
++    /// refused when made now.
++    /// </summary>
++    public class ReadOnlyTransaction_Tests
++    {
++        public enum Mode { Direct, TwoFileShared, OneFileShared }
++
++        [Theory]
++        [InlineData(Mode.Direct, null, false)]
++        [InlineData(Mode.Direct, "secret", false)]
++        [InlineData(Mode.Direct, null, true)]
++        [InlineData(Mode.TwoFileShared, null, false)]
++        [InlineData(Mode.TwoFileShared, "secret", false)]
++        [InlineData(Mode.TwoFileShared, null, true)]
++        public void A_read_only_connection_accepts_a_transaction(Mode mode, string password, bool legacy) => Check(mode, password, legacy);
++
++#if NET8_0_OR_GREATER
++        [OneFileTheory]
++        [InlineData(null, false)]
++        [InlineData("secret", false)]
++        [InlineData(null, true)]
++        public void A_read_only_one_file_shared_connection_accepts_a_transaction(string password, bool legacy) =>
++            Check(Mode.OneFileShared, password, legacy);
++#endif
++
++        private static void Check(Mode mode, string password, bool legacy)
++        {
++            using var file = new TempFile();
++            var log = FileHelper.GetLogFile(file.Filename);
++            if (legacy)
++            {
++                File.WriteAllBytes(file.Filename, ConvertedWalFiles.Entry("LegacyWalLarge_5_0_21.zip", "plain.db"));
++                File.WriteAllBytes(log, ConvertedWalFiles.Entry("LegacyWalLarge_5_0_21.zip", "plain-log.db"));
++            }
++            else
++            {
++                using var seed = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: false));
++                seed.GetCollection("rows").Insert(Enumerable.Range(1, 400).Select(id => new BsonDocument { ["_id"] = id }));
++            }
++            var before = File.ReadAllBytes(file.Filename);
++            var logBefore = File.Exists(log) ? File.ReadAllBytes(log) : null;
++
++            using (var db = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: true)))
++            {
++                var rows = db.GetCollection("rows");
++                db.Commit().Should().BeFalse("no transaction is open");
++                db.Rollback().Should().BeFalse("no transaction is open");
++                foreach (var commit in new[] { true, false })
++                {
++                    db.BeginTrans().Should().BeTrue();
++                    db.BeginTrans().Should().BeFalse("one is open");
++                    rows.Count().Should().Be(400);
++                    foreach (var write in new Action[]
++                    {
++                        () => rows.Insert(new BsonDocument { ["_id"] = 1000 }),
++                        () => rows.Update(new BsonDocument { ["_id"] = 1, ["changed"] = true }),
++                        () => rows.Delete(1),
++                    })
++                        write.Should().Throw<IOException>().WithMessage("*read-only*");
++                    rows.Invoking(x => x.EnsureIndex("other")).Should().Throw<NotSupportedException>().WithMessage("*read-only*");
++                    rows.FindAll().Select(x => x["_id"].AsInt32).Should().Equal(Enumerable.Range(1, 400), "a refused write leaves the transaction open");
++                    (commit ? db.Commit() : db.Rollback()).Should().BeTrue();
++                    (commit ? db.Commit() : db.Rollback()).Should().BeFalse("it has ended");
++                }
++                using (var transaction = db.BeginTransaction())
++                {
++                    transaction.GetCollection("rows").Count().Should().Be(400);
++                    transaction.Commit();
++                }
++                // Not ended by the caller: closing the connection does.
++                db.BeginTrans().Should().BeTrue();
++                rows.Count().Should().Be(400);
++            }
++            File.ReadAllBytes(file.Filename).Should().Equal(before);
++            (File.Exists(log) ? File.ReadAllBytes(log) : null).Should().Equal(logBefore);
++
++            using var writer = new LiteDatabase(Connection(file.Filename, password, mode, readOnly: false));
++            writer.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1000 });
++            writer.GetCollection("rows").Count().Should().Be(401);
++        }
++
++        /// <summary>
++        /// FOR UPDATE has nothing to lock on a read-only connection. Commit must not write a commit record
++        /// for it: without a log that failed, and in Direct mode it closed the engine for the whole process.
++        /// </summary>
++        [Theory]
++        [InlineData(Mode.Direct, false)]
++        [InlineData(Mode.Direct, true)]
++        [InlineData(Mode.TwoFileShared, false)]
++        [InlineData(Mode.TwoFileShared, true)]
++        public void For_update_in_a_read_only_transaction_reads_and_commits(Mode mode, bool log) => CheckForUpdate(mode, log);
++
++#if NET8_0_OR_GREATER
++        [OneFileTheory]
++        [InlineData(false)]
++        [InlineData(true)]
++        public void For_update_in_a_read_only_one_file_shared_transaction_reads_and_commits(bool log) =>
++            CheckForUpdate(Mode.OneFileShared, log);
++#endif
++
++        private static void CheckForUpdate(Mode mode, bool withLog)
++        {
++            using var file = new TempFile();
++            var log = FileHelper.GetLogFile(file.Filename);
++            var prefix = withLog ? "" : "closed-";
++            File.WriteAllBytes(file.Filename, ConvertedWalFiles.Entry("LegacyWalLarge_5_0_21.zip", prefix + "plain.db"));
++            if (withLog) File.WriteAllBytes(log, ConvertedWalFiles.Entry("LegacyWalLarge_5_0_21.zip", "plain-log.db"));
++            var before = File.ReadAllBytes(file.Filename);
++            var logBefore = withLog ? File.ReadAllBytes(log) : null;
++
++            using (var db = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true)))
++            {
++                var rows = db.GetCollection("rows");
++                foreach (var commit in new[] { true, false })
++                {
++                    db.BeginTrans().Should().BeTrue();
++                    rows.Query().ForUpdate().ToList().Should().HaveCount(400);
++                    using (var reader = db.Execute("SELECT $ FROM rows FOR UPDATE")) reader.ToEnumerable().Should().HaveCount(400);
++                    rows.Invoking(x => x.Delete(1)).Should().Throw<IOException>().WithMessage("*read-only*");
++                    rows.Count().Should().Be(400);
++                    (commit ? db.Commit() : db.Rollback()).Should().BeTrue();
++
++                    using var transaction = db.BeginTransaction();
++                    transaction.GetCollection("rows").Query().ForUpdate().ToList().Should().HaveCount(400);
++                    if (commit) transaction.Commit();
++                    else transaction.Rollback();
++                }
++                rows.Query().ForUpdate().Count().Should().Be(400, "it also works without a transaction");
++                using var second = new LiteDatabase(Connection(file.Filename, null, mode, readOnly: true));
++                second.GetCollection("rows").Count().Should().Be(400);
++            }
++            File.ReadAllBytes(file.Filename).Should().Equal(before);
++            (File.Exists(log) ? File.ReadAllBytes(log) : null).Should().Equal(logBefore);
++        }
++
++        private static ConnectionString Connection(string filename, string password, Mode mode, bool readOnly)
++        {
++            var connection = new ConnectionString { Filename = filename, Password = password, ReadOnly = readOnly };
++            if (mode == Mode.Direct) return connection;
++            connection.Connection = ConnectionType.Shared;
++            connection.SharedOneFile = mode == Mode.OneFileShared;
++            return connection;
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Internals/SharedOneFileConversionPowerLoss_Tests.cs b/LiteDB.Tests/Internals/SharedOneFileConversionPowerLoss_Tests.cs
+index 3c8879571..265c0671a 100644
+--- a/LiteDB.Tests/Internals/SharedOneFileConversionPowerLoss_Tests.cs
++++ b/LiteDB.Tests/Internals/SharedOneFileConversionPowerLoss_Tests.cs
+@@ -80,60 +80,61 @@ namespace LiteDB.Internals
+                 }
+                 catch (Exception ex)
+                 {
+                     throw new InvalidOperationException($"Power loss at {image.Event} ({image.Data.Length}/{image.Log.Length} bytes), first opener {mode}", ex);
+                 }
+                 finally { WindowsFileRelease.DeleteDirectory(Path.GetDirectoryName(filename)); }
+             }
+         }
+ 
+         /// <summary>The settings the one-file bootstrap core converts with, on the modelled device.</summary>
+         private static EngineSettings BootstrapSettings(IndexMigrationCrashDevice device, string password) => new EngineSettings
+         {
+             DataStream = device.Data,
+             LogStream = device.Log,
+             Password = password,
+             DurableCommits = true,
+             TransactionPageLimit = 4,
+             CoordinationSignals = new SoleConversionSignals(),
+             // The bootstrap's reader table is not published yet: its registry cannot be inspected.
+             SharedReaderVersions = () => null
+         };
+ 
+         /// <summary>A mapped participant that holds sole access (bootstrap mutex and exclusive DMS).</summary>
+         private sealed class SoleConversionSignals : IWriteAdmissionSignals
+         {
+             public void ValidateWrite() { }
+             public void FenceUncertain() { }
+             public void Stopped(long tenure) { }
+             public void BindState(EngineState state, long tenure) { }
+             public IDisposable TryEnterTruncate() => new Lease();
++            public int[] LocalReaders() => new int[0];
+             // The product default, as the bootstrap core's reader table reports it.
+             public bool TruncateWithPeers => true;
+             public IDisposable TryEnterReset() => new Lease();
+             // The same unpublished registry as SharedReaderVersions: it cannot be inspected yet.
+             public int[] FencedReaders() => null;
+             public void WalHeld(long walBytes, long checkpointBytes, int oldestVersion) { }
+             public void StructuralBegin() { }
+             public void StructuralEnd(int version) { }
+             public void SlotReused() { }
+             public void Committed(int version) { }
+             private sealed class Lease : IDisposable { public void Dispose() { } }
+         }
+ 
+         private static string Signature(IndexMigrationCrashDevice.Image image)
+         {
+             using var sha = SHA256.Create();
+             return Convert.ToBase64String(sha.ComputeHash(image.Data)) + ":" + Convert.ToBase64String(sha.ComputeHash(image.Log));
+         }
+ 
+         private string Place(string name, byte[] data, byte[] wal)
+         {
+             var directory = Path.Combine(_directory, name + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+             Directory.CreateDirectory(directory);
+             var filename = Path.Combine(directory, "test.db");
+             File.WriteAllBytes(filename, data);
+             if (wal.Length != 0) File.WriteAllBytes(FileHelper.GetLogFile(filename), wal);
+             return filename;
+         }
+     }
+ }

@@ -1,0 +1,4 @@
+using System;using System.Threading;
+Console.WriteLine(Environment.Version+" uid="+Environment.UserName);
+foreach(var n in new[]{"Global\\X.Mutex","plain"}) try{using var m=new Mutex(false,n);m.WaitOne();m.ReleaseMutex();Console.WriteLine(n+" ok");}catch(Exception e){Console.WriteLine(n+" "+e.GetType().Name+" "+e.Message);}
+foreach(var d in new[]{"/tmp"}) foreach(var f in System.IO.Directory.GetFileSystemEntries(d,"*",new System.IO.EnumerationOptions{RecurseSubdirectories=true,AttributesToSkip=0})) Console.WriteLine(f);

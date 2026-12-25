@@ -1,0 +1,52 @@
+    0 Error(s)
+    0 Error(s)
+    0 Error(s)
+OLD
+5.0.21.0
+      count 1 inserted
+mixed-family                              273 ms  ok
+chmod: cannot access '/tmp/scratchpad/e-old/t.db-shm': No such file or directory
+      writable, nobody live: count 1 inserted
+      readonly, nobody live: count 2
+shm-other-account                         302 ms  ok
+      readonly next to live writer: count 1
+ro-other-account-live                     141 ms  ok
+      cpu ms in 10 s idle, 50 databases: 0.246 threads 10
+idle-cpu-50                             12455 ms  ok
+      24x ok
+      n 240
+swarm                                    4066 ms  ok
+NEW
+0.0.0.0
+mixed-family                              299 ms  EX Win32Exception: An error occurred trying to start process '/ns/bin/Release/net10.0/ns' with working directory '/tmp/scratchpad/probe'. No such file or directory
+      writable, nobody live: UnauthorizedAccessException: Database access denied: /tmp/scratchpad/e-new/t.db-shm
+      readonly, nobody live: count 1
+shm-other-account                         495 ms  ok
+      readonly next to live writer: IOException: Database admission refused: another process holds incompatible Direct/Shared access. Incompatible Shared coordination ABI family; stop all participants before switching.
+ro-other-account-live                     164 ms  ok
+      cpu ms in 10 s idle, 50 databases: 764.884 threads 65
+idle-cpu-50                             14383 ms  ok
+      24x ok
+      n 240
+swarm                                   10415 ms  ok
+NS
+0.0.0.0
+mixed-family                              251 ms  EX Win32Exception: An error occurred trying to start process '/new/bin/Release/net10.0/new' with working directory '/tmp/scratchpad/probe'. No such file or directory
+BIG
+5.0.21.0
+make-big                                17264 ms  ok
+total 239612
+drwxrwxr-x  2 user user      4096 Dec 24 17:20 .
+drwx------ 10 user user      4096 Dec 24 17:20 ..
+-rw-rw-r--  1 user user 245317632 Dec 24 17:20 big.db
+0.0.0.0
+      opened 19812 ms count 400 at 19910
+      IOException: Shared bootstrap is busy. at 5079 ms
+      IOException: Shared bootstrap is busy. at 5078 ms
+first-start                             20261 ms  ok
+total 240652
+drwxrwxr-x  2 user user      4096 Dec 24 17:20 .
+drwx------ 10 user user      4096 Dec 24 17:20 ..
+-rw-rw-r--  1 user user 245317632 Dec 24 17:20 big.db
+-rw-rw-r--  1 user user         0 Dec 24 17:20 big.db-lock
+-rw-rw-r--  1 user user   1064960 Dec 24 17:20 big.db-shm

@@ -1,0 +1,513 @@
+#### legacy Direct
+## begin/commit basics
+   False
+   False
+   True
+   False
+   1
+   []
+   False
+   True
+   0
+   []
+   True
+   1
+## dup key then catch-rollback
+   rb=False
+   !LiteException#110: Cannot insert duplicate key in unique index '_id'. The duplicate value is '1'.
+   1
+## dup key swallowed then more
+   !LiteException#110: Cannot insert duplicate key in unique index '_id'. The duplicate value is '1'.
+   3
+   False
+   2
+## client errors in trans
+   !InvalidOperationException: Sequence contains no elements
+   !ArgumentNullException: Value cannot be null. (Parameter 'id')
+   {"_id":2,"Name":"n2","Age":2,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Many":[]}
+   !LiteException#203: Unexpected token `syntax` in position 5.
+   !LiteException#129: Invalid index name 'a b' on collection 'o': Use only [a-Z$_]
+   !LiteException#110: Cannot insert duplicate key in unique index '_id'. The duplicate value is '2'.
+   False
+   0
+## client errors only, commit
+   !InvalidOperationException: Sequence contains no elements
+   !ArgumentNullException: Value cannot be null. (Parameter 'id')
+   True
+   1
+## lazy source
+   5
+   0
+   1
+   True
+   5
+## foreach update self
+   300
+   True
+   300
+## commit in foreach
+   c=!LiteException#0: Current transaction contains open cursors. Close cursors before run Commit()
+   300
+   300
+   False
+   1000
+   True
+## drop/rename/pragma/checkpoint/rebuild in trans
+   !LiteException#126: The current thread already contains an open transaction. Use the Commit/Rollback method to release the previous transaction.
+   !LiteException#126: The current thread already contains an open transaction. Use the Commit/Rollback method to release the previous transaction.
+   !LiteException#126: The current thread already contains an open transaction. Use the Commit/Rollback method to release the previous transaction.
+   1
+   2
+   True
+   2
+## sql trans
+   BEGIN => [true]
+   INSERT INTO a VALUES {_id:1,x:1} => [1]
+   SELECT $ FROM a => [{"_id":1,"x":1}]
+   ROLLBACK => [true]
+   SELECT $ FROM a => []
+   BEGIN TRANSACTION => [true]
+   INSERT INTO a:INT VALUES {x:1},{x:2} => [2]
+   UPDATE a SET x=5 WHERE x=1 => [1]
+   DELETE a WHERE x=2 => [1]
+   COMMIT => [true]
+   SELECT $ FROM a => [{"_id":2,"x":5}]
+   COMMIT => [false]
+   ROLLBACK => [false]
+   BEGIN => [true]
+   SELECT $ INTO b FROM a => [1]
+   SELECT COUNT(*) FROM b => [{"expr":1}]
+   COMMIT => [true]
+   SELECT $ FROM $cols => [{"name":"a","type":"user"}, {"name":"b","type":"user"}, {"name":"$database","type":"system"}, {"name":"$cols","type":"system"}, {"name":"$indexes","type":"system"}, {"name":"$sequences","type":"system"}, {"name":"$transactions","type":"system"}, {"name":"$snapshots","type":"system"}, {"name":"$open_cursors","type":"system"}, {"name":"$file","type":"system"}, {"name":"$dump","type":"system"}, {"name":"$page_list","type":"system"}, {"name":"$query","type":"system"}]
+   BEGIN => [true]
+   INSERT INTO a VALUES {_id:1} => [1]
+   ROLLBACK => [true]
+   SELECT COUNT(*) FROM a => [{"expr":1}]
+## mixed sql/api trans
+   True
+   [true]
+   2
+## filestorage in trans
+   700000
+   False
+   700000
+## repository
+   3
+   0
+## foreign thread commit
+   !LiteException#0: No transaction belongs to this thread, but an explicit transaction is open on another thread. BeginTrans, writes, Commit and Rollback must run synchronously on the same thread; do not await inside the transaction.
+   False
+   True
+   1
+## dispose with open trans
+   1
+   1
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   1
+## readonly
+   True
+   1
+   True
+#### legacy Shared
+## begin/commit basics
+   False
+   False
+   True
+   False
+   1
+   []
+   False
+   True
+   0
+   []
+   True
+   1
+## dup key then catch-rollback
+   rb=False
+   !LiteException#110: Cannot insert duplicate key in unique index '_id'. The duplicate value is '1'.
+   1
+## dup key swallowed then more
+   !LiteException#110: Cannot insert duplicate key in unique index '_id'. The duplicate value is '1'.
+   3
+   False
+   2
+## client errors in trans
+   !InvalidOperationException: Sequence contains no elements
+   !ArgumentNullException: Value cannot be null. (Parameter 'id')
+   {"_id":2,"Name":"n2","Age":2,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Many":[]}
+   !LiteException#203: Unexpected token `syntax` in position 5.
+   !LiteException#129: Invalid index name 'a b' on collection 'o': Use only [a-Z$_]
+   !LiteException#110: Cannot insert duplicate key in unique index '_id'. The duplicate value is '2'.
+   False
+   0
+## client errors only, commit
+   !InvalidOperationException: Sequence contains no elements
+   !ArgumentNullException: Value cannot be null. (Parameter 'id')
+   True
+   1
+## lazy source
+   5
+   0
+   1
+   True
+   5
+## foreach update self
+   300
+   True
+   300
+## commit in foreach
+   c=!LiteException#0: Current transaction contains open cursors. Close cursors before run Commit()
+   !ObjectDisposedException: Cannot access a disposed object.
+   300
+   True
+   1000
+   True
+## drop/rename/pragma/checkpoint/rebuild in trans
+   !LiteException#126: The current thread already contains an open transaction. Use the Commit/Rollback method to release the previous transaction.
+   !LiteException#126: The current thread already contains an open transaction. Use the Commit/Rollback method to release the previous transaction.
+   !LiteException#126: The current thread already contains an open transaction. Use the Commit/Rollback method to release the previous transaction.
+   1
+   2
+   True
+   2
+## sql trans
+   BEGIN => [true]
+   INSERT INTO a VALUES {_id:1,x:1} => [1]
+   SELECT $ FROM a => [{"_id":1,"x":1}]
+   ROLLBACK => [true]
+   SELECT $ FROM a => []
+   BEGIN TRANSACTION => [true]
+   INSERT INTO a:INT VALUES {x:1},{x:2} => [2]
+   UPDATE a SET x=5 WHERE x=1 => [1]
+   DELETE a WHERE x=2 => [1]
+   COMMIT => [true]
+   SELECT $ FROM a => [{"_id":2,"x":5}]
+   COMMIT => [false]
+   ROLLBACK => [false]
+   BEGIN => [true]
+   SELECT $ INTO b FROM a => [1]
+   SELECT COUNT(*) FROM b => [{"expr":1}]
+   COMMIT => [true]
+   SELECT $ FROM $cols => [{"name":"a","type":"user"}, {"name":"b","type":"user"}, {"name":"$database","type":"system"}, {"name":"$cols","type":"system"}, {"name":"$indexes","type":"system"}, {"name":"$sequences","type":"system"}, {"name":"$transactions","type":"system"}, {"name":"$snapshots","type":"system"}, {"name":"$open_cursors","type":"system"}, {"name":"$file","type":"system"}, {"name":"$dump","type":"system"}, {"name":"$page_list","type":"system"}, {"name":"$query","type":"system"}]
+   BEGIN => [true]
+   INSERT INTO a VALUES {_id:1} => [1]
+   ROLLBACK => [true]
+   SELECT COUNT(*) FROM a => [{"expr":1}]
+## mixed sql/api trans
+   True
+   [true]
+   2
+## filestorage in trans
+   700000
+   False
+   700000
+## repository
+   3
+   0
+## foreign thread commit
+   !LiteException#0: Complete the explicit transaction on the same thread that called BeginTrans; do not await inside it.
+   False
+   True
+   1
+## dispose with open trans
+   1
+   1
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   1
+## readonly
+   True
+   1
+   True
+#### engines
+## engine plain disposeOnClose=True
+   True
+   True
+   1
+   True
+   after dispose:
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+## engine fwd disposeOnClose=True
+   True
+   True
+   1
+   True
+   after dispose:
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+## engine plain disposeOnClose=False
+   True
+   True
+   1
+   True
+   after dispose:
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   1
+## engine fwd disposeOnClose=False
+   True
+   True
+   1
+   True
+   after dispose:
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   !LiteException#137: This engine instance already disposed.
+   1
+## memory
+   True
+   0
+## stream
+   True
+   1
+## parity Direct o (9s)
+   DIFF includeQ
+      db [BB, CB, AB]
+      tx [AB, CB, BB]
+   DIFF findSkip
+      db [8]
+      tx [15]
+   DIFF findOneArgs
+      db 10
+      tx 17
+   DIFF currentEdge
+      db null1FalseFalsenullFalse
+      tx null1FalseFalsenull!ObjectDisposedException: Cannot access a disposed object.
+   note badExpr: active after !LiteException#203: Unexpected token `=` in position 3.
+   same 70/74
+## parity Shared o (11s)
+   DIFF findOneArgs
+      db 10
+      tx 3
+   DIFF reuseEnum
+      db 3/3/1
+      tx 3/3/8
+   DIFF currentEdge
+      db null1FalseFalsenullFalse
+      tx null1FalseFalsenull!ObjectDisposedException: Cannot access a disposed object.
+   note badExpr: active after !LiteException#203: Unexpected token `=` in position 3.
+   same 71/74
+## parity Direct vec (1s)
+   same 12/12
+## parity Shared vec (1s)
+   same 12/12
+#### handles Direct
+## catch rollback masks
+   state Failed
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   Failed
+## lazy source
+   !InvalidOperationException: Overlapping or reentrant transaction handle use is not supported.
+   state Failed !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !InvalidOperationException: Overlapping or reentrant transaction handle use is not supported.
+   state Failed !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !NotSupportedException: Invalid BsonExpression when converted from Linq expression: x => (x.Id == value(Handles+<>c__DisplayClass5_2).b.FindOne(y => (y.Id == 500)).Id) - Exception has been thrown by the target of an invocation.
+   state Failed !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   20
+   state Active Committed
+## client errors
+   First empty !InvalidOperationException: Sequence contains no elements -> Failed
+   FindById null !ArgumentNullException: Value cannot be null. (Parameter 'id') -> Failed
+   Get blank LiteDB.TransactionCollection`1[LiteDB.BsonDocument] -> Active
+   Get null !ArgumentNullException: Value cannot be null. (Parameter 'name') -> Active
+   Get bad !LiteException#130: Invalid collection name 'a b': Names cannot start with a digit; use letters, digits, underscores or dollar signs (initial dollar signs are reserved) -> Failed
+   $file !TransactionCapabilityException: External/system collection I/O is not supported inside transaction handles. -> Active
+   $dump !TransactionCapabilityException: External/system collection I/O is not supported inside transaction handles. -> Active
+   $cols ["cust", "o", "vec", "$database", "$cols", "$indexes", "$sequences", "$transactions", "$snapshots", "$open_cursors", "$file", "$dump", "$page_list", "$query"] -> Active
+   $indexes 4 -> Active
+   names [cust, o, vec, z] -> Active
+   dbnames [cust, o, vec] -> Active
+   exists True/False/False/False -> Active
+   exists blank !ArgumentNullException: Value cannot be null. (Parameter 'name') -> Active
+   into $file !TransactionCapabilityException: External/system collection I/O is not supported inside transaction handles. -> Active
+   ins $cols !LiteException#130: Invalid collection name '$cols': Collection can't starts with `$` (reserved for system collections) -> Failed
+## legacy open, same facade begin
+   !LiteException#141: Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.
+   True
+   [cust, o, vec, z]
+## handle open, ordinary calls same thread (2s)
+   read z 0
+   read o 20
+   write y ObjectId
+   write z !LiteException#120: Collection 'z' lock timeout when entering in write mode after 00:00:01
+   begintrans True
+   rollback True
+   dbcommit False
+   2nd Committed
+   drop True
+   chk 1
+   prag 9
+   rebuild !LiteException#120: Database lock timeout when entering in exclusive mode after 00:00:01
+   Committed
+   z 1
+## ordinary reader open, begin
+   Committed
+   Committed
+   Committed
+   3
+## foreach handle update; nested enumerators
+   60
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.Committed
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   Committed
+   20
+## undrained and drained reader then commit
+   !InvalidOperationException: Close transaction-bound readers before committing.
+   Active
+   Committed
+## readonly
+   20
+   B
+   !IOException: Cannot modify a read-only database.
+   Active
+   Committed
+## mapper
+   [Order]
+   [{"_id":1,"name":" ","age":0,"when":{"$date":"0001-01-01T00:00:00.0000000Z"},"cust":null,"many":[]}]
+## autoid seq
+   1
+   2
+   Int32
+   3
+   4
+   Guid
+## after db dispose
+   RolledBack
+   !ObjectDisposedException: Cannot access a disposed object.
+   !ObjectDisposedException: Cannot access a disposed object.
+   !ObjectDisposedException: Cannot access a disposed object.
+   1
+   !ObjectDisposedException: Cannot access a disposed object.
+## timeout 0
+   ESCAPED LiteException#0: Pragma TIMEOUT must be greater than zero
+## legacy trans with a handle on another thread
+   False
+   False
+   True
+   ObjectId
+   True
+   Committed
+#### handles Shared
+## catch rollback masks
+   state Failed
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   Failed
+## lazy source
+   !InvalidOperationException: Overlapping or reentrant transaction handle use is not supported.
+   state Failed !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !InvalidOperationException: Overlapping or reentrant transaction handle use is not supported.
+   state Failed !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !NotSupportedException: Invalid BsonExpression when converted from Linq expression: x => (x.Id == value(Handles+<>c__DisplayClass5_2).b.FindOne(y => (y.Id == 500)).Id) - Exception has been thrown by the target of an invocation.
+   state Failed !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   20
+   state Active Committed
+## client errors (2s)
+   First empty !InvalidOperationException: Sequence contains no elements -> Failed
+   FindById null !ArgumentNullException: Value cannot be null. (Parameter 'id') -> Failed
+   Get blank LiteDB.TransactionCollection`1[LiteDB.BsonDocument] -> Active
+   Get null !ArgumentNullException: Value cannot be null. (Parameter 'name') -> Active
+   Get bad !LiteException#130: Invalid collection name 'a b': Names cannot start with a digit; use letters, digits, underscores or dollar signs (initial dollar signs are reserved) -> Failed
+   $file !TransactionCapabilityException: External/system collection I/O is not supported inside transaction handles. -> Active
+   $dump !TransactionCapabilityException: External/system collection I/O is not supported inside transaction handles. -> Active
+   $cols ["cust", "o", "vec", "$database", "$cols", "$indexes", "$sequences", "$transactions", "$snapshots", "$open_cursors", "$file", "$dump", "$page_list", "$query"] -> Active
+   $indexes 4 -> Active
+   names [cust, o, vec, z] -> Active
+   dbnames !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01 -> Active
+   exists !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01 -> Active
+   exists blank !ArgumentNullException: Value cannot be null. (Parameter 'name') -> Active
+   into $file !TransactionCapabilityException: External/system collection I/O is not supported inside transaction handles. -> Active
+   ins $cols !LiteException#130: Invalid collection name '$cols': Collection can't starts with `$` (reserved for system collections) -> Failed
+## legacy open, same facade begin
+   !LiteException#141: Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.
+   True
+   [cust, o, vec, z]
+## handle open, ordinary calls same thread (10s)
+   read z !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   read o !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   write y !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   write z !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   begintrans !LiteException#120: Database lock timeout when entering in Shared local transaction mode after 00:00:01
+   rollback False
+   dbcommit False
+   2nd !LiteException#120: Database lock timeout when entering in Shared local transaction mode after 00:00:01
+   drop !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   chk !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   prag !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   rebuild !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   Committed
+   z 1
+## ordinary reader open, begin
+   Committed
+   Committed
+   Committed
+   3
+## foreach handle update; nested enumerators
+   60
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.Committed
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+   Committed
+   20
+## undrained and drained reader then commit
+   !InvalidOperationException: Close transaction-bound readers before committing.
+   Active
+   Committed
+## readonly
+   20
+   B
+   !IOException: Cannot modify a read-only database.
+   Active
+   Committed
+## mapper
+   [Order]
+   [{"_id":1,"name":" ","age":0,"when":{"$date":"0001-01-01T00:00:00.0000000Z"},"cust":null,"many":[]}]
+## autoid seq
+   1
+   2
+   Int32
+   3
+   4
+   Guid
+## after db dispose
+   RolledBack
+   !ObjectDisposedException: Cannot access a disposed object.
+   !ObjectDisposedException: Cannot access a disposed object.
+   !ObjectDisposedException: Cannot access a disposed object.
+   1
+   !ObjectDisposedException: Cannot access a disposed object.
+## timeout 0
+   ESCAPED LiteException#0: Pragma TIMEOUT must be greater than zero
+## legacy trans with a handle on another thread (2s)
+   False
+   False
+   !LiteException#120: Database lock timeout when entering in Shared local transaction mode after 00:00:01
+   !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01
+   False
+   Committed
+## custom engine / database
+   !NotSupportedException: This custom engine does not support transaction handles.
+   !NotSupportedException: This custom engine does not support transaction handles.
+   1
+## memory/stream handle
+   1
+   1
+   1
+   1

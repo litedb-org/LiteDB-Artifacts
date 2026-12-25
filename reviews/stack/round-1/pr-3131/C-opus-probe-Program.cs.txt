@@ -1,0 +1,31 @@
+using System;using System.Collections.Generic;using System.IO;using System.Linq;using System.Threading;using LiteDB;
+class P{
+ static void T(string n,Func<object> f){ string s; try{ s=Convert.ToString(f()); }catch(Exception e){ s="EX "+e.GetType().Name+" "+((e as LiteException)?.ErrorCode)+" "+e.Message+(e.InnerException==null?"":" <- "+e.InnerException.GetType().Name+" "+e.InnerException.Message); } Console.WriteLine(n+" => "+s); }
+ class Dd{public int Id{get;set;} public string N{get;set;}}
+ static void Main(string[] a){
+  switch(a[0]){
+   case "tmp":{ var f=a[1]; // ordinary Direct use
+     T("open+insert",()=>{using var db=new LiteDatabase(f); return db.GetCollection("c").Insert(new BsonDocument{["x"]=1})!=null;});
+     T("reopen+count",()=>{using var db=new LiteDatabase(f); return db.GetCollection("c").Count();});
+     T("checkpoint",()=>{using var db=new LiteDatabase(f); db.GetCollection("c").Insert(new BsonDocument{["x"]=2}); db.Checkpoint(); return "ok";});
+     T("rebuild",()=>{using var db=new LiteDatabase(f); return db.Rebuild();}); break;}
+   case "bigdel":{ var f=a[1]; File.Delete(f); using var db=new LiteDatabase("filename="+f+(a[2]=="none"?"":a[2])); var c=db.GetCollection<Dd>("c"); c.EnsureIndex(x=>x.N); c.InsertBulk(Enumerable.Range(1,30000).Select(i=>new Dd{Id=i,N="n"+i%977}));
+     T("rollback",()=>{db.BeginTrans(); var n=c.DeleteMany(x=>x.Id<=25000); var m=c.Count(); db.Rollback(); return n+" "+m+" "+c.Count()+" "+c.Count(x=>x.N=="n5");});
+     T("del",()=>{var n=c.DeleteMany(x=>x.Id>5000); return n+" "+c.Count()+" "+c.Count(x=>x.N=="n5")+" "+c.Max(x=>x.Id);});
+     T("del2",()=>{var n=c.DeleteMany("_id >= @0",10); return n+" "+string.Join(",",c.FindAll().Select(x=>x.Id+x.N));});
+     T("ins",()=>{c.InsertBulk(Enumerable.Range(1,3000).Select(i=>new Dd{Id=i+100,N="m"+i%7})); return c.Count()+" "+c.Count(x=>x.N=="m3")+" "+db.GetCollection("$page_list").Query().ToList().Count;}); break;}
+   case "mk":{ var r=new Random(int.Parse(a[2])); using var db=new LiteDatabase(a[1]); foreach(var n in new[]{"p","q"}){ var c=db.GetCollection(n); c.EnsureIndex("n","$.n"); c.EnsureIndex("tags","$.tags[*]"); c.EnsureIndex("u","$.u",true);
+      for(int i=0;i<1500;i++) c.Upsert(new BsonDocument{["_id"]=r.Next(4)==0?new BsonValue("k"+r.Next(900)):new BsonValue(r.Next(3000)),["n"]=r.Next(3)==0?BsonValue.Null:new BsonValue((r.Next(2)==0?"a":"A")+r.Next(90)),["u"]=i,["tags"]=new BsonArray(Enumerable.Range(0,r.Next(4)).Select(_=>new BsonValue(r.Next(20)))),["p"]=new string('z',r.Next(600))}); } db.UserVersion=7; break;}
+   case "rd":{ using var db=new LiteDatabase(a[1]); foreach(var n in new[]{"p","q"}){ var c=db.GetCollection(n); Func<string> dump=()=>string.Join("\n",c.Query().OrderBy("_id").ToEnumerable().Select(x=>JsonSerializer.Serialize(x)));
+      Console.WriteLine(dump()); T("n",()=>c.Count("n = 'a5'")+" "+c.Count("tags[*] ANY = 3")+" "+c.Count("n > 'a5'")); T("dr",()=>c.DeleteMany("_id < 1200")); T("dr2",()=>c.DeleteMany("_id > 'k500'")); T("um",()=>c.UpdateMany("{n:'zz',tags:[1,2,3]}","u > 1000")); T("n",()=>c.Count("n = 'zz'")+" "+c.Count("tags[*] ANY = 3")+" "+c.Count("n > 'a5'")); Console.WriteLine(dump()); T("idx",()=>string.Join(";",db.GetCollection("$indexes").Query().Where("collection='"+n+"'").ToEnumerable().Select(x=>x["name"].AsString+x["expression"].AsString+x["unique"]))); } T("uv",()=>db.UserVersion); break;}
+   case "open":{ T("open",()=>{using var db=new LiteDatabase(a[1]); return db.GetCollection("c").Count()+" "+db.GetCollection("$database").Query().First()["nativeAdmission"];}); break;}
+   case "busy":{ File.Delete(a[1]); using var db=new LiteDatabase(a[1]); db.GetCollection("c").Insert(new BsonDocument{["x"]=1}); var sw=System.Diagnostics.Stopwatch.StartNew(); var ev=new ManualResetEventSlim();
+      var A=new Thread(()=>{db.BeginTrans(); db.GetCollection("c").Insert(new BsonDocument{["x"]=2}); ev.Set(); Thread.Sleep(8000); T("A commit",()=>db.Commit());}); A.Start(); ev.Wait();
+      var B=new Thread(()=>T("B rebuild",()=>{db.Rebuild(); return "ok "+(int)sw.Elapsed.TotalSeconds+"s";})); B.Start(); Thread.Sleep(500);
+      var C=new Thread(()=>T("C checkpoint",()=>{try{db.Checkpoint();return "ok "+(int)sw.Elapsed.TotalSeconds+"s";}catch(Exception e){throw new Exception("after "+(int)sw.Elapsed.TotalSeconds+"s "+e.GetType().Name+" "+e.Message);}})); C.Start(); A.Join();B.Join();C.Join(); T("count",()=>db.GetCollection("c").Count()); break;}
+   case "pw":{ File.Delete(a[1]); using(var db=new LiteDatabase(a[1])){ db.GetCollection("c").Insert(new BsonDocument{["x"]=1}); T("rebuild pw",()=>{db.Rebuild(new LiteDB.Engine.RebuildOptions{Password="new",Collation=new Collation("en-US/None")}); return "ok";}); T("use",()=>{db.GetCollection("c").Insert(new BsonDocument{["x"]=2}); return db.GetCollection("c").Count()+" "+db.Collation;}); T("trans",()=>{db.BeginTrans(); db.GetCollection("c").Insert(new BsonDocument{["x"]=3}); db.Rollback(); return db.GetCollection("c").Count();}); T("again",()=>{db.Rebuild(new LiteDB.Engine.RebuildOptions{Password=null}); return db.GetCollection("c").Count();}); T("pw2",()=>{db.Rebuild(new LiteDB.Engine.RebuildOptions{Password="z"}); return db.GetCollection("c").Count();}); }
+      foreach(var pw in new[]{"","new","z"}) T("open '"+pw+"'",()=>{using var db=new LiteDatabase("filename="+a[1]+(pw==""?"":";password="+pw)); return db.GetCollection("c").Count();}); break;}
+   case "roproc":{ File.Delete(a[1]); using var db=new LiteDatabase(a[1]); db.GetCollection("c").Insert(new BsonDocument{["x"]=1}); T("ro next to rw",()=>{using var r=new LiteDatabase("filename="+a[1]+";readonly=true"); return r.GetCollection("c").Count();}); T("rw next to rw",()=>{using var r=new LiteDatabase(a[1]); return r.GetCollection("c").Count();}); break;}
+   case "inc":{ using var db=new LiteDatabase(a[1]); T("sys",()=>string.Join("\n",new[]{"$cols","$database","$sequences","$transactions","$snapshots","$open_cursors","$indexes"}.Select(s=>s+" "+string.Join(",",db.GetCollection(s).Query().First().Keys)))); T("dump",()=>db.Execute("SELECT $ FROM $dump(1)").ToEnumerable().Count()); T("dumpBad",()=>db.Execute("SELECT $ FROM $dump(99999)").ToEnumerable().Count()); T("pl",()=>db.Execute("SELECT $ FROM $page_list(99999)").ToEnumerable().Count()); break;}
+  }
+ }}

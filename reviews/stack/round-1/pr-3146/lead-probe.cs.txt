@@ -1,0 +1,15 @@
+using System; using System.Diagnostics; using System.IO; using System.Linq; using System.Threading; using LiteDB;
+var w = Stopwatch.StartNew(); void Log(string s) => Console.WriteLine($"{w.ElapsedMilliseconds,6} ms [{args[0]}] {s}");
+string Cs(string f, string x = "") => "filename=" + f + ";connection=shared;" + x;
+void Do(string what, Action a) { try { a(); Log(what + " ok"); } catch (Exception e) { Log(what + " FAILED " + e.GetType().Name + ": " + e.Message); } }
+var x = args.Length > 2 ? args[2] : "";
+switch (args[0]) {
+ case "mk": Do("insert", () => { using var db = new LiteDatabase(Cs(args[1], x)); db.GetCollection("a").Insert(new BsonDocument{["x"]=1}); }); break;
+ case "try": Do("open+count+insert", () => { using var db = new LiteDatabase(Cs(args[1], x)); Log("open"); Log("count " + db.GetCollection("a").Count()); if (!x.Contains("readonly")) db.GetCollection("a").Insert(new BsonDocument{["x"]=2}); }); break;
+ case "idle": { var db = new LiteDatabase(Cs(args[1], x)); db.GetCollection("a").Insert(new BsonDocument{["x"]=1}); Log("idle"); Console.Out.Flush(); Thread.Sleep(int.Parse(Environment.GetEnvironmentVariable("MS") ?? "15000")); Log("done"); break; }
+ case "mvnow": { Do("first", () => { using var db = new LiteDatabase(Cs(args[1], x)); db.GetCollection("a").Insert(new BsonDocument{["x"]=1}); }); var b = args[1] + ".moved.db"; File.Move(args[1], b); Do("open moved", () => { using var db = new LiteDatabase(Cs(b, x)); Log("count " + db.GetCollection("a").Count()); }); Thread.Sleep(1700); Do("open moved later", () => { using var db = new LiteDatabase(Cs(b, x)); Log("count " + db.GetCollection("a").Count()); }); break; }
+ case "timeout": { var db = new LiteDatabase(Cs(args[1], x)); var c = db.GetCollection("a"); c.Insert(new BsonDocument{["x"]=1}); db.Pragma("TIMEOUT", 2);
+   var t = new Thread(() => { db.BeginTrans(); c.Insert(new BsonDocument{["x"]=3}); Thread.Sleep(5000); db.Commit(); }); t.Start(); Thread.Sleep(300); Do("insert beside tx", () => c.Insert(new BsonDocument{["x"]=4})); t.Join(); db.Dispose(); break; }
+ case "cpu": { var dbs = Enumerable.Range(0, int.Parse(x)).Select(i => { var db = new LiteDatabase(Cs(args[1] + i)); db.GetCollection("a").Insert(new BsonDocument{["x"]=1}); return db; }).ToList(); Thread.Sleep(1500); var p = Process.GetCurrentProcess(); var c0 = p.TotalProcessorTime; Thread.Sleep(10000); p.Refresh(); Log($"{dbs.Count} dbs, 10 s idle: {(p.TotalProcessorTime - c0).TotalMilliseconds} ms cpu, {p.Threads.Count} threads"); break; }
+ case "settings": { var db = new LiteDatabase(Cs(args[1])); foreach (var o in new[]{"upgrade=true","initial size=10MB","auto-rebuild=true"}) Do(o, () => { using var d = new LiteDatabase(Cs(args[1], o)); d.GetCollection("a").Count(); }); break; }
+}

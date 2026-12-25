@@ -1,0 +1,124 @@
+Test run for ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/bin/Release/net8.0/LiteDB.Tests.dll (.NETCoreApp,Version=v8.0)
+A total of 1 test files matched the specified pattern.
+~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/bin/Release/net8.0/LiteDB.Tests.dll
+[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.8.2+699d445a1a (64-bit .NET 8.0.30)
+[xUnit.net 00:00:00.20]   Discovering: LiteDB.Tests
+[xUnit.net 00:00:01.44]   Discovered:  LiteDB.Tests
+[xUnit.net 00:00:01.47]   Starting:    LiteDB.Tests
+[xUnit.net 00:00:01.58]     LiteDB.Tests.Engine.ZzReviewB_Tests.AutoRebuild_opt_in [FAIL]
+[xUnit.net 00:00:01.58]       Assert.Null() Failure: Value is not null
+[xUnit.net 00:00:01.58]       Expected: null
+[xUnit.net 00:00:01.58]       Actual:   System.IO.IOException: Database admission refused: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+[xUnit.net 00:00:01.58]        ---> LiteDB.Client.Shared.UnqualifiedStorageException: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Shared.DatabaseVolumePolicy.Qualify(SafeFileHandle handle, String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 22
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Shared.DatabaseVolumePolicy.QualifyDirectory(String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 217
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 149
+[xUnit.net 00:00:01.58]          --- End of inner exception stack trace ---
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 151
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 90
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.RebuildService.BuildReplacement(String tempFilename, RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 103
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.RebuildService.Rebuild(RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 76
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.LiteEngine.Recovery(Collation collation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Engine/Recovery.cs:line 20
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.LiteEngine.Open() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 208
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.LiteEngine.OpenWithReadOnlyFallback(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 131
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 115
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Direct.DirectProcessHost..ctor(EngineSettings settings, NativeAdmission admission) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 48
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings, String platform, Boolean create) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 167
+[xUnit.net 00:00:01.58]          at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 94
+[xUnit.net 00:00:01.58]          at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+[xUnit.net 00:00:01.58]          at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Structures/ConnectionString.cs:line 389
+[xUnit.net 00:00:01.58]          at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Database/LiteDatabase.cs:line 55
+[xUnit.net 00:00:01.58]          at LiteDB.Tests.Engine.ZzReviewB_Tests.<>c__DisplayClass13_0.<AutoRebuild_opt_in>b__0() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/Engine/ZzReviewB_Tests.cs:line 79
+[xUnit.net 00:00:01.58]          at Xunit.Record.Exception(Action testCode) in /_/src/xunit.core/Record.cs:line 25
+[xUnit.net 00:00:01.58]       Stack Trace:
+[xUnit.net 00:00:01.58]         ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/Engine/ZzReviewB_Tests.cs(81,0): at LiteDB.Tests.Engine.ZzReviewB_Tests.AutoRebuild_opt_in()
+[xUnit.net 00:00:01.58]            at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+[xUnit.net 00:00:01.58]            at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+[xUnit.net 00:00:01.58]       Output:
+[xUnit.net 00:00:01.58]         AutoRebuild: System.IO.IOException: Database admission refused: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+[xUnit.net 00:00:01.58]          ---> LiteDB.Client.Shared.UnqualifiedStorageException: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Shared.DatabaseVolumePolicy.Qualify(SafeFileHandle handle, String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 22
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Shared.DatabaseVolumePolicy.QualifyDirectory(String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 217
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 149
+[xUnit.net 00:00:01.58]            --- End of inner exception stack trace ---
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 151
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 90
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.RebuildService.BuildReplacement(String tempFilename, RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 103
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.RebuildService.Rebuild(RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 76
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.LiteEngine.Recovery(Collation collation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Engine/Recovery.cs:line 20
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.LiteEngine.Open() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 208
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.LiteEngine.OpenWithReadOnlyFallback(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 131
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 115
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Direct.DirectProcessHost..ctor(EngineSettings settings, NativeAdmission admission) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 48
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings, String platform, Boolean create) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 167
+[xUnit.net 00:00:01.58]            at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 94
+[xUnit.net 00:00:01.58]            at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+[xUnit.net 00:00:01.58]            at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Structures/ConnectionString.cs:line 389
+[xUnit.net 00:00:01.58]            at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Database/LiteDatabase.cs:line 55
+[xUnit.net 00:00:01.58]            at LiteDB.Tests.Engine.ZzReviewB_Tests.<>c__DisplayClass13_0.<AutoRebuild_opt_in>b__0() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/Engine/ZzReviewB_Tests.cs:line 79
+[xUnit.net 00:00:01.58]            at Xunit.Record.Exception(Action testCode) in /_/src/xunit.core/Record.cs:line 25
+[xUnit.net 00:00:01.58]   Finished:    LiteDB.Tests
+  Failed LiteDB.Tests.Engine.ZzReviewB_Tests.AutoRebuild_opt_in [59 ms]
+  Error Message:
+   Assert.Null() Failure: Value is not null
+Expected: null
+Actual:   System.IO.IOException: Database admission refused: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+ ---> LiteDB.Client.Shared.UnqualifiedStorageException: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+   at LiteDB.Client.Shared.DatabaseVolumePolicy.Qualify(SafeFileHandle handle, String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 22
+   at LiteDB.Client.Shared.DatabaseVolumePolicy.QualifyDirectory(String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 217
+   at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 149
+   --- End of inner exception stack trace ---
+   at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 151
+   at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 90
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+   at LiteDB.Engine.RebuildService.BuildReplacement(String tempFilename, RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 103
+   at LiteDB.Engine.RebuildService.Rebuild(RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 76
+   at LiteDB.Engine.LiteEngine.Recovery(Collation collation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Engine/Recovery.cs:line 20
+   at LiteDB.Engine.LiteEngine.Open() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 208
+   at LiteDB.Engine.LiteEngine.OpenWithReadOnlyFallback(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 131
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 115
+   at LiteDB.Client.Direct.DirectProcessHost..ctor(EngineSettings settings, NativeAdmission admission) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 48
+   at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings, String platform, Boolean create) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 167
+   at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 94
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Structures/ConnectionString.cs:line 389
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Database/LiteDatabase.cs:line 55
+   at LiteDB.Tests.Engine.ZzReviewB_Tests.<>c__DisplayClass13_0.<AutoRebuild_opt_in>b__0() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/Engine/ZzReviewB_Tests.cs:line 79
+   at Xunit.Record.Exception(Action testCode) in /_/src/xunit.core/Record.cs:line 25
+  Stack Trace:
+     at LiteDB.Tests.Engine.ZzReviewB_Tests.AutoRebuild_opt_in() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/Engine/ZzReviewB_Tests.cs:line 81
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Standard Output Messages:
+ AutoRebuild: System.IO.IOException: Database admission refused: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+  ---> LiteDB.Client.Shared.UnqualifiedStorageException: The database '/tmp/litedb-review-b-3401ec3323204945a286c5f21f96e8ee/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+    at LiteDB.Client.Shared.DatabaseVolumePolicy.Qualify(SafeFileHandle handle, String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 22
+    at LiteDB.Client.Shared.DatabaseVolumePolicy.QualifyDirectory(String filename) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/DatabaseVolumePolicy.cs:line 217
+    at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 149
+    --- End of inner exception stack trace ---
+    at LiteDB.Client.Shared.NativeAdmission.QualifyCreation(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Shared/NativeAdmission.Storage.cs:line 151
+    at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 90
+    at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+    at LiteDB.Engine.RebuildService.BuildReplacement(String tempFilename, RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 103
+    at LiteDB.Engine.RebuildService.Rebuild(RebuildOptions options, Collation currentCollation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Services/RebuildService.cs:line 76
+    at LiteDB.Engine.LiteEngine.Recovery(Collation collation) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/Engine/Recovery.cs:line 20
+    at LiteDB.Engine.LiteEngine.Open() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 208
+    at LiteDB.Engine.LiteEngine.OpenWithReadOnlyFallback(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 131
+    at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 115
+    at LiteDB.Client.Direct.DirectProcessHost..ctor(EngineSettings settings, NativeAdmission admission) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 48
+    at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings, String platform, Boolean create) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 167
+    at LiteDB.Client.Direct.DirectProcessHost.Attach(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Direct/DirectProcessHost.cs:line 94
+    at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Engine/LiteEngine.cs:line 91
+    at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Structures/ConnectionString.cs:line 389
+    at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB/Client/Database/LiteDatabase.cs:line 55
+    at LiteDB.Tests.Engine.ZzReviewB_Tests.<>c__DisplayClass13_0.<AutoRebuild_opt_in>b__0() in ~/.t3/worktrees/LiteDB/t3-0d24b648-deda22d0053e3ec9/LiteDB.Tests/Engine/ZzReviewB_Tests.cs:line 79
+    at Xunit.Record.Exception(Action testCode) in /_/src/xunit.core/Record.cs:line 25
+
+
+
+Test Run Failed.
+Total tests: 1
+     Failed: 1
+ Total time: 2.0021 Seconds

@@ -1,0 +1,2 @@
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFrameworks>net8.0;net10.0</TargetFrameworks><LangVersion>latest</LangVersion><NoWarn>CS0618;CS1701;NU1903;NU1902;NU1904</NoWarn><AssemblyName>probe</AssemblyName><ImplicitUsings>enable</ImplicitUsings><UseAppHost>false</UseAppHost></PropertyGroup>
+<ItemGroup><Compile Include="../Program.cs"/>REF</ItemGroup></Project>

@@ -1,0 +1,12 @@
+using LiteDB;
+#pragma warning disable CA1416
+var dir = Directory.CreateDirectory(Path.Combine(args[0], "perm-" + Guid.NewGuid().ToString("N"))).FullName;
+string Try(string f) { try { using var db = new LiteDatabase(f); var c = db.GetCollection("c"); c.Insert(new BsonDocument()); return "ok count=" + c.Count(); } catch (Exception e) { return e.GetType().Name + ": " + e.Message.Split('\n')[0] + " | inner " + e.InnerException?.Message; } }
+Console.WriteLine("0700 create: " + Try(Path.Combine(dir, "old.db")));
+foreach (var m in new[] { UnixFileMode.UserWrite | UnixFileMode.UserExecute, UnixFileMode.UserExecute }) {
+  File.SetUnixFileMode(dir, m);
+  Console.WriteLine($"{m}: open existing: " + Try(Path.Combine(dir, "old.db")));
+  Console.WriteLine($"{m}: create new:    " + Try(Path.Combine(dir, "new.db")));
+  File.SetUnixFileMode(dir, (UnixFileMode)0x1c0);
+}
+Directory.Delete(dir, true);

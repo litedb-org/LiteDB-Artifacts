@@ -1,0 +1,46 @@
+review-lock: started at 22:21:45 after 3 s
+rebuild-opt-in exit 1
+CONTROL rekey=False
+REBUILD: IOException: Database admission refused: The database '/tmp/litedb-reviewd-8b2f1df719b84bf89576978bdcc80f95/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+AFTER Shared same: count 1
+AFTER Shared second write: count 2
+FILES .litedb-admission,test.db-lock,test.db,test.db-readers
+REOPENED count 3
+REBUILD: IOException: Database admission refused: The database '/tmp/litedb-reviewd-6a427cd6408145ec85dea4765e6da31b/test-temp.db' is on network storage (nfs4). Locks on a network file system need not reach every client (NFS nolock or local_lock, SMB nobrl, lost server locks), so LiteDB cannot keep a second writer out. Concurrent writers could corrupt the database. Move the database to a local disk, or, if only one process on one machine ever opens it, set Admission=unsafe-shared-storage in the connection string (EngineSettings.Admission = AdmissionMode.UnsafeSharedStorage) to open it without cross-process locking, as LiteDB 5 did. See docs/storage-support.md.
+AFTER Direct same: LiteException: This engine instance already disposed.
+AFTER Direct second write: LiteException: This engine instance already disposed.
+FILES .litedb-admission,test.db
+REOPENED count 1
+  Failed LiteDB.Tests.Engine.ReviewD_Tests.Auto_rebuild_with_the_opt_in_on_a_network_directory [163 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Control_the_mutation_switch_reaches_the_test_host [1 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.After_the_refused_rebuild_the_open_connections_still_work(type: Shared) [113 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.After_the_refused_rebuild_the_open_connections_still_work(type: Direct) [34 ms]
+  Failed LiteDB.Tests.Engine.ReviewD_Tests.Upgrade_of_a_v4_file_with_the_opt_in_on_a_network_directory [5 ms]
+  Failed LiteDB.Tests.Engine.ReviewD_Tests.Rebuild_with_the_opt_in_on_a_network_directory(type: Shared) [47 ms]
+  Failed LiteDB.Tests.Engine.ReviewD_Tests.Rebuild_with_the_opt_in_on_a_network_directory(type: Direct) [34 ms]
+     Passed: 3
+     Failed: 4
+rebuild-opt-in-with-fix exit 0
+CONTROL rekey=False
+AFTER Shared same: count 1
+AFTER Shared second write: count 2
+FILES test-backup.db,.litedb-admission,test.db-lock,test.db,test-log-backup.db,test.db-readers
+REOPENED count 3
+AFTER Direct same: count 1
+AFTER Direct second write: count 2
+FILES test-backup.db,.litedb-admission,test.db
+REOPENED count 3
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Auto_rebuild_with_the_opt_in_on_a_network_directory [257 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Control_the_mutation_switch_reaches_the_test_host [1 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.After_the_refused_rebuild_the_open_connections_still_work(type: Shared) [145 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.After_the_refused_rebuild_the_open_connections_still_work(type: Direct) [119 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Upgrade_of_a_v4_file_with_the_opt_in_on_a_network_directory [117 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Rebuild_with_the_opt_in_on_a_network_directory(type: Shared) [76 ms]
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Rebuild_with_the_opt_in_on_a_network_directory(type: Direct) [86 ms]
+     Passed: 7
+control-rekey exit 0
+CONTROL rekey=True
+  Passed LiteDB.Tests.Engine.ReviewD_Tests.Control_the_mutation_switch_reaches_the_test_host [2 ms]
+  Passed LiteDB.Tests.Engine.UnstableIdentityAdmission_Tests.Facades_join_after_a_rebuild_and_other_processes_stay_excluded [440 ms]
+  Passed LiteDB.Tests.Engine.UnstableIdentityAdmission_Tests.A_conflicting_open_after_a_shared_rebuild_names_this_process [117 ms]
+     Passed: 3

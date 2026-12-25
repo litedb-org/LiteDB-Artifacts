@@ -1,0 +1,31 @@
+# Review D: PR #3146
+
+Summary: 1 medium finding remains at top bce0a5431: Unix platform qualification rejects its intentionally skipped Windows-only test. Reviewed head d1492819f against base 77713876f. Focused head run: 8 passed, 1 intentional skip, 0 failures. Two additional head observations are already fixed at the top. Whole-diff coverage is incomplete; limits below.
+
+## Findings
+
+### Platform qualification rejects the Windows-only coordination test on Unix
+- Severity: medium. Confidence: reproduced on Linux x64; traced for macOS/ARM64 and top.
+- Head and top: `scripts/qualify-macos.ps1:33,66`, `.github/scripts/run_linuxarm_qualification.py:42,92`; `LiteDB.Tests/Internals/SharedOneFileSplitCoordination_Tests.cs:193` (platform attribute/method unchanged at bce0a5431; unrelated settings now disable linger).
+- Steps: run full macOS qualification or full Linux ARM64 qualification. Both inventories include SharedOneFileSplitCoordination_Tests. Its Windows_probe_waits_out_a_peer_trial_lock_but_refuses_a_held_byte uses WindowsOnlyFact, whose constructor explicitly skips outside Windows. Neither runner excludes that method. macOS rejects every non-Passed row; Linux verify immediately rejects the NotExecuted row. The qualification fails deterministically even if all applicable product tests pass.
+- Expected: inventory and exclude the inapplicable Windows-only method on Unix, while continuing to reject unexpected skips and require all applicable cases. This prevents the platform evidence workflows from qualifying their advertised platforms; it is not evidence that the underlying Unix implementation is unsafe.
+- Evidence: source trace through macOS source inventory/filter/result audit and Linux classes/discovery/filter/verify, confirmed unchanged at the top. Native Windows/macOS/ARM64 execution unavailable locally.
+- Proposed fix: make the eligibility inventory understand WindowsOnlyFact (and other platform-specific attributes) and compare results against applicable discovered methods. Retain the native test in the Windows qualification.
+
+## Already gone at the top (additional observations)
+- `SharedMutexPin.AcquireTenure` at d1492819f uses raw `holder.Start()`, capturing the caller's AsyncLocal/ExecutionContext into an indefinitely idle writer holder; bce0a5431 uses `SharedBackground.Start(holder)` to suppress flow.
+- The head's legacy conversion treats sole process/DMS participation as absence of all readers, including readers in that same process (`IndexMigration` sole flag / `WalIndexService.SharedReaders`). The top adds local-reader refusal and bounded conversion retry (D-37).
+
+## Focused evidence obtained
+- At d1492819f: `flock -o -w 1800 /tmp/litedb-proto/reviews/stack/build-2.lock nice -n 10 dotnet test LiteDB.Tests/LiteDB.Tests.csproj -c Release -f net8.0 -p:TestingEnabled=true -p:GitVersionEnabled=false --settings tests.runsettings --filter 'FullyQualifiedName~SharedMutexOwnerLostCommand_Tests|FullyQualifiedName~SharedOneFileSplitCoordination_Tests' --logger 'trx;LogFileName=D-sol.trx' --results-directory /tmp/litedb-proto/reviews/stack/round-1/pr-3146`: 8 passed, 1 skipped, 0 failed. All four lost-release theory cases passed; the four portable split-coordination tests passed; the Windows-only test skipped. Log: D-sol-build.log; raw results: D-sol.trx beside this report.
+- Imported `run_linuxarm_qualification.py`, verified its full inventory includes the split-coordination class, then passed the real TRX and its exact method set to `verify`: ValueError naming Windows_probe_waits_out_a_peer_trial_lock_but_refuses_a_held_byte: NotExecuted. This reproduces the evidence-runner rejection on a real Linux result, not ARM64 execution.
+- Lost-release permanent guard: the raw SharedMutexOwner test still forces both before-consumption and during-release windows; the engine test explicitly selects legacy mode and asserts rollback plus later writes and disposal. The Issue_3213_SharedLostRelease Program.cs/README likewise explicitly pin legacy for every lane and control, so changing the default does not remove its target race. Its probabilistic 120-second known-bad/fixed repro was inspected, not run.
+
+- Qualification-script unit checks at d1492819f: `flock -o -w 1800 /tmp/litedb-proto/reviews/stack/build-2.lock nice -n 10 python3 -m unittest discover -s .github/scripts -p 'test_*qualification.py'`: 10 passed. These checks do not catch the real platform-eligibility mismatch. Log: D-sol-python.log.
+
+## Read coverage and limits
+Read the brief/rules, top decision register, complete changed-file inventory/stat, focused product paths for admission/default selection, holder/owner/turnstile/writer requests and tenure, reader registrations and scans, transaction reconciliation, disposal/final close, WAL drain/checkpoint and mapped rebuild recovery. Inspected associated default, lost-release, split-coordination, reader/lock-death, tenure liveness/queue/coherence/terminal, conversion/rebuild power-loss and disposal-completion tests; associated child harnesses; Shared fuzz target changes; platform qualification workflows/scripts and their unit tests; newcomer/tenure measurement tools; release/recovery/ownership documentation changes; and selected safety contract/marker/fault/regression entries and mechanical legacy-protocol pins.
+
+Did not finish an exhaustive file-order, line-by-line read of all 381 changed files. Remaining large test matrices, complete `.github/safety` ledger and contract additions, and some workflow/documentation hunks were not fully audited. Large tool outputs were occasionally truncated, so inventory-level inspection must not be interpreted as full content coverage. This report is a focused reliability review with a reproduced finding, not a completed whole-diff audit.
+
+Could not check native Windows/macOS/ARM64 qualification, actual power loss, hosted exact-SHA CI, or the probabilistic known-bad package repro. No full suite, stress campaign, benchmarks, or external mutations ran. Top survival was checked from source, without a top build. All local builds/tests used the shared lock and focused filters. No product edits were made; generated bin/obj directories from this checkout were removed after validation.

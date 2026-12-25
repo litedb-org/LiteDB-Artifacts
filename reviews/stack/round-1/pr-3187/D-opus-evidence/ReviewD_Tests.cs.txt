@@ -1,0 +1,84 @@
+using System;
+using System.IO;
+using System.Linq;
+using FluentAssertions;
+using LiteDB.Client.Shared;
+using LiteDB.Engine;
+using Xunit;
+
+namespace LiteDB.Tests.Engine
+{
+    // Every file of the directory is on network storage, as on a real mount (the existing tests force one path only).
+    [Collection("DirectProcessHost")]
+    public class ReviewD_Tests : IDisposable
+    {
+        private readonly string _directory = Path.Combine(Path.GetTempPath(), "litedb-reviewd-" + Guid.NewGuid().ToString("N"));
+        private string Filename => Path.Combine(_directory, "test.db");
+        public ReviewD_Tests() => Directory.CreateDirectory(_directory);
+        public void Dispose() { try { Directory.Delete(_directory, true); } catch (IOException) { } }
+
+        private ConnectionString OptIn(ConnectionType type = ConnectionType.Direct) => new ConnectionString
+            { Filename = Filename, Connection = type, Admission = AdmissionMode.UnsafeSharedStorage };
+
+        [Theory]
+        [InlineData(ConnectionType.Direct)]
+        [InlineData(ConnectionType.Shared)]
+        public void Rebuild_with_the_opt_in_on_a_network_directory(ConnectionType type)
+        {
+            using var network = AdmissionTestHooks.VolumeUnder(DatabaseFileIdentity.CanonicalPath(_directory), StorageClass.Network, "nfs4");
+            using var db = new LiteDatabase(OptIn(type));
+            db.GetCollection("docs").Insert(new BsonDocument { ["_id"] = 1 });
+            db.Rebuild();
+            db.GetCollection("docs").Count().Should().Be(1);
+        }
+
+        [Fact]
+        public void Control_the_mutation_switch_reaches_the_test_host() => Console.WriteLine("CONTROL rekey=" + RevMut.On("rekey"));
+
+        // What a caller that catches the failed rebuild sees afterwards, and in a second facade of the process.
+        [Theory]
+        [InlineData(ConnectionType.Direct)]
+        [InlineData(ConnectionType.Shared)]
+        public void After_the_refused_rebuild_the_open_connections_still_work(ConnectionType type)
+        {
+            using var network = AdmissionTestHooks.VolumeUnder(DatabaseFileIdentity.CanonicalPath(_directory), StorageClass.Network, "nfs4");
+            using (var db = new LiteDatabase(OptIn(type)))
+            {
+                db.GetCollection("docs").Insert(new BsonDocument { ["_id"] = 1 });
+                try { db.Rebuild(); } catch (Exception error) { Console.WriteLine("REBUILD: " + error.GetType().Name + ": " + error.Message); }
+                foreach (var (name, database) in new[] { ("same", db), ("second write", db) })
+                    try { Console.WriteLine("AFTER " + type + " " + name + ": count " + database.GetCollection("docs").Count()); database.GetCollection("docs").Insert(new BsonDocument()); }
+                    catch (Exception error) { Console.WriteLine("AFTER " + type + " " + name + ": " + error.GetType().Name + ": " + error.Message); }
+            }
+            Console.WriteLine("FILES " + string.Join(",", Directory.GetFileSystemEntries(_directory).Select(Path.GetFileName)));
+            using var reopened = new LiteDatabase(OptIn(type));
+            Console.WriteLine("REOPENED count " + reopened.GetCollection("docs").Count());
+        }
+
+        [Fact]
+        public void Upgrade_of_a_v4_file_with_the_opt_in_on_a_network_directory()
+        {
+            File.Copy(Environment.GetEnvironmentVariable("REVD_V4"), Filename);
+            using var network = AdmissionTestHooks.VolumeUnder(DatabaseFileIdentity.CanonicalPath(_directory), StorageClass.Network, "nfs4");
+            var connection = OptIn();
+            connection.Upgrade = true;
+            using var db = new LiteDatabase(connection);
+            db.GetCollectionNames().Should().NotBeEmpty();
+        }
+
+        [Fact]
+        public void Auto_rebuild_with_the_opt_in_on_a_network_directory()
+        {
+            using (var seed = new LiteDatabase(Filename)) { seed.GetCollection("docs").Insert(new BsonDocument { ["_id"] = 1 }); seed.Checkpoint(); }
+            var bytes = File.ReadAllBytes(Filename);
+            bytes[HeaderPage.P_INVALID_DATAFILE_STATE] = 1;
+            PageChecksum.Write(new BufferSlice(bytes, 0, 8192));
+            File.WriteAllBytes(Filename, bytes);
+            using var network = AdmissionTestHooks.VolumeUnder(DatabaseFileIdentity.CanonicalPath(_directory), StorageClass.Network, "nfs4");
+            var connection = OptIn();
+            connection.AutoRebuild = true;
+            using var db = new LiteDatabase(connection);
+            db.GetCollection("docs").Count().Should().Be(1);
+        }
+    }
+}

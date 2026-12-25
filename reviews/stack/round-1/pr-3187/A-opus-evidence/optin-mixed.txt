@@ -1,0 +1,39 @@
+review-lock: started at 22:00:27 after 0 s
+    0 Error(s)
+
+Time Elapsed 00:00:01.97
+    0 Error(s)
+
+Time Elapsed 00:00:00.93
+    0 Error(s)
+
+Time Elapsed 00:00:00.89
+== optin-mixed mode=direct LiteDB 0.0.0.0
+shared sees direct:20, shared:50 (count 70)
+shared open and write in the same process: ok
+direct writes: ok
+direct sees direct:20, direct2:50 (count 70)
+files: x-log.db=0, x.db=49152, x.db-lock=0
+at the end: direct:20, shared:50 (count 70)
+== optin-mixed mode=direct LiteDB 0.0.0.0
+shared sees direct:20, shared:50 (count 70)
+shared open and write in the same process: ok
+direct writes: ok
+direct sees direct:20, direct2:50 (count 70)
+files: x-log.db=0, x.db=49152, x.db-lock=0
+at the end: direct:20, shared:50 (count 70)
+--- 5.0.21
+== optin-mixed mode=direct LiteDB 5.0.21.0
+shared sees direct:20, shared:50 (count 70)
+shared open and write in the same process: ok
+direct writes: ok
+direct sees direct:20, direct2:50 (count 70)
+files: x-log.db=0, x.db=49152
+at the end: direct:20, shared:50 (count 70)
+--- v6, local storage
+== optin-mixed mode=direct LiteDB 0.0.0.0
+shared open and write in the same process: IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database alias.
+direct writes: ok
+direct sees direct:20, direct2:50 (count 70)
+files: x.db=49152
+at the end: direct:20, direct2:50 (count 70)

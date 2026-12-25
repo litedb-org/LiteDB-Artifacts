@@ -1,0 +1,55 @@
+// Two real processes, public API only. Parent: last read-only close races a writable open, then
+// works as a normal writer. Child: opens the same file ReadOnly and reads.
+using System.Diagnostics; using LiteDB;
+const int Docs = 400;
+string Pad(int v) => new string((char)('a' + v % 26), 3000);
+if (args[0] == "child") {
+    LiteDatabase? r = null; string? c;
+    while ((c = Console.ReadLine()) != null) {
+        try {
+            if (c == "open") { r = new LiteDatabase($"Filename={args[1]};ReadOnly=true"); Console.WriteLine("OK"); }
+            else if (c == "close") { r?.Dispose(); r = null; Console.WriteLine("OK"); }
+            else if (c == "peek") { for (var i = 1; i <= 100; i++) r!.GetCollection("c").FindById(i); Console.WriteLine("OK"); }
+            else { var a = r!.GetCollection("c").FindAll().ToList();
+                var vs = a.Select(x => x["v"].AsInt32).Distinct().OrderBy(x => x).ToArray();
+                var bad = a.Count(x => x["p"].AsString != Pad(x["v"].AsInt32));
+                Console.WriteLine($"count={a.Count} distinct v={vs.Length} [{vs.FirstOrDefault()}..{vs.LastOrDefault()}] payload mismatch={bad}"); }
+        } catch (Exception e) { Console.WriteLine("EX " + e.GetType().Name + ": " + e.Message.Split('\n')[0]); }
+    }
+    return;
+}
+var race = args[0] == "race";
+var file = Path.Combine(Path.GetTempPath(), "handoff-" + Guid.NewGuid().ToString("N") + ".db");
+using (var db = new LiteDatabase(file)) { var c = db.GetCollection("c"); c.Insert(Enumerable.Range(1, Docs).Select(i => new BsonDocument { ["_id"] = i, ["v"] = 0, ["p"] = Pad(0) })); }
+var psi = new ProcessStartInfo(Environment.ProcessPath!, new[] { "child", file }) { RedirectStandardInput = true, RedirectStandardOutput = true };
+using var child = Process.Start(psi)!;
+string Ask(string q) { child.StandardInput.WriteLine(q); child.StandardInput.Flush(); return child.StandardOutput.ReadLine()!; }
+var sw = Stopwatch.StartNew(); int it = 0, opened = 0; string? refusal = null;
+while (sw.Elapsed.TotalSeconds < 60 && it < (race ? 5000 : 50)) {
+    it++; LiteDatabase? w = null;
+    if (race) {
+        var ro = new LiteDatabase($"Filename={file};ReadOnly=true"); ro.GetCollection("c").FindById(1);
+        using var b = new Barrier(2);
+        var t = Task.Run(() => { b.SignalAndWait(); ro.Dispose(); });
+        b.SignalAndWait(); Thread.SpinWait(it % 50 * 200);
+        try { w = new LiteDatabase(file); } catch (Exception) { }
+        t.Wait();
+    } else w = new LiteDatabase(file);
+    if (w == null) continue;
+    using (w) {
+        opened++; var a = Ask("open");
+        if (a != "OK") { refusal ??= a; continue; }
+        Console.WriteLine($"iteration {it}, writable open {opened}: another PROCESS opened ReadOnly next to the live writer");
+        Console.WriteLine("child reads documents 1..100: " + Ask("peek"));
+        var col = w.GetCollection("c");
+        for (var v = 1; v <= 6; v++) {
+            w.BeginTrans(); foreach (var i in Enumerable.Range(1, Docs)) col.Update(new BsonDocument { ["_id"] = i, ["v"] = v, ["p"] = Pad(v) }); w.Commit();
+            if (v % 2 == 0) w.Checkpoint();
+            Console.WriteLine($"writer committed v={v}{(v % 2 == 0 ? " + checkpoint" : "")}; child: " + (v % 2 == 0 ? Ask("read") : "(no read)"));
+        }
+        Ask("close"); break;
+    }
+}
+Console.WriteLine($"mode={args[0]} iterations={it} opened={opened} first refusal: {refusal}");
+child.StandardInput.Close(); child.WaitForExit();
+foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileNameWithoutExtension(file) + "*")) File.Delete(f);

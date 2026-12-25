@@ -1,0 +1,48 @@
+using LiteDB; using System.Diagnostics;
+static string E1(Exception e){ var s=e.GetType().Name+": "+e.Message; if(e is LiteException l) s="["+l.ErrorCode+"] "+s; if(e.InnerException!=null) s+=" <- "+E1(e.InnerException); return s; }
+static void T(string n, Action a){ var w=Stopwatch.StartNew(); try{ a(); Console.WriteLine($"  {n}: ok ({w.ElapsedMilliseconds} ms)"); } catch(Exception e){ Console.WriteLine($"  {n}: FAIL ({w.ElapsedMilliseconds} ms) {E1(e)}"); } }
+static BsonDocument D(int i,int size=0)=> new BsonDocument{["_id"]=i,["name"]="n"+i,["p"]=new string('x',size)};
+static void LS(string dir){ foreach(var f in Directory.GetFileSystemEntries(dir).OrderBy(x=>x)) Console.WriteLine("    "+Path.GetFileName(f)+" "+(File.Exists(f)?new FileInfo(f).Length+" "+File.GetUnixFileMode(f):"dir "+File.GetUnixFileMode(f))); }
+var cmd=args[0]; var cs=args.Length>1?args[1]:""; int n=args.Length>2?int.Parse(args[2]):1;
+switch(cmd){
+ case "insert": T("insert",()=>{ using var db=new LiteDatabase(cs); var c=db.GetCollection("c"); for(int i=0;i<n;i++) c.Insert(new BsonDocument{["name"]="x"+i}); Console.WriteLine("  count="+c.Count()); }); break;
+ case "count": T("count",()=>{ using var db=new LiteDatabase(cs); Console.WriteLine("  count="+db.GetCollection("c").Count()); }); break;
+ case "big": { using var db=new LiteDatabase(cs); var c=db.GetCollection("c"); c.InsertBulk(Enumerable.Range(1,n).Select(i=>new BsonDocument{["_id"]=i,["name"]="name number "+(i*7919L%1000003),["k"]=i%977})); c.EnsureIndex("name"); c.EnsureIndex("k"); } break;
+ case "ls": LS(cs); break;
+ case "holdtx": { using var db=new LiteDatabase(cs); db.BeginTrans(); db.GetCollection("c").Insert(new BsonDocument{["name"]="tx"}); Console.WriteLine("  holding"); Thread.Sleep(n*1000); db.Commit(); Console.WriteLine("  committed"); } break;
+ case "idle": { using var db=new LiteDatabase(cs); var c=db.GetCollection("c"); for(int i=0;i<n;i++) c.Insert(new BsonDocument{["name"]="idle"+i}); Console.WriteLine("  idle count="+c.Count()); Console.Out.Flush(); Console.ReadLine(); T("after",()=>Console.WriteLine("  idle count="+c.Count())); T("insert after",()=>c.Insert(new BsonDocument{["name"]="after"})); } break;
+ case "inproc": {
+   var dir=cs; Directory.CreateDirectory(dir); string F(string x)=>Path.Combine(dir,x); string S(string x,string o="")=>"filename="+F(x)+";connection=shared"+o;
+   void Fill(string x,int k,string o=""){ using var db=new LiteDatabase(S(x,o)); db.GetCollection("c").InsertBulk(Enumerable.Range(1,k).Select(i=>D(i,100))); }
+   int Cnt(string x,string o=""){ using var db=new LiteDatabase(S(x,o)); return db.GetCollection("c").Count(); }
+   void Eq(object a,object b){ if(!a.Equals(b)) throw new Exception($"expected {b} got {a}"); }
+   T("delete after dispose, recreate",()=>{ Fill("a.db",10); File.Delete(F("a.db")); File.Delete(F("a-log.db")); Eq(Cnt("a.db"),0); });
+   T("delete whole dir after dispose",()=>{ var d=Path.Combine(dir,"sub"); Directory.CreateDirectory(d); Fill("sub/a.db",10); Directory.Delete(d,true); Thread.Sleep(2500); if(Directory.Exists(d)) throw new Exception("dir came back"); Directory.CreateDirectory(d); Eq(Cnt("sub/a.db"),0); });
+   T("backup by copy after dispose; restore in place",()=>{ Fill("b.db",10); File.Copy(F("b.db"),F("b.bak"),true); using(var db=new LiteDatabase(S("b.db"))) db.GetCollection("c").Insert(D(99)); File.Copy(F("b.bak"),F("b.db"),true); Eq(Cnt("b.db"),10); using(var db=new LiteDatabase(S("b.db"))) db.GetCollection("c").Insert(D(100)); Eq(Cnt("b.db"),11); });
+   T("copy db while connection open and idle",()=>{ using var db=new LiteDatabase(S("c.db")); var c=db.GetCollection("c"); for(int i=1;i<=20;i++) c.Insert(D(i,100)); File.Copy(F("c.db"),F("c2.db"),true); Eq(Cnt("c2.db"),20); });
+   T("restore over db while connection open and idle",()=>{ using var db=new LiteDatabase(S("r.db")); var c=db.GetCollection("c"); for(int i=1;i<=20;i++) c.Insert(D(i,100)); File.Copy(F("r.db"),F("r.bak"),true); for(int i=21;i<=40;i++) c.Insert(D(i,100)); File.Copy(F("r.bak"),F("r.db"),true); Eq(c.Count(),20); c.Insert(D(1000)); Eq(c.FindAll().Count(),21); });
+   T("move db after dispose",()=>{ Fill("m.db",10); File.Move(F("m.db"),F("m2.db")); Eq(Cnt("m2.db"),10); Eq(Cnt("m.db"),0); });
+   T("two connections different settings (initial size)",()=>{ using var a=new LiteDatabase(S("s.db",";initial size=1MB")); a.GetCollection("c").Insert(D(1)); using var b=new LiteDatabase(S("s.db")); Eq(b.GetCollection("c").Count(),1); });
+   T("two connections, one upgrade=true",()=>{ using var a=new LiteDatabase(S("s2.db",";upgrade=true")); a.GetCollection("c").Insert(D(1)); using var b=new LiteDatabase(S("s2.db")); Eq(b.GetCollection("c").Count(),1); });
+   T("two connections, one with collation",()=>{ using var a=new LiteDatabase(S("s3.db")); a.GetCollection("c").Insert(D(1)); var col=a.Collation.ToString(); using var b=new LiteDatabase(S("s3.db",";collation="+col)); Eq(b.GetCollection("c").Count(),1); });
+   T("two connections, second other collation",()=>{ using var a=new LiteDatabase(S("s3.db")); a.GetCollection("c").Count(); using var b=new LiteDatabase(S("s3.db",";collation=pl-PL/None")); Eq(b.GetCollection("c").Count(),1); });
+   T("second connection wrong password",()=>{ using var a=new LiteDatabase(S("s4.db",";password=abc")); a.GetCollection("c").Insert(D(1)); try{ using var b=new LiteDatabase(S("s4.db",";password=xyz")); b.GetCollection("c").Count(); }catch(Exception e){ Console.WriteLine("    "+E1(e)); return;} throw new Exception("opened"); });
+   T("wrong password alone",()=>{ Thread.Sleep(1500); try{ using var b=new LiteDatabase(S("s4.db",";password=xyz")); b.GetCollection("c").Count(); }catch(Exception e){ Console.WriteLine("    "+E1(e)); return;} throw new Exception("opened"); });
+   T("readonly + writable in one process",()=>{ using var a=new LiteDatabase(S("s5.db")); a.GetCollection("c").Insert(D(1)); using var b=new LiteDatabase(S("s5.db",";readonly=true")); Eq(b.GetCollection("c").Count(),1); a.GetCollection("c").Insert(D(2)); Eq(b.GetCollection("c").Count(),2); });
+   T("iterate and update same db",()=>{ using var a=new LiteDatabase(S("i.db")); var c=a.GetCollection("c"); c.InsertBulk(Enumerable.Range(1,2000).Select(i=>D(i,200))); foreach(var d in c.FindAll()){ d["p"]="y"; c.Update(d);} Eq(c.Count(Query.EQ("p","y")),2000); });
+   T("iterate a, update via b",()=>{ using var a=new LiteDatabase(S("i2.db")); using var b=new LiteDatabase(S("i2.db")); var c=a.GetCollection("c"); c.InsertBulk(Enumerable.Range(1,2000).Select(i=>D(i,200))); var cb=b.GetCollection("c"); foreach(var d in c.FindAll()){ d["p"]="y"; cb.Update(d);} Eq(cb.Count(Query.EQ("p","y")),2000); });
+   T("rebuild with another idle connection",()=>{ using var a=new LiteDatabase(S("rb.db")); using var b=new LiteDatabase(S("rb.db")); a.GetCollection("c").Insert(D(1)); b.GetCollection("c").Insert(D(2)); a.Rebuild(); Eq(b.GetCollection("c").Count(),2); });
+   T("rebuild alone",()=>{ using var a=new LiteDatabase(S("rb2.db")); a.GetCollection("c").Insert(D(1)); a.Rebuild(); Eq(a.GetCollection("c").Count(),1); });
+   T("filestorage",()=>{ using var a=new LiteDatabase(S("fs.db")); a.FileStorage.Upload("x","x.bin",new MemoryStream(new byte[3000000])); var m=new MemoryStream(); a.FileStorage.Download("x",m); Eq((int)m.Length,3000000); using(var s=a.FileStorage.OpenWrite("y","y")) s.Write(new byte[600000]); using var r=a.FileStorage.OpenRead("y"); Eq((int)r.Length,600000); });
+   T("pragma user_version",()=>{ using(var a=new LiteDatabase(S("pv.db"))) a.UserVersion=7; using(var a=new LiteDatabase(S("pv.db"))) Eq(a.UserVersion,7); });
+   T("fk: long lived reader",()=>{ using var a=new LiteDatabase(S("lr.db")); var c=a.GetCollection("c"); c.InsertBulk(Enumerable.Range(1,5000).Select(i=>D(i,200))); using var e=c.FindAll().GetEnumerator(); e.MoveNext(); using var b=new LiteDatabase(S("lr.db")); b.GetCollection("c").Insert(D(9999)); int k=1; while(e.MoveNext())k++; Console.WriteLine("    saw "+k); });
+   T("async across threads",()=>{ using var a=new LiteDatabase(S("as.db")); var c=a.GetCollection("c"); Task.WhenAll(Enumerable.Range(1,200).Select(i=>Task.Run(async()=>{ c.Insert(D(i)); await Task.Yield(); c.FindById(i); }))).Wait(); Eq(c.Count(),200); });
+   T("open 50 tenants",()=>{ var l=new List<LiteDatabase>(); for(int i=0;i<50;i++){ var db=new LiteDatabase(S($"t{i}.db")); db.GetCollection("c").Insert(D(1)); l.Add(db);} l.ForEach(x=>x.Dispose()); });
+   T("missing file readonly",()=>{ using var a=new LiteDatabase(S("nope.db",";readonly=true")); Console.WriteLine("    count "+a.GetCollection("c").Count()); });
+   T("missing dir",()=>{ using var a=new LiteDatabase(S("nodir/nope.db")); a.GetCollection("c").Count(); });
+   T("mutual relative path",()=>{ var o=Environment.CurrentDirectory; Environment.CurrentDirectory=dir; try{ using var a=new LiteDatabase("filename=rel.db;connection=shared"); a.GetCollection("c").Insert(D(1)); Eq(Cnt("rel.db"),1);} finally{Environment.CurrentDirectory=o;} });
+   T("not a database",()=>{ File.WriteAllText(F("txt.db"),new string('a',20000)); try{ using var a=new LiteDatabase(S("txt.db")); a.GetCollection("c").Count(); }catch(Exception e){ Console.WriteLine("    "+E1(e)); return;} throw new Exception("opened"); });
+   LS(dir);
+ } break;
+ case "cs": foreach(var line in File.ReadAllLines(args[1])) { try{ var c=new ConnectionString(line); Console.WriteLine($"{line} => file[{c.Filename}] conn[{c.Connection}] pw[{c.Password}] ro[{c.ReadOnly}] init[{c.InitialSize}] up[{c.Upgrade}] col[{c.Collation}] ar[{c.AutoRebuild}] str[{c}]"); }catch(Exception e){ Console.WriteLine(line+" => "+E1(e)); } } break;
+}

@@ -1,0 +1,8 @@
+Revision: bb3e305e0b527af61bfda39fa0da8baf7c16f63c
+Environment: Linux x64; TestingEnabled=true; LITEDB_TEST_ADMISSION unset; hooks force storage/platform as shown in Program.cs.
+Build (queued):
+bash /tmp/litedb-proto/reviews/stack/review-lock.sh timeout 120s dotnet build /tmp/litedb-proto/reviews/stack/round-1/pr-3187/C-sol-evidence/Repro.csproj -c Release -p:TestingEnabled=true -p:TargetFrameworks=netstandard2.0
+First execution of run.sh: exit 134 after reproducing rebuild, because the subsequent facade read was unhandled (netstandard-first-results.log). Harness was changed to catch that read and verify a cold reopen, then rerun.
+Final execution:
+bash /tmp/litedb-proto/reviews/stack/review-lock.sh timeout 120s bash /tmp/litedb-proto/reviews/stack/round-1/pr-3187/C-sol-evidence/run.sh
+Exit: 0 (run2.log). run.sh records the exact sequential builds and executions. Three reproduced defects, with target/Direct/local controls described in C-sol.md.

@@ -1,0 +1,48 @@
+# PR #3184 — focus C
+
+Reviewed head `b4bd009b52201750fcf9f71e8bfe5b1dda2ac3e7` against base `39a63f9314f6622f8a9a22caef151a1ed5129279`. Checked retained findings at stack top `bce0a54311c34aaa993d814577a725a2c11b23b6` and additional supplied revision `67b60845d4116bdd08e2194ad10d7855cb9fad34`.
+
+## Findings
+
+### C1. Document LINQ silently ignores converters registered for native scalar values
+
+- **Severity:** medium. **Confidence:** reproduced at PR head; traced unchanged at both supplied later revisions.
+- **Where, head and both later revisions:** `LiteDB/Client/Mapper/BsonMapper.GeneratedExecution.cs:189–225`; entry point `LiteDB/Client/Mapper/Linq/LinqExpressionTranslator.Bind.cs:14–17` and cache-hit counterpart in `LinqExpressionCache.cs`.
+- **Steps:** register `mapper.RegisterType<int>(v => v * 10, v => v.AsInt32 / 10)`, insert a raw document `{_id: 2, n: 20}`, capture `var values = new[] {2}`, and call `collection.Count(x => values.Contains(x["n"].AsInt32))` on `db.GetCollection("docs")`.
+- **Wrong result:** 0; expected 1 under the configured mapper. This affects ordinary untrimmed JIT users too. A query used for deletion/update can consequently select the wrong records.
+- **Evidence:** the focused net10.0 managed repro prints `native-converter-match=0` (`C-repro-jit.log`). `Serialize` gives registered converters precedence over native scalars. The new document-LINQ path calls `SerializeGeneratedConstant`, whose native scalar switch returns before consulting `_customSerializer`; enumerating the captured array recursively reaches that switch for each integer. No guard forbids custom converters on document collections. Both fresh translations and cached rebinding use this helper. The helper's file is byte-identical at head and both later revisions.
+- **Fix:** retain the existing null/BsonValue bypasses, then consult registered converters before the native scalar cases, including during recursive conversion. Add first-use and cache-hit document-query coverage with native-type converters.
+
+### C2. File storage bypasses configured metadata conversion and changes existing file representation
+
+- **Severity:** medium. **Confidence:** reproduced at PR head; traced unchanged at both supplied later revisions.
+- **Where, head and both later revisions:** `LiteDB/Client/Storage/LiteFileInfoMapping.cs:89–96,117–129`; routing change in `LiteDB/Client/Storage/LiteStorage.cs:27–32`.
+- **Steps:** register a string converter `v => "encoded:" + v`, `v => v.AsString.Substring(8)`, then upload a file with string ID `key` and filename `a.txt` using `db.FileStorage`. The repro also registers the integer converter from C1.
+- **Wrong result:** the new path writes `filename="a.txt", mimeType="text/plain", chunks=1`, whereas the same mapper's reflection map produces `filename="encoded:a.txt", mimeType="encoded:text/plain", chunks=10`. Previously written metadata is also read without its configured decoder: an existing `encoded:a.txt` filename is returned still encoded. The behavior change applies to JIT applications that never opted into generated mapping.
+- **Evidence:** `C-repro-jit.log` contains both the actual stored document and `mapper.ToDocument(file)` for that same file. `LiteStorage` now automatically chooses a generated collection for every concrete `LiteDatabase`. The handwritten map honors custom root and ID converters but directly reads/writes all other fields. `IsConfigurationIndependent=true` deliberately bypasses configuration validation, so there is no fallback or rejection preventing this. Its implementation is byte-identical at head and both later revisions. `OnDeserialization`, custom member serializers, and ignored-member configuration are bypassed by the same direct field path.
+- **Fix:** preserve the ordinary metadata mapper when custom mapping/hook behavior is configured, or reproduce that behavior in the handwritten map. Retain the warning-free built-in string-ID path for default configuration and add legacy converted-metadata read/write tests.
+
+### C3. Warning-free document queries can still enter arbitrary reflection-based projection
+
+- **Severity:** medium. **Confidence:** reproduced: JIT succeeds, trimmed self-contained net10.0 publish emits no IL diagnostics and fails at runtime; traced unchanged at both supplied later revisions.
+- **Where at head:** `LiteDB/Client/Database/LiteDatabase.cs:115–122,195–201`, `LiteDB/Client/Database/LiteQueryable.cs:288–310,413–416`. At both later revisions, the query locations are identical; the suppression justification is at `LiteDatabase.cs:115–121` (one-line displacement inside its text).
+- **Steps:** define `sealed class Payload { public int Id {get;set;} public string Name {get;set;} }`; insert `{_id:1, Name:"Ada"}` into a document collection and call `db.GetCollection("docs").Query().Select(x => (Payload)(object)x).First()`. Publish a trimmed application without rooting Payload's constructor/setters.
+- **Wrong result:** the trimmed executable throws `LiteException: Failed to create instance for type Payload`, with inner `ArgumentException: Type Payload does not have a default constructor`; the untrimmed JIT executable returns `1:Ada`. **Expected:** preserve the needed mapping metadata or issue a caller-visible trim/AOT warning for the unsafe result type.
+- **Evidence:** `C-repro-jit.log` prints `projection=1:Ada`; `C-repro-trim.log` records a successful self-contained trimmed net10.0 publish with no `warning IL`/`error IL`; `C-repro-trim-run.log` records the failure and complete stack through `Reflection.CreateClass`, `BsonMapper.ToObject<T>`, and `LiteQueryable<T>.ToEnumerable`. The cast expression contains neither `Expression.New` nor `Expression.Bind`. Translation peels conversions, so it projects the root document. The document query carries `_useGeneratedMappers=false`; `Select<Payload>` therefore installs no generated deserializer, and enumeration reaches `_mapper.ToObject<Payload>`. Both `ILiteQueryable.Select` and result enumeration expose no warning. The RUC/RDC attributes on the concrete query class suppress analysis inside this route, while the document factory suppresses the warning at construction. Thus the stated invariant that only initializers/anonymous types can reach runtime mapping is false. No subsequent revision adds a result-type guard or caller-visible annotation.
+- **Fix:** explicitly handle unsafe document-query result types, either by requiring safe/generated materialization or by exposing the runtime-mapping requirement at the public projection API. Add a minimal published consumer with a cast projection and no preservation roots.
+
+## Already gone at the top
+
+- Generated file-storage execution maps capture their creating mapper and head's mapper clone copies those map delegates unchanged; the extra supplied revision removes global-mapper cloning, eliminating that automatic cross-mapper clone route. Not retained as a finding.
+
+## Validation and limits
+
+Focused console repro source/project: `C-repro.cs`, `C-repro.csproj` beside this report; the project reference in that copied project is relative to its original `artifacts_temp/review-C` location. Managed command: `flock -o /tmp/litedb-proto/reviews/stack/build-$((RANDOM % 3)).lock nice -n 10 dotnet run --project artifacts_temp/review-C -c Release -p:DefineConstants=REFLECTION_COMPARE`. It completes successfully and prints the failures described above; these are observed differences, not asserted test passes. The deliberate `ToDocument` comparison emits IL2026; it is compiled out for the separate trimmed publication. Publication command: `dotnet publish artifacts_temp/review-C -c Release -r linux-x64 --self-contained true -p:PublishTrimmed=true -o artifacts_temp/review-C/published`, followed by the published executable, through the shared build lock. Publication succeeded with zero IL diagnostics. The executable caught and printed the projection failure, then completed the converter scenarios. Native AOT itself was not published in this review; the silent trimmed failure already demonstrates the public contract gap. A 5.0.21 comparison is being finalized.
+
+Read the runtime changes relevant to public mapping, LINQ/query materialization, file storage, expression compilation, trim/AOT annotations, native path fencing, Unix bindings, and Shared connection guards; surrounding mapper/query code; runtime/analyzer project definitions; release/package validation scripts and workflow changes; `docs/v6-decisions.md`, AOT/package/direct-host guides and the iOS report; related document-query, file-storage, native-sync and AOT-contract tests. Did not independently exhaustively review the generator implementation and all newly added mapping/runner tests (other focus areas), run the full suite, requalify mobile/platform claims, inspect hosted CI, or execute Windows/macOS/musl/32-bit platforms. No claim that every suppression or platform is proven. No confirmed separate native-lock/binding/package defect found in the inspected paths. Read-only externally: no push, PR/issue edits, comments, CI dispatch, or watches.
+
+## Note added by the lead
+The reviewer's session was stopped by its provider's content filter after this report was written, before its closing message. It was not
+restarted. The "5.0.21 comparison being finalized" above had completed: `C-repro-5021-list.log` (5.0.21) against `C-repro-jit-list.log` (head),
+same source `C-repro-list.cs`. 5.0.21 prints `native-converter-match=1` and stores `encoded:a.txt` / `chunks:10`; the head prints 0 and stores
+`a.txt` / `chunks:1`. C1 and C2 are therefore regressions from 5.0.21.

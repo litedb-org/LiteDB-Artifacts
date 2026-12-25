@@ -1,0 +1,46 @@
+== control: read-only close finished before the writable open
+process A: writable open 50 runs without the exclusive lock: False; earlier refusals of B: EX IOException: Database admission refused: another process holds incompatible Direct/Shared access. fcntl OFD lock was refused (native error 11): another opener holds an incompatible lock.
+== race 1
+process A: writable open 1 runs without the exclusive lock: True; earlier refusals of B: 
+process B holds a writable database at the same time: OK
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=24 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+A: acknowledged=50 error=   B: acknowledged=0 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+B close: OK
+after reopen: S=100/100 A=103 B=197 distinct=400
+== race 2
+process A: writable open 1 runs without the exclusive lock: True; earlier refusals of B: 
+process B holds a writable database at the same time: OK
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=24 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+A: acknowledged=50 error=   B: acknowledged=0 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+B close: OK
+after reopen: S=100/100 A=103 B=197 distinct=400
+== race 3
+process A: writable open 1 runs without the exclusive lock: True; earlier refusals of B: 
+process B holds a writable database at the same time: OK
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=24 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+A: acknowledged=50 error=   B: acknowledged=0 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+B close: OK
+after reopen: S=100/100 A=103 B=197 distinct=400
+== race 4
+process A: writable open 1 runs without the exclusive lock: True; earlier refusals of B: 
+process B holds a writable database at the same time: OK
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=50 error=
+A: acknowledged=50 error=   B: acknowledged=24 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+A: acknowledged=50 error=   B: acknowledged=0 error=PageChecksumException: Checksum mismatch in Log file at position 0.
+B close: OK
+after reopen: S=100/100 A=103 B=197 distinct=400

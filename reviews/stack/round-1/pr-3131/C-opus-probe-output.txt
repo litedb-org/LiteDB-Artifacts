@@ -1,0 +1,60 @@
+    0 Error(s)
+    0 Error(s)
+    0 Error(s)
+== v5
+-- busy
+B rebuild => ok 0s
+C checkpoint => ok 0s
+A commit => False
+count => 1
+-- pw
+rebuild pw => EX LiteException 0 This data file is encrypted and needs a password to open
+use => EX LiteException 137 This engine instance already disposed.
+trans => EX LiteException 137 This engine instance already disposed.
+again => 0
+pw2 => EX LiteException 0 This data file is encrypted and needs a password to open
+open '' => EX LiteException 0 This data file is encrypted and needs a password to open
+open 'new' => EX LiteException 217 Invalid password.
+open 'z' => 0
+-- roproc
+ro next to rw => 1
+rw next to rw => 1
+== head
+-- busy
+C checkpoint => EX Exception  after 5s IOException Database admission is busy; retry opening.
+A commit => True
+B rebuild => ok 8s
+count => 2
+-- pw
+rebuild pw => ok
+use => 2 en-US/None
+trans => 2
+again => 2
+pw2 => 2
+open '' => EX LiteException 217 This data file is encrypted and needs a password to open
+open 'new' => EX LiteException 217 Invalid password.
+open 'z' => 2
+-- roproc
+ro next to rw => EX InvalidOperationException  Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+rw next to rw => 1
+== bce
+-- busy
+C checkpoint => EX Exception  after 5s IOException Database admission is busy; retry opening.
+A commit => True
+B rebuild => ok 8s
+count => 2
+-- pw
+rebuild pw => ok
+use => 2 en-US/None
+trans => 2
+again => 2
+pw2 => 2
+open '' => EX LiteException 217 This data file is encrypted and needs a password to open
+open 'new' => EX LiteException 217 Invalid password.
+open 'z' => 2
+-- roproc
+ro next to rw => EX InvalidOperationException  Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.
+rw next to rw => 1
+    0 Error(s)
+    1 Error(s)
+END

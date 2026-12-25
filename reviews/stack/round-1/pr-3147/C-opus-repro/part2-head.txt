@@ -1,0 +1,61 @@
+## order Direct
+   [1, 8, 15]
+   [1, 8, 15]
+   [15, 8, 1]
+   [1, 8, 15]
+## order Shared
+   [8, 15, 1]
+   [8, 15, 1]
+   [8, 15, 1]
+   [1, 8, 15]
+## legacy trans, reads elsewhere Shared (4s)
+   same thread same db 2
+   other thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999973
+   other thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999984
+## handle, reads elsewhere Shared (12s)
+   tx read 2
+   same thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+   same thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999985
+   same thread same db Timeout !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+   other thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+   other thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999980
+   other thread same db Timeout !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+## order Shared;Shared One File=true
+   [8, 15, 1]
+   [1, 8, 15]
+   [1, 8, 15]
+   [1, 8, 15]
+## legacy trans, reads elsewhere Shared;Shared One File=true (4s)
+   same thread same db 2
+   other thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999983
+   other thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999974
+## handle, reads elsewhere Shared;Shared One File=true (12s)
+   tx read 2
+   same thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+   same thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999969
+   same thread same db Timeout !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+   other thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+   other thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999981
+   other thread same db Timeout !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:02
+## order Shared;Shared One File=false
+   [15, 8, 1]
+   [8, 15, 1]
+   [1, 8, 15]
+   [15, 8, 1]
+## legacy trans, reads elsewhere Shared;Shared One File=false (4s)
+   same thread same db 2
+   other thread same db !LiteException#120: Database lock timeout when entering in Shared local owner mode after 00:00:02
+   other thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999996
+## handle, reads elsewhere Shared;Shared One File=false (12s)
+   tx read 2
+   same thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999997
+   same thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999997
+   same thread same db Timeout !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999994
+   other thread same db !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999984
+   other thread peer !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999995
+   other thread same db Timeout !LiteException#120: Database lock timeout when entering in Shared native writer mode after 00:00:01.9999995
+## original error lost
+   legacy: already exists
+   handle: !InvalidOperationException: The transaction has completed and its bound objects cannot be reused.
+## 141 text same facade
+   !LiteException#141: Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.

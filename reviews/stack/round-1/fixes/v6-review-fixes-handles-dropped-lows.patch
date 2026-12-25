@@ -1,0 +1,1241 @@
+diff --git a/LiteDB/Client/Database/LiteDatabase.cs b/LiteDB/Client/Database/LiteDatabase.cs
+index 0f2ebcfcf..efea3c988 100644
+--- a/LiteDB/Client/Database/LiteDatabase.cs
++++ b/LiteDB/Client/Database/LiteDatabase.cs
+@@ -96,7 +96,9 @@ namespace LiteDB
+             LiteDBPragmas.EnsurePreDevRiskAcknowledged();
+ #endif
+             _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+-            _context = new LiteDatabaseContext(new UnboundEngine(_engine, _transactionHandles), ResolveMapper(mapper));
++            // An engine that stays open keeps serving the collections of this database, as in 5.x: disposing
++            // the database then ends only its transaction handles.
++            _context = new LiteDatabaseContext(new UnboundEngine(_engine, disposeOnClose ? _transactionHandles : null), ResolveMapper(mapper));
+             _disposeOnClose = disposeOnClose;
+         }
+ 
+diff --git a/LiteDB/Client/Shared/SharedCallFrames.cs b/LiteDB/Client/Shared/SharedCallFrames.cs
+index ce8f491d4..ee5d8b6fb 100644
+--- a/LiteDB/Client/Shared/SharedCallFrames.cs
++++ b/LiteDB/Client/Shared/SharedCallFrames.cs
+@@ -69,6 +69,25 @@ namespace LiteDB.Client.Shared
+             return false;
+         }
+ 
++        /// <summary>
++        /// Whether the running call of <paramref name="connection"/> is a callback of another call or read of
++        /// it on this thread that retains the native ownership. Recursion shares that ownership, but a
++        /// transaction handle needs its own.
++        /// </summary>
++        public static bool IsNested(object connection)
++        {
++            var frames = _frames;
++            if (frames == null) return false;
++            var running = true;
++            for (var i = frames.Count - 1; i >= 0; i--)
++            {
++                if (!ReferenceEquals(frames[i].Connection, connection)) continue;
++                if (!running && frames[i].Retains()) return true;
++                running = false;
++            }
++            return false;
++        }
++
+         /// <summary>
+         /// True when a frame of another connection to <paramref name="ns"/> retains its native
+         /// ownership on this thread, so a blocking acquisition by <paramref name="connection"/>
+diff --git a/LiteDB/Client/Shared/SharedEngine.Calls.cs b/LiteDB/Client/Shared/SharedEngine.Calls.cs
+index 30642a178..20f7010bc 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Calls.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Calls.cs
+@@ -72,7 +72,7 @@ namespace LiteDB
+         /// <summary>Run a public call; the admission it made, if any, ends when it returns.</summary>
+         private T Call<T>(Func<T> call)
+         {
+-            using var budget = new TransactionWaitBudget(SharedHandleTimeout);
++            using var budget = new TransactionWaitBudget(SharedHandleTimeout, _mutexName);
+             var readers = default(ConversionTurns);
+             while (true)
+             {
+diff --git a/LiteDB/Client/Shared/SharedEngine.Handles.cs b/LiteDB/Client/Shared/SharedEngine.Handles.cs
+index 50057a48e..7f8aee5fe 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Handles.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Handles.cs
+@@ -38,13 +38,15 @@ namespace LiteDB
+             if (!NativeAdmission.IsFile(_settings))
+                 throw new NotSupportedException("Shared transaction handles require filename-backed storage without caller streams.");
+             TransactionHolderContext.Validate();
+-            using var budget = new TransactionWaitBudget(SharedHandleTimeout);
++            using var budget = new TransactionWaitBudget(SharedHandleTimeout, _mutexName);
+             return this.Call(() =>
+             {
+                 this.ThrowIfForeignLocalTransaction(writing: true);
+                 if (_transactionRunning && ReferenceEquals(_transactionThread, Thread.CurrentThread))
+-                    throw LiteException.SameThreadTransaction();
++                    throw LiteException.SameThreadTransaction(ownDatabase: true);
+                 this.ThrowIfCallerRetainsOwnership();
++                // An ordinary call of this connection around this one: its ownership ends only after this returns.
++                if (SharedCallFrames.IsNested(this)) throw LiteException.SameThreadTransaction(ownDatabase: true);
+                 var identity = TransactionLease.Handle(new object());
+                 SharedLocalTransactionOwner.Lease local = null;
+                 SharedMutexPin pin = null;
+diff --git a/LiteDB/Client/Shared/SharedEngine.Linger.cs b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+index 244bf7d82..b5eb7bc6c 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Linger.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+@@ -188,7 +188,7 @@ namespace LiteDB
+             var waited = System.Diagnostics.Stopwatch.StartNew();
+             try
+             {
+-                using (new TransactionWaitBudget(IdleReacquireBound, isolated: true)) return this.StartPin();
++                using (new TransactionWaitBudget(IdleReacquireBound, _mutexName, isolated: true)) return this.StartPin();
+             }
+             catch (LiteException error) when (error.ErrorCode == LiteException.LOCK_TIMEOUT)
+             {
+diff --git a/LiteDB/Client/Shared/SharedEngine.cs b/LiteDB/Client/Shared/SharedEngine.cs
+index e30c321b9..11389bdda 100644
+--- a/LiteDB/Client/Shared/SharedEngine.cs
++++ b/LiteDB/Client/Shared/SharedEngine.cs
+@@ -68,7 +68,7 @@ namespace LiteDB
+                 SharedFileHandles.IsSupportedFor(_settings.Filename))
+                 _settings.SharedFileHandles = _handles = new SharedFileHandles();
+ 
+-            var name = _mutexName = SharedMutexNameFactory.Create(_settings.Filename, _settings.SharedMutexNameStrategy);
++            var name = _mutexName = _settings.WaitBudgetKey = SharedMutexNameFactory.Create(_settings.Filename, _settings.SharedMutexNameStrategy);
+ 
+             try
+             {
+@@ -417,6 +417,8 @@ namespace LiteDB
+                     ThreadPool.QueueUserWorkItem(_ => { try { this.Dispose(true); } catch { } });
+                 return;
+             }
++            // Dispose inside a call of another database waits by this one's rules.
++            using var own = TransactionWaitBudget.Of(_mutexName);
+             // A later Dispose returns only once the first has closed the connection.
+             if (Volatile.Read(ref _disposed) != 0) { this.AwaitDisposeCompletion(); return; }
+             this.ThrowIfTeardownReentry();
+diff --git a/LiteDB/Client/Transactions/EngineFacade.cs b/LiteDB/Client/Transactions/EngineFacade.cs
+index bd02e34b7..bc6af39ef 100644
+--- a/LiteDB/Client/Transactions/EngineFacade.cs
++++ b/LiteDB/Client/Transactions/EngineFacade.cs
+@@ -18,18 +18,18 @@ namespace LiteDB
+         public virtual bool Rollback() => Invoke(Inner.Rollback);
+         public virtual int Checkpoint() => Invoke(Inner.Checkpoint);
+         public virtual long Rebuild(RebuildOptions options) => Invoke(() => Inner.Rebuild(options));
+-        public int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Invoke(() => Inner.Insert(collection, docs, autoId));
+-        public int Update(string collection, IEnumerable<BsonDocument> docs) => Invoke(() => Inner.Update(collection, docs));
++        public virtual int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Invoke(() => Inner.Insert(collection, docs, autoId));
++        public virtual int Update(string collection, IEnumerable<BsonDocument> docs) => Invoke(() => Inner.Update(collection, docs));
+         public int UpdateMany(string collection, BsonExpression transform, BsonExpression predicate) => Invoke(() => Inner.UpdateMany(collection, transform, predicate));
+-        public int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Invoke(() => Inner.Upsert(collection, docs, autoId));
+-        public int Delete(string collection, IEnumerable<BsonValue> ids) => Invoke(() => Inner.Delete(collection, ids));
++        public virtual int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => Invoke(() => Inner.Upsert(collection, docs, autoId));
++        public virtual int Delete(string collection, IEnumerable<BsonValue> ids) => Invoke(() => Inner.Delete(collection, ids));
+         public int DeleteMany(string collection, BsonExpression predicate) => Invoke(() => Inner.DeleteMany(collection, predicate));
+         public bool DropCollection(string name) => Invoke(() => Inner.DropCollection(name));
+         public bool RenameCollection(string name, string newName) => Invoke(() => Inner.RenameCollection(name, newName));
+         public bool EnsureIndex(string collection, string name, BsonExpression expression, bool unique) => Invoke(() => Inner.EnsureIndex(collection, name, expression, unique));
+         public bool EnsureVectorIndex(string collection, string name, BsonExpression expression, VectorIndexOptions options) => Invoke(() => Inner.EnsureVectorIndex(collection, name, expression, options));
+         public bool DropIndex(string collection, string name) => Invoke(() => Inner.DropIndex(collection, name));
+-        public BsonValue Pragma(string name) => Invoke(() => Inner.Pragma(name));
++        public virtual BsonValue Pragma(string name) => Invoke(() => Inner.Pragma(name));
+         public virtual bool Pragma(string name, BsonValue value) => Invoke(() => Inner.Pragma(name, value));
+         public abstract void Dispose();
+     }
+diff --git a/LiteDB/Client/Transactions/HandleCallScope.cs b/LiteDB/Client/Transactions/HandleCallScope.cs
+index 79faa650a..c5670effc 100644
+--- a/LiteDB/Client/Transactions/HandleCallScope.cs
++++ b/LiteDB/Client/Transactions/HandleCallScope.cs
+@@ -1,12 +1,24 @@
+ using System;
++using System.Collections.Generic;
+ using LiteDB.Engine;
+ 
+ namespace LiteDB
+ {
++    internal enum HandleCall
++    {
++        /// <summary>Changes nothing: a failure outside the engine leaves the handle as it was.</summary>
++        Read,
++        /// <summary>One step of a bound enumerator or reader: a read that may also run inside another call.</summary>
++        Step,
++        /// <summary>Any failure ends the handle.</summary>
++        Write
++    }
++
+     /// <summary>
+     /// The wait budget and binding frame of one transaction handle, reused by each of its calls
+-    /// instead of allocated per call (AS2-PERF-03). A handle's calls never overlap or nest in
+-    /// themselves (<see cref="LiteTransaction"/> refuses both at entry), so each object is on the
++    /// instead of allocated per call (AS2-PERF-03), and what the executing call has done so far.
++    /// A handle's calls never overlap, and a step inside another call uses that call's scope
++    /// (<see cref="LiteTransaction"/> sees to both at entry), so each object is on the
+     /// thread's budget and frame chains at most once. Bound enumerators and readers pass state to
+     /// cached delegates (the Run and Dispatch overloads with state), so a streamed row allocates no
+     /// closure either.
+@@ -16,7 +28,7 @@ namespace LiteDB
+         private readonly TransactionWaitBudget _budget = TransactionWaitBudget.Reusable();
+         private IDisposable _frame;
+ 
+-        internal IDisposable Budget(TimeSpan timeout) => _budget.Begin(timeout);
++        internal IDisposable Budget(LiteEngine engine) => _budget.Begin(engine.HandleTimeout, engine.WaitBudgetKey);
+ 
+         internal IDisposable Bind(TransactionContext context) =>
+             TransactionContext.Enter(_frame ?? (_frame = TransactionContext.CreateFrame(context)));
+@@ -24,6 +36,94 @@ namespace LiteDB
+         /// <summary>Completion: the frame names the context, which roots the engine and facade graph.</summary>
+         internal void Release() => _frame = null;
+ 
++        // The members below belong to the thread that executes the call.
++        private bool _inStatement;
++
++        /// <summary>
++        /// The call runs client or user code, with the engine idle or between two input documents of a
++        /// statement. Only then may a query of the handle go on inside the call: every document and index
++        /// entry is complete. False inside an engine operation, whose callbacks (a caller's stream, a
++        /// ReadTransform) can run while a page is half written, and outside a call.
++        /// </summary>
++        internal bool InClientCode { get; private set; }
++
++        /// <summary>A failure of the call ends the handle: it may have changed something, or the engine failed.</summary>
++        internal bool FailureIsFinal { get; private set; } = true;
++
++        internal void Begin(HandleCall call)
++        {
++            InClientCode = true;
++            FailureIsFinal = call == HandleCall.Write;
++        }
++
++        internal void End()
++        {
++            InClientCode = false;
++            FailureIsFinal = true;
++        }
++
++        /// <summary>Run an engine statement that changes the database.</summary>
++        internal T Statement<T>(LiteTransaction owner, Func<T> action)
++        {
++            FailureIsFinal = true;
++            _inStatement = true;
++            try { return owner.Dispatch(action); }
++            finally { _inStatement = false; }
++        }
++
++        /// <summary>
++        /// The input of a statement only reads. A query that writes would be a statement inside another, and
++        /// one that waits for a collection lock can be refused, which counts as "nothing changed yet".
++        /// </summary>
++        internal void BeforeQuery(bool changes, bool locks)
++        {
++            if (_inStatement && (changes || locks))
++                throw new InvalidOperationException("A query with INTO or FOR UPDATE cannot run as the input of another " +
++                    "statement of its transaction handle. Run it first, and use ToList() to keep its result.");
++            if (changes) FailureIsFinal = true;
++        }
++
++        internal bool EnterEngine()
++        {
++            var outer = InClientCode;
++            InClientCode = false;
++            return outer;
++        }
++
++        internal void ExitEngine(bool outer, bool failed)
++        {
++            InClientCode = outer;
++            if (failed) FailureIsFinal = true;
++        }
++
++        /// <summary>
++        /// The input of a statement. The engine asks for the next document only when it is done with the
++        /// one before, so the caller's sequence runs as client code.
++        /// </summary>
++        internal IEnumerable<T> Input<T>(IEnumerable<T> source) =>
++            source == null || source is T[] ? source : this.ClientInput(source);
++
++        private IEnumerable<T> ClientInput<T>(IEnumerable<T> source)
++        {
++            var enumerator = this.Client(source, s => s.GetEnumerator());
++            try
++            {
++                while (this.Client(enumerator, MoveNextOf<T>.Value)) yield return this.Client(enumerator, CurrentOf<T>.Value);
++            }
++            finally { this.Client(enumerator, DisposeOf<T>.Value); }
++        }
++
++        private TResult Client<TState, TResult>(TState state, Func<TState, TResult> action)
++        {
++            InClientCode = true;
++            try { return action(state); }
++            finally { InClientCode = false; }
++        }
++
++        private static class MoveNextOf<T> { internal static readonly Func<IEnumerator<T>, bool> Value = source => source.MoveNext(); }
++        private static class CurrentOf<T> { internal static readonly Func<IEnumerator<T>, T> Value = source => source.Current; }
++        private static class DisposeOf<T> { internal static readonly Func<IEnumerator<T>, bool> Value = source => { source.Dispose(); return true; }; }
++
+         internal static T Invoke<T>(Func<T> action) => action();
+ 
+         internal static bool Invoke(Action action)
+diff --git a/LiteDB/Client/Transactions/LiteTransaction.cs b/LiteDB/Client/Transactions/LiteTransaction.cs
+index f68b201e7..50308fad6 100644
+--- a/LiteDB/Client/Transactions/LiteTransaction.cs
++++ b/LiteDB/Client/Transactions/LiteTransaction.cs
+@@ -18,7 +18,7 @@ namespace LiteDB
+         private volatile LiteTransactionState _outcome;
+         private LiteDatabaseContext _client;
+         private TransactionHandles _handles;
+-        private readonly HashSet<TransactionReader> _readers = new HashSet<TransactionReader>();
++        private readonly HandleReaders _readers = new HandleReaders();
+         // Bound objects disposed while another call executes, released when that call returns.
+         private List<Action> _deferred;
+         private Thread _executing;
+@@ -41,6 +41,7 @@ namespace LiteDB
+             _client = new LiteDatabaseContext(new TransactionEngine(this), mapper);
+         }
+ 
++        internal HandleCallScope Calls => _calls;
+         public LiteTransactionState State => _transaction?.Outcome ?? _outcome;
+         internal LiteEngine Storage => _transaction?.Engine ?? throw new InvalidOperationException("The transaction has completed.");
+ 
+@@ -68,7 +69,8 @@ namespace LiteDB
+             lock (_gate) _closing = true;
+         }
+ 
+-        private void Enter(bool terminalAllowed = false)
++        /// <summary>False for a step of a bound enumerator inside the handle's own call: it runs as a part of it.</summary>
++        private bool Enter(bool step = false)
+         {
+             if (_shared != null) Client.Shared.TransactionHolderContext.Validate();
+             // Before any side effect: the handle stays usable from a non-impersonating thread.
+@@ -79,8 +81,10 @@ namespace LiteDB
+                 // reentry from the executing call's own callbacks is still reported as such.
+                 if ((_closing || _disposed) && !ReferenceEquals(_executing, Thread.CurrentThread))
+                     throw new ObjectDisposedException(nameof(ILiteTransaction));
+-                if (_executing != null) throw new InvalidOperationException("Overlapping or reentrant transaction handle use is not supported.");
+-                if (!terminalAllowed && State != LiteTransactionState.Active)
++                if (step && ReferenceEquals(_executing, Thread.CurrentThread) && _calls.InClientCode) return false;
++                if (_executing != null) throw new InvalidOperationException("Overlapping or reentrant transaction handle use is not supported. " +
++                    "Inside a call of the handle only its own query results may be read on; run other calls first, and use ToList() to keep their results.");
++                if (State != LiteTransactionState.Active)
+                     throw new InvalidOperationException("The transaction has completed and its bound objects cannot be reused.");
+                 _executing = Thread.CurrentThread;
+             }
+@@ -88,6 +92,7 @@ namespace LiteDB
+             {
+                 EnterStorageCall();
+                 EnterShared();
++                return true;
+             }
+             catch (Exception error)
+             {
+@@ -156,35 +161,43 @@ namespace LiteDB
+             }
+         }
+ 
+-        internal T Run<T>(Func<T> action, Action validate = null) => Run(action, HandleCallScope.Invoke, validate);
+-        internal T Run<TState, T>(TState state, Func<TState, T> action, Action validate = null)
++        internal T Run<T>(Func<T> action) => Run(action, HandleCallScope.Invoke);
++        internal T Write<T>(Func<T> action) => Run(action, HandleCallScope.Invoke, HandleCall.Write);
++        internal T Run<TState, T>(TState state, Func<TState, T> action, HandleCall call = HandleCall.Read, Action validate = null)
+         {
+-            Enter();
++            if (!Enter(call == HandleCall.Step))
++            {
++                validate?.Invoke();
++                return action(state);
++            }
+             // Child lifetime misuse is an admission refusal, not a statement failure.
+             try { validate?.Invoke(); }
+             catch { Exit(); throw; }
+-            return RunCore(state, action);
++            return RunCore(state, action, call);
+         }
+ 
+         /// <summary>
+         /// Detach a bound reader or enumerator and release it, or have the handle's close or
+-        /// completion release it. Disposal from a callback of the executing call is refused.
++        /// completion release it. Disposal from a callback of the engine is refused.
+         /// </summary>
+         internal void DisposeBoundObject(Action detach, Action release)
+         {
++            var nested = false;
+             lock (_gate)
+             {
+-                if (_closing || _disposed || State != LiteTransactionState.Active) { detach(); return; }
+-                if (ReferenceEquals(_executing, Thread.CurrentThread))
++                nested = ReferenceEquals(_executing, Thread.CurrentThread);
++                if (!nested && (_closing || _disposed) || State != LiteTransactionState.Active) { detach(); return; }
++                if (nested && !_calls.InClientCode)
+                     throw new InvalidOperationException("Overlapping transaction disposal is not supported.");
+                 detach();
+                 // A foreach ending while another thread's call of this handle executes must not
+                 // leave its reader registered (which refuses commit): release it after that call.
+-                if (_executing != null) { (_deferred ?? (_deferred = new List<Action>())).Add(release); return; }
++                if (!nested && _executing != null) { (_deferred ?? (_deferred = new List<Action>())).Add(release); return; }
+                 _executing = Thread.CurrentThread;
+             }
++            if (nested) { release(); return; }
+             try { EnterStorageCall(); EnterShared(); } catch { Exit(); throw; }
+-            RunCore(release, HandleCallScope.Invoke);
++            RunCore(release, HandleCallScope.Invoke, HandleCall.Write);
+         }
+ 
+         private void DisposeDeferred()
+@@ -197,30 +210,34 @@ namespace LiteDB
+             }
+         }
+ 
+-        private T RunCore<TState, T>(TState state, Func<TState, T> action)
++        private T RunCore<TState, T>(TState state, Func<TState, T> action, HandleCall call)
+         {
+             try
+             {
+-                using var budget = _calls.Budget(_transaction.Engine.HandleTimeout);
++                using var budget = _calls.Budget(_transaction.Engine);
+                 using var binding = _calls.Bind(_transaction);
+                 try
+                 {
+                     _transaction.Engine.ThrowIfHandleUnavailable();
+                     if (!TransactionIntact) throw new InvalidOperationException("The handle transaction has been lost.");
++                    _calls.Begin(call);
+                     var result = action(state);
++                    _calls.End();
+                     DisposeDeferred();
+                     return result;
+                 }
+                 catch (Exception error)
+                 {
+-                    // Refusals before mutation leave the transaction usable. Any other statement
+-                    // failure, or one whose engine transaction was rolled back, ends the handle.
+-                    if (!TransactionIntact || (!(error is TransactionCapabilityException) && !(error is TransactionWaitRefusedException) &&
++                    // Refusals before mutation leave the transaction usable, and so does a read that failed
++                    // outside the engine (First() without a row, a mapper). Any other failure, or one whose
++                    // engine transaction was rolled back, ends the handle.
++                    if (!TransactionIntact || (_calls.FailureIsFinal && !(error is TransactionCapabilityException) &&
++                        !(error is TransactionWaitRefusedException) &&
+                         !(_transaction.Engine.IsHandleReadOnly && error is System.IO.IOException))) Abort(error);
+                     throw;
+                 }
+             }
+-            finally { Exit(); }
++            finally { _calls.End(); Exit(); }
+         }
+ 
+         // The handle's engine transaction is still current and active: nothing completed it.
+@@ -236,11 +253,24 @@ namespace LiteDB
+                     throw new InvalidOperationException("A bound engine call requires its transaction operation.");
+             // Inside this handle's own call the thread is already bound to the context: no second frame.
+             using var binding = TransactionContext.IsBound(_transaction) ? null : TransactionContext.Enter(_transaction);
+-            if (!authorizeEngine) return action(state);
+-            using var dispatch = TransactionContext.Dispatch(_transaction.Engine);
+-            return action(state);
++            var client = _calls.EnterEngine();
++            var failed = true;
++            try
++            {
++                T result;
++                if (authorizeEngine)
++                {
++                    using var dispatch = TransactionContext.Dispatch(_transaction.Engine);
++                    result = action(state);
++                }
++                else result = action(state);
++                failed = false;
++                return result;
++            }
++            finally { _calls.ExitEngine(client, failed); }
+         }
+ 
++
+         private void ReleaseResources(Exception cause = null)
+         {
+             var failure = cause;
+@@ -285,34 +315,15 @@ namespace LiteDB
+         }
+ 
+         internal IBsonDataReader Query(string collection, Query query) => Dispatch(() =>
+-        {
+-            if ((collection.StartsWith("$") && collection != "$indexes" && collection != "$cols") ||
+-                query.Into?.StartsWith("$") == true)
+-                throw new TransactionCapabilityException("External/system collection I/O is not supported inside transaction handles.");
+-            var reader = new TransactionReader(this, _transaction.Engine.Query(collection, query));
+-            _readers.Add(reader);
+-            return (IBsonDataReader)reader;
+-        });
++            (IBsonDataReader)_readers.Add(new TransactionReader(this, _transaction.Engine.Query(collection, query))));
+ 
+-        internal void ReleaseReader(TransactionReader reader)
+-        {
+-            reader.Close();
+-            _readers.Remove(reader);
+-        }
+-
+-        private void CloseReaders()
+-        {
+-            var errors = new List<Exception>();
+-            foreach (var reader in _readers.ToArray())
+-                try { reader.Close(); } catch (Exception error) { errors.Add(error); }
+-            _readers.Clear();
+-            if (errors.Count != 0) throw new AggregateException(errors);
+-        }
++        internal void ReleaseReader(TransactionReader reader) =>
++            Dispatch((_readers, reader), state => state._readers.Release(state.reader), authorizeEngine: false);
+ 
+         private void CloseReadersAndRollback(bool onlyIfActive = false)
+         {
+             Exception failure = null;
+-            try { CloseReaders(); }
++            try { _readers.Close(); }
+             catch (Exception error) { failure = error; }
+             try
+             {
+@@ -335,7 +346,7 @@ namespace LiteDB
+             try
+             {
+                 using var binding = TransactionContext.Enter(_transaction);
+-                try { DisposeDeferred(); }
++                try { DisposeDeferred(); _readers.Close(finishedOnly: true); }
+                 catch (Exception error) { Abort(error); throw; }
+                 if (_readers.Count != 0) throw new InvalidOperationException("Close transaction-bound readers before committing.");
+                 Exception failure = null;
+@@ -393,6 +404,9 @@ namespace LiteDB
+         public void Rollback()
+         {
+             Utils.Reachability.Sometimes("api:ILiteTransaction.Rollback");
++            // Already rolled back, by a failed statement or by an earlier call: a catch block keeps its own error.
++            lock (_gate)
++                if (_executing == null && (State == LiteTransactionState.Failed || State == LiteTransactionState.RolledBack)) return;
+             Enter();
+             try { RollbackCore(); }
+             finally { Exit(); }
+diff --git a/LiteDB/Client/Transactions/TransactionCollection.cs b/LiteDB/Client/Transactions/TransactionCollection.cs
+index d9c8a0ec7..c0fee1ea4 100644
+--- a/LiteDB/Client/Transactions/TransactionCollection.cs
++++ b/LiteDB/Client/Transactions/TransactionCollection.cs
+@@ -11,29 +11,29 @@ namespace LiteDB
+         private readonly LiteTransaction Owner;
+         private readonly ILiteCollection<T> Inner;
+         internal TransactionCollection(LiteTransaction owner, ILiteCollection<T> inner) { Owner = owner; Inner = inner; }
+-        internal TResult Vector<TResult>(Func<LiteCollection<T>, TResult> action) => Owner.Run(() => action((LiteCollection<T>)Inner));
++        internal TResult Vector<TResult>(Func<LiteCollection<T>, TResult> action) => Owner.Write(() => action((LiteCollection<T>)Inner));
+         public string Name => Owner.Run(() => Inner.Name);
+         public BsonAutoId AutoId => Owner.Run(() => Inner.AutoId);
+         public EntityMapper EntityMapper => Owner.Run(() => Inner.EntityMapper);
+         public ILiteCollection<T> Include<K>(Expression<Func<T, K>> keySelector) => Owner.Run(() => (ILiteCollection<T>)new TransactionCollection<T>(Owner, Inner.Include<K>(keySelector)));
+         public ILiteCollection<T> Include(BsonExpression keySelector) => Owner.Run(() => (ILiteCollection<T>)new TransactionCollection<T>(Owner, Inner.Include(keySelector)));
+-        public bool Upsert(T entity) => Owner.Run(() => Inner.Upsert(entity));
+-        public int Upsert(IEnumerable<T> entities) => Owner.Run(() => Inner.Upsert(entities));
+-        public bool Upsert(BsonValue id, T entity) => Owner.Run(() => Inner.Upsert(id, entity));
+-        public bool Update(T entity) => Owner.Run(() => Inner.Update(entity));
+-        public bool Update(BsonValue id, T entity) => Owner.Run(() => Inner.Update(id, entity));
+-        public int Update(IEnumerable<T> entities) => Owner.Run(() => Inner.Update(entities));
+-        public int UpdateMany(BsonExpression transform, BsonExpression predicate) => Owner.Run(() => Inner.UpdateMany(transform, predicate));
+-        public int UpdateMany(Expression<Func<T, T>> extend, Expression<Func<T, bool>> predicate) => Owner.Run(() => Inner.UpdateMany(extend, predicate));
+-        public BsonValue Insert(T entity) => Owner.Run(() => Inner.Insert(entity));
+-        public void Insert(BsonValue id, T entity) => Owner.Run(() => { Inner.Insert(id, entity); return true; });
+-        public int Insert(IEnumerable<T> entities) => Owner.Run(() => Inner.Insert(entities));
+-        public int InsertBulk(IEnumerable<T> entities, int batchSize = 5000) => Owner.Run(() => Inner.InsertBulk(entities, batchSize));
+-        public bool EnsureIndex(string name, BsonExpression expression, bool unique = false) => Owner.Run(() => Inner.EnsureIndex(name, expression, unique));
+-        public bool EnsureIndex(BsonExpression expression, bool unique = false) => Owner.Run(() => Inner.EnsureIndex(expression, unique));
+-        public bool EnsureIndex<K>(Expression<Func<T, K>> keySelector, bool unique = false) => Owner.Run(() => Inner.EnsureIndex<K>(keySelector, unique));
+-        public bool EnsureIndex<K>(string name, Expression<Func<T, K>> keySelector, bool unique = false) => Owner.Run(() => Inner.EnsureIndex<K>(name, keySelector, unique));
+-        public bool DropIndex(string name) => Owner.Run(() => Inner.DropIndex(name));
++        public bool Upsert(T entity) => Owner.Write(() => Inner.Upsert(entity));
++        public int Upsert(IEnumerable<T> entities) => Owner.Write(() => Inner.Upsert(entities));
++        public bool Upsert(BsonValue id, T entity) => Owner.Write(() => Inner.Upsert(id, entity));
++        public bool Update(T entity) => Owner.Write(() => Inner.Update(entity));
++        public bool Update(BsonValue id, T entity) => Owner.Write(() => Inner.Update(id, entity));
++        public int Update(IEnumerable<T> entities) => Owner.Write(() => Inner.Update(entities));
++        public int UpdateMany(BsonExpression transform, BsonExpression predicate) => Owner.Write(() => Inner.UpdateMany(transform, predicate));
++        public int UpdateMany(Expression<Func<T, T>> extend, Expression<Func<T, bool>> predicate) => Owner.Write(() => Inner.UpdateMany(extend, predicate));
++        public BsonValue Insert(T entity) => Owner.Write(() => Inner.Insert(entity));
++        public void Insert(BsonValue id, T entity) => Owner.Write(() => { Inner.Insert(id, entity); return true; });
++        public int Insert(IEnumerable<T> entities) => Owner.Write(() => Inner.Insert(entities));
++        public int InsertBulk(IEnumerable<T> entities, int batchSize = 5000) => Owner.Write(() => Inner.InsertBulk(entities, batchSize));
++        public bool EnsureIndex(string name, BsonExpression expression, bool unique = false) => Owner.Write(() => Inner.EnsureIndex(name, expression, unique));
++        public bool EnsureIndex(BsonExpression expression, bool unique = false) => Owner.Write(() => Inner.EnsureIndex(expression, unique));
++        public bool EnsureIndex<K>(Expression<Func<T, K>> keySelector, bool unique = false) => Owner.Write(() => Inner.EnsureIndex<K>(keySelector, unique));
++        public bool EnsureIndex<K>(string name, Expression<Func<T, K>> keySelector, bool unique = false) => Owner.Write(() => Inner.EnsureIndex<K>(name, keySelector, unique));
++        public bool DropIndex(string name) => Owner.Write(() => Inner.DropIndex(name));
+         public ILiteQueryable<T> Query() => Owner.Run(() => (ILiteQueryable<T>)new TransactionQueryable<T>(Owner, Inner.Query()));
+         public IEnumerable<T> Find(BsonExpression predicate, int skip = 0, int limit = int.MaxValue) => Owner.Run(() => (IEnumerable<T>)new TransactionEnumerable<T>(Owner, Inner.Find(predicate, skip, limit)));
+         public IEnumerable<T> Find(Query query, int skip = 0, int limit = int.MaxValue) => Owner.Run(() => (IEnumerable<T>)new TransactionEnumerable<T>(Owner, Inner.Find(query, skip, limit)));
+@@ -45,12 +45,12 @@ namespace LiteDB
+         public T FindOne(Expression<Func<T, bool>> predicate) => Owner.Run(() => Inner.FindOne(predicate));
+         public T FindOne(Query query) => Owner.Run(() => Inner.FindOne(query));
+         public IEnumerable<T> FindAll() => Owner.Run(() => (IEnumerable<T>)new TransactionEnumerable<T>(Owner, Inner.FindAll()));
+-        public bool Delete(BsonValue id) => Owner.Run(() => Inner.Delete(id));
+-        public int DeleteAll() => Owner.Run(() => Inner.DeleteAll());
+-        public int DeleteMany(BsonExpression predicate) => Owner.Run(() => Inner.DeleteMany(predicate));
+-        public int DeleteMany(string predicate, BsonDocument parameters) => Owner.Run(() => Inner.DeleteMany(predicate, parameters));
+-        public int DeleteMany(string predicate, params BsonValue[] args) => Owner.Run(() => Inner.DeleteMany(predicate, args));
+-        public int DeleteMany(Expression<Func<T, bool>> predicate) => Owner.Run(() => Inner.DeleteMany(predicate));
++        public bool Delete(BsonValue id) => Owner.Write(() => Inner.Delete(id));
++        public int DeleteAll() => Owner.Write(() => Inner.DeleteAll());
++        public int DeleteMany(BsonExpression predicate) => Owner.Write(() => Inner.DeleteMany(predicate));
++        public int DeleteMany(string predicate, BsonDocument parameters) => Owner.Write(() => Inner.DeleteMany(predicate, parameters));
++        public int DeleteMany(string predicate, params BsonValue[] args) => Owner.Write(() => Inner.DeleteMany(predicate, args));
++        public int DeleteMany(Expression<Func<T, bool>> predicate) => Owner.Write(() => Inner.DeleteMany(predicate));
+         public int Count() => Owner.Run(() => Inner.Count());
+         public int Count(BsonExpression predicate) => Owner.Run(() => Inner.Count(predicate));
+         public int Count(string predicate, BsonDocument parameters) => Owner.Run(() => Inner.Count(predicate, parameters));
+diff --git a/LiteDB/Client/Transactions/TransactionEngine.cs b/LiteDB/Client/Transactions/TransactionEngine.cs
+index b837e5477..754d73211 100644
+--- a/LiteDB/Client/Transactions/TransactionEngine.cs
++++ b/LiteDB/Client/Transactions/TransactionEngine.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Collections.Generic;
+ using LiteDB.Engine;
+ 
+ namespace LiteDB
+@@ -9,8 +10,20 @@ namespace LiteDB
+         private readonly LiteTransaction _owner;
+         internal TransactionEngine(LiteTransaction owner) : base(null) { _owner = owner; }
+         protected override ILiteEngine Inner => _owner.Storage;
+-        protected override T Invoke<T>(Func<T> action) => _owner.Dispatch(action);
+-        public override IBsonDataReader Query(string collection, Query query) => _owner.Query(collection, query);
++        protected override T Invoke<T>(Func<T> action) => _owner.Calls.Statement(_owner, action);
++        public override BsonValue Pragma(string name) => _owner.Dispatch(() => Inner.Pragma(name));
++        public override int Insert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => base.Insert(collection, _owner.Calls.Input(docs), autoId);
++        public override int Update(string collection, IEnumerable<BsonDocument> docs) => base.Update(collection, _owner.Calls.Input(docs));
++        public override int Upsert(string collection, IEnumerable<BsonDocument> docs, BsonAutoId autoId) => base.Upsert(collection, _owner.Calls.Input(docs), autoId);
++        public override int Delete(string collection, IEnumerable<BsonValue> ids) => base.Delete(collection, _owner.Calls.Input(ids));
++        public override IBsonDataReader Query(string collection, Query query)
++        {
++            if ((collection.StartsWith("$") && collection != "$indexes" && collection != "$cols") ||
++                query.Into?.StartsWith("$") == true)
++                throw new TransactionCapabilityException("External/system collection I/O is not supported inside transaction handles.");
++            _owner.Calls.BeforeQuery(changes: query.Into != null, locks: query.ForUpdate);
++            return _owner.Query(collection, query);
++        }
+         private static NotSupportedException Unsupported() => new NotSupportedException("Use the transaction handle for completion; nested transactions, maintenance and pragma changes are not transaction-bound operations.");
+         public override bool BeginTrans() => throw Unsupported();
+         public override bool Commit() => throw Unsupported();
+@@ -29,10 +42,12 @@ namespace LiteDB
+         private static readonly Func<(TransactionReader Reader, string Field), BsonValue> FieldOf = state => state.Reader.Reader[state.Field];
+         private static readonly Func<TransactionReader, string> CollectionOf = reader => reader.Reader.Collection;
+         private static readonly Func<TransactionReader, bool> HasValuesOf = reader => reader.Reader.HasValues;
+-        private static readonly Func<TransactionReader, bool> ReadOf = reader => reader.Reader.Read();
++        private static readonly Func<TransactionReader, bool> ReadOf = reader => !(reader.Finished = !reader.Reader.Read());
+         private readonly LiteTransaction _owner;
+         private IBsonDataReader _inner;
+         internal TransactionReader(LiteTransaction owner, IBsonDataReader inner) { _owner = owner; _inner = inner; }
++        /// <summary>Read to its end. It gives nothing more and does not hold up a commit.</summary>
++        internal bool Finished { get; private set; }
+         private IBsonDataReader Reader => _inner ?? throw new ObjectDisposedException(nameof(IBsonDataReader));
+         public BsonValue Current => _owner.Dispatch(this, CurrentOf, authorizeEngine: false);
+         public BsonValue this[string field] => _owner.Dispatch((this, field), FieldOf, authorizeEngine: false);
+diff --git a/LiteDB/Client/Transactions/TransactionEnumerable.cs b/LiteDB/Client/Transactions/TransactionEnumerable.cs
+index dfc2366e0..39f6864fc 100644
+--- a/LiteDB/Client/Transactions/TransactionEnumerable.cs
++++ b/LiteDB/Client/Transactions/TransactionEnumerable.cs
+@@ -7,10 +7,11 @@ namespace LiteDB
+     /// <summary>Includes deserialization and iterator cleanup in each public operation.</summary>
+     internal sealed class TransactionEnumerable<T> : IEnumerable<T>
+     {
++        private static readonly Func<TransactionEnumerable<T>, IEnumerator<T>> EnumeratorOf = query => new Enumerator(query._owner, query._source.GetEnumerator());
+         private readonly LiteTransaction _owner;
+         private readonly IEnumerable<T> _source;
+         internal TransactionEnumerable(LiteTransaction owner, IEnumerable<T> source) { _owner = owner; _source = source; }
+-        public IEnumerator<T> GetEnumerator() => _owner.Run(() => (IEnumerator<T>)new Enumerator(_owner, _source.GetEnumerator()));
++        public IEnumerator<T> GetEnumerator() => _owner.Run(this, EnumeratorOf, HandleCall.Step);
+         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+ 
+         private sealed class Enumerator : IEnumerator<T>
+@@ -24,9 +25,9 @@ namespace LiteDB
+             internal Enumerator(LiteTransaction owner, IEnumerator<T> inner) { _owner = owner; _inner = inner; _validate = Validate; }
+             private IEnumerator<T> Inner => _inner ?? throw new ObjectDisposedException(nameof(IEnumerator<T>));
+             private void Validate() { if (_inner == null) throw new ObjectDisposedException(nameof(IEnumerator<T>)); }
+-            public T Current { get { var inner = Inner; return _owner.Run(inner, CurrentOf, _validate); } }
++            public T Current { get { var inner = Inner; return _owner.Run(inner, CurrentOf, HandleCall.Step, _validate); } }
+             object IEnumerator.Current => Current;
+-            public bool MoveNext() { var inner = Inner; return _owner.Run(inner, MoveNextOf, _validate); }
++            public bool MoveNext() { var inner = Inner; return _owner.Run(inner, MoveNextOf, HandleCall.Step, _validate); }
+             public void Reset() => throw new NotSupportedException();
+             public void Dispose()
+             {
+@@ -50,11 +51,11 @@ namespace LiteDB
+         internal GuardedTransactionReader(LiteTransaction owner, IBsonDataReader inner) { _owner = owner; _inner = inner; _validate = Validate; }
+         private IBsonDataReader Inner => _inner ?? throw new ObjectDisposedException(nameof(IBsonDataReader));
+         private void Validate() { if (_inner == null) throw new ObjectDisposedException(nameof(IBsonDataReader)); }
+-        public BsonValue Current { get { var inner = Inner; return _owner.Run(inner, CurrentOf, _validate); } }
+-        public BsonValue this[string field] { get { var inner = Inner; return _owner.Run((inner, field), FieldOf, _validate); } }
+-        public string Collection { get { var inner = Inner; return _owner.Run(inner, CollectionOf, _validate); } }
+-        public bool HasValues { get { var inner = Inner; return _owner.Run(inner, HasValuesOf, _validate); } }
+-        public bool Read() { var inner = Inner; return _owner.Run(inner, ReadOf, _validate); }
++        public BsonValue Current { get { var inner = Inner; return _owner.Run(inner, CurrentOf, HandleCall.Step, _validate); } }
++        public BsonValue this[string field] { get { var inner = Inner; return _owner.Run((inner, field), FieldOf, HandleCall.Step, _validate); } }
++        public string Collection { get { var inner = Inner; return _owner.Run(inner, CollectionOf, HandleCall.Step, _validate); } }
++        public bool HasValues { get { var inner = Inner; return _owner.Run(inner, HasValuesOf, HandleCall.Step, _validate); } }
++        public bool Read() { var inner = Inner; return _owner.Run(inner, ReadOf, HandleCall.Step, _validate); }
+         public void Dispose()
+         {
+             var inner = _inner;
+diff --git a/LiteDB/Client/Transactions/TransactionQueryResult.cs b/LiteDB/Client/Transactions/TransactionQueryResult.cs
+index 9b09ec36f..0cf877955 100644
+--- a/LiteDB/Client/Transactions/TransactionQueryResult.cs
++++ b/LiteDB/Client/Transactions/TransactionQueryResult.cs
+@@ -26,7 +26,7 @@ namespace LiteDB
+         public IEnumerable<T> ToEnumerable() => Owner.Run(() => (IEnumerable<T>)new TransactionEnumerable<T>(Owner, Inner.ToEnumerable()));
+         public List<T> ToList() => Owner.Run(() => Inner.ToList());
+         public T[] ToArray() => Owner.Run(() => Inner.ToArray());
+-        public int Into(string newCollection, BsonAutoId autoId = BsonAutoId.ObjectId) => Owner.Run(() => Inner.Into(newCollection, autoId));
++        public int Into(string newCollection, BsonAutoId autoId = BsonAutoId.ObjectId) => Owner.Write(() => Inner.Into(newCollection, autoId));
+         public T First() => Owner.Run(() => Inner.First());
+         public T FirstOrDefault() => Owner.Run(() => Inner.FirstOrDefault());
+         public T Single() => Owner.Run(() => Inner.Single());
+diff --git a/LiteDB/Engine/Engine/TransactionHandle.cs b/LiteDB/Engine/Engine/TransactionHandle.cs
+index 44119f292..ef5e1bc2c 100644
+--- a/LiteDB/Engine/Engine/TransactionHandle.cs
++++ b/LiteDB/Engine/Engine/TransactionHandle.cs
+@@ -24,7 +24,7 @@ namespace LiteDB.Engine
+             this.ValidatePublicDispatch();
+             _state.Validate();
+             var context = new TransactionContext(this, (object)_host ?? _disk, _monitor.Owner);
+-            using var budget = new TransactionWaitBudget(HandleTimeout);
++            using var budget = new TransactionWaitBudget(HandleTimeout, WaitBudgetKey);
+             try { context.Transaction = _monitor.CreateTransaction(context.Lease); }
+             catch (Exception ex) when (_state.ClosedUnderCall(ex)) { throw LiteException.CallCutOff(ex); }
+             context.Transaction.ExplicitTransaction = true;
+@@ -47,6 +47,8 @@ namespace LiteDB.Engine
+ 
+         internal TimeSpan HandleTimeout => _header.Pragmas.Timeout;
+ 
++        internal object WaitBudgetKey => _locker.BudgetKey;
++
+         internal bool IsHandleReadOnly => _settings.ReadOnly || _settings.ReadOnlyStorage;
+         internal Exception HandleUnavailableFailure()
+         {
+@@ -55,8 +57,20 @@ namespace LiteDB.Engine
+         }
+         internal void ThrowIfHandleUnavailable() { _state.Validate(); _monitor.ValidateOwner(); }
+ 
+-        internal string[] GetTransactionCollectionNames() => AutoReadTransaction(transaction =>
+-            _header.GetCollections().Select(x => x.Key).Concat(transaction.Snapshots.Where(x => x.CollectionPage != null).Select(x => x.CollectionName)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
++        internal string[] GetTransactionCollectionNames() => AutoReadTransaction(this.CollectionNames);
++
++        /// <summary>
++        /// The committed collections and, for a transaction handle, those it created itself. An ordinary
++        /// transaction sees them only after its commit, as in 5.x.
++        /// </summary>
++        private string[] CollectionNames(TransactionService transaction)
++        {
++            var names = _header.GetCollections().Select(x => x.Key);
++            if (transaction.Lease.Kind == TransactionOwnerKind.Handle)
++                names = names.Concat(transaction.Snapshots.Where(x => x.CollectionPage != null).Select(x => x.CollectionName))
++                    .Distinct(StringComparer.OrdinalIgnoreCase);
++            return names.ToArray();
++        }
+ 
+         private void ValidatePublicDispatch()
+         {
+diff --git a/LiteDB/Engine/EngineSettings.Fingerprint.cs b/LiteDB/Engine/EngineSettings.Fingerprint.cs
+index e4f87d48e..af285f7c7 100644
+--- a/LiteDB/Engine/EngineSettings.Fingerprint.cs
++++ b/LiteDB/Engine/EngineSettings.Fingerprint.cs
+@@ -140,6 +140,8 @@ namespace LiteDB.Engine
+         {
+             // What LegacyIndexScan was set to; the compared property is the effective value.
+             nameof(LegacyIndexScanOverride),
++            // Made from the filename and the mutex name strategy.
++            nameof(WaitBudgetKey),
+             // The same field as SharedLinger.
+             nameof(SharedLingerMilliseconds),
+             // The requested admission mode acts only through NativeAdmissionOff: on native storage the opt-in
+diff --git a/LiteDB/Engine/EngineSettings.cs b/LiteDB/Engine/EngineSettings.cs
+index 331531619..d9f588494 100644
+--- a/LiteDB/Engine/EngineSettings.cs
++++ b/LiteDB/Engine/EngineSettings.cs
+@@ -86,6 +86,9 @@ namespace LiteDB.Engine
+         // Captured by each EngineState so delayed stop cleanup cannot fence a successor.
+         internal long SharedWriterTenure { get; set; }
+         internal object TransactionOwner { get; set; }
++        // The database that a Shared connection opens wait budgets for: the name of its mutex, which every
++        // connection to the file shares. Its engine's waits join them (TransactionWaitBudget).
++        internal string WaitBudgetKey { get; set; }
+         internal bool BypassDirectHost { get; set; }
+         internal bool SharedMode { get; set; }
+         /// <summary>Called by LiteEngine.Open once credentials, collation and settings are validated,
+diff --git a/LiteDB/Engine/LiteEngine.cs b/LiteDB/Engine/LiteEngine.cs
+index 479d1a9ca..1f772a902 100644
+--- a/LiteDB/Engine/LiteEngine.cs
++++ b/LiteDB/Engine/LiteEngine.cs
+@@ -234,7 +234,7 @@ namespace LiteDB.Engine
+ 
+                 // initialize locker service
+                 // WAL recovery can replace the header; waits must use its current pragmas.
+-                _locker = new LockService(() => _header.Pragmas.Timeout);
++                _locker = new LockService(() => _header.Pragmas.Timeout, _settings.WaitBudgetKey);
+ 
+                 // initialize wal-index service
+                 _walIndex = new WalIndexService(_disk, _locker, _settings.SharedReaderVersions, () => _header,
+diff --git a/LiteDB/Engine/Services/LockService.cs b/LiteDB/Engine/Services/LockService.cs
+index 4af14fcb9..ce72d8555 100644
+--- a/LiteDB/Engine/Services/LockService.cs
++++ b/LiteDB/Engine/Services/LockService.cs
+@@ -17,6 +17,7 @@ namespace LiteDB.Engine
+     internal class LockService : IDisposable
+     {
+         private readonly Func<TimeSpan> _getTimeout;
++        private readonly object _budgetKey;
+ 
+         private readonly TransactionGate _transaction = new TransactionGate();
+         private readonly ConcurrentDictionary<string, CollectionLock> _collections = new ConcurrentDictionary<string, CollectionLock>(StringComparer.OrdinalIgnoreCase);
+@@ -32,11 +33,18 @@ namespace LiteDB.Engine
+         {
+         }
+ 
+-        internal LockService(Func<TimeSpan> getTimeout)
++        /// <param name="getTimeout">The TIMEOUT of the database.</param>
++        /// <param name="budgetKey">Names the database for <see cref="TransactionWaitBudget"/> when another
++        /// layer opens budgets for it too; otherwise its facades share this service, which then names it.</param>
++        internal LockService(Func<TimeSpan> getTimeout, object budgetKey = null)
+         {
+             _getTimeout = getTimeout;
++            _budgetKey = budgetKey ?? this;
+         }
+ 
++        /// <summary>The database whose waits share one budget: see <see cref="TransactionWaitBudget"/>.</summary>
++        internal object BudgetKey => _budgetKey;
++
+         /// <summary>
+         /// Return if current thread have open transaction
+         /// </summary>
+@@ -64,6 +72,7 @@ namespace LiteDB.Engine
+             // if current thread already in exclusive mode, just exit
+             if (_transaction.IsWriteLockHeld) return false;
+ 
++            using var own = TransactionWaitBudget.Of(_budgetKey);
+             try
+             {
+                 var timeout = TransactionWaitBudget.Timeout(_getTimeout());
+@@ -101,6 +110,7 @@ namespace LiteDB.Engine
+             // get collection lock from dictionary (or create new if it does not exist)
+             var collection = _collections.GetOrAdd(collectionName, (s) => new CollectionLock());
+ 
++            using var own = TransactionWaitBudget.Of(_budgetKey);
+             var timeout = TransactionWaitBudget.Timeout(_getTimeout());
+             if (collection.TryEnter(owner, timeout) == false) throw LiteException.LockTimeout("write", collectionName, timeout);
+         }
+@@ -133,6 +143,7 @@ namespace LiteDB.Engine
+ #if DEBUG || TESTING
+             if (_transaction.CurrentReadCount > 0) Reachability.Sometimes("maintenance:rebuild-waits-for-active-transactions");
+ #endif
++            using var own = TransactionWaitBudget.Of(_budgetKey);
+             var timeout = TransactionWaitBudget.Timeout(_getTimeout());
+             if (_transaction.TryEnterWriteLock(timeout) == false) throw LiteException.LockTimeout("exclusive", timeout);
+ 
+@@ -155,13 +166,16 @@ namespace LiteDB.Engine
+                 return true;
+             }
+ 
+-            // if there is any open transaction, exit with false
+-            if (_transaction.IsReadLockHeld || (!waitForReaders && _transaction.CurrentReadCount > 0))
++            // if there is any open transaction, exit with false; also when one of this thread's callers is a
++            // call of a transaction handle, which would have to return first
++            if (_transaction.IsReadLockHeld || (!waitForReaders && _transaction.CurrentReadCount > 0) ||
++                _transaction.IsHeldByExecutingHandle)
+             {
+                 mustExit = false;
+                 return false;
+             }
+ 
++            using var own = TransactionWaitBudget.Of(_budgetKey);
+             // try enter in exclusive mode - but if not possible, just exit with false
+             if (_transaction.TryEnterWriteLock(milliseconds) == false)
+             {
+diff --git a/LiteDB/Engine/Services/TransactionGate.cs b/LiteDB/Engine/Services/TransactionGate.cs
+index 389d75754..5b8879a08 100644
+--- a/LiteDB/Engine/Services/TransactionGate.cs
++++ b/LiteDB/Engine/Services/TransactionGate.cs
+@@ -9,6 +9,13 @@ namespace LiteDB.Engine
+     /// <summary>
+     /// Transaction read leases can be released by a cursor-disposal thread.
+     /// Exclusive operations remain owned by the thread performing the checkpoint.
++    /// <para>
++    /// New readers queue behind a waiting writer. Two kinds do not, because that writer waits for them
++    /// already: a thread that holds a lease, and a call that runs inside a transaction handle's call (its
++    /// input sequence or mapper) while that handle holds one. The second kind cannot keep the writer out
++    /// for good: only a handle whose own lease is older than the wait lets others pass, so the handles that
++    /// do are a fixed set, and once their calls have returned nothing passes any more.
++    /// </para>
+     /// </summary>
+     internal sealed class TransactionGate : IDisposable
+     {
+@@ -16,10 +23,12 @@ namespace LiteDB.Engine
+         // A cursor can outlive its originating thread. Numeric managed IDs can
+         // be recycled after that thread is collected, so retain its identity
+         // until the last lease is released, including release on another thread.
+-        private readonly Dictionary<object, int> _readers = new Dictionary<object, int>(ReferenceOwnerComparer.Instance);
++        private readonly Dictionary<object, Lease> _readers = new Dictionary<object, Lease>(ReferenceOwnerComparer.Instance);
+         private int _readerCount;
+         private Thread _writer;
+         private int _waitingWriters;
++        // Counts the times that a writer began to wait while none did. A lease taken during a wait has its number.
++        private int _writerWait;
+         private bool _disposed;
+ #if DEBUG || TESTING
+         // Called under the gate's monitor when an exclusive caller starts waiting for admission.
+@@ -45,7 +54,7 @@ namespace LiteDB.Engine
+         {
+             get
+             {
+-                lock (_sync) return _readers.TryGetValue(Thread.CurrentThread, out var count) ? count : 0;
++                lock (_sync) return _readers.TryGetValue(Thread.CurrentThread, out var lease) ? lease.Count : 0;
+             }
+         }
+ 
+@@ -56,6 +65,23 @@ namespace LiteDB.Engine
+             lock (_sync) return _readers.ContainsKey(owner);
+         }
+ 
++        /// <summary>
++        /// Whether a handle that holds a lease executes a call on this thread. Exclusive access is out of
++        /// reach here until that call has returned.
++        /// </summary>
++        internal bool IsHeldByExecutingHandle
++        {
++            get { lock (_sync) return this.HasExecutingReader(beforeWriterWait: false); }
++        }
++
++        private bool HasExecutingReader(bool beforeWriterWait)
++        {
++            foreach (var reader in _readers)
++                if ((!beforeWriterWait || reader.Value.WriterWait != _writerWait) &&
++                    TransactionContext.IsExecutingOwner(reader.Key)) return true;
++            return false;
++        }
++
+         internal bool TryEnterReadLock(TimeSpan timeout, object owner)
+         {
+             if (owner == null) throw new ArgumentNullException(nameof(owner));
+@@ -64,12 +90,14 @@ namespace LiteDB.Engine
+             lock (_sync)
+             {
+                 ThrowIfDisposed();
+-                while (_writer != null || (_waitingWriters != 0 && !_readers.ContainsKey(thread)))
++                while (_writer != null || (_waitingWriters != 0 && !_readers.ContainsKey(thread) &&
++                    !this.HasExecutingReader(beforeWriterWait: true)))
+                 {
+                     if (!Wait(timeout, elapsed)) return false;
+                 }
+-                _readers.TryGetValue(thread, out var count);
+-                _readers[thread] = count + 1;
++                if (!_readers.TryGetValue(thread, out var lease)) lease.WriterWait = _writerWait;
++                lease.Count++;
++                _readers[thread] = lease;
+                 _readerCount++;
+                 return true;
+             }
+@@ -81,9 +109,9 @@ namespace LiteDB.Engine
+             {
+                 // Transactions created within an exclusive operation do not take
+                 // separate leases. Disposal after engine shutdown is also harmless.
+-                if (_writer == owner || !_readers.TryGetValue(owner, out var count)) return;
+-                if (count == 1) _readers.Remove(owner);
+-                else _readers[owner] = count - 1;
++                if (_writer == owner || !_readers.TryGetValue(owner, out var lease)) return;
++                if (--lease.Count == 0) _readers.Remove(owner);
++                else _readers[owner] = lease;
+                 _readerCount--;
+                 Monitor.PulseAll(_sync);
+             }
+@@ -101,7 +129,7 @@ namespace LiteDB.Engine
+                     Reachability.Sometimes("refusal:reader-upgrade-to-exclusive");
+                     throw new LockRecursionException("Cannot enter exclusive mode inside a transaction.");
+                 }
+-                _waitingWriters++;
++                if (_waitingWriters++ == 0) _writerWait++;
+ #if DEBUG || TESTING
+                 if (_writer != null || _readerCount != 0) ExclusiveWaitBegun?.Invoke();
+ #endif
+@@ -136,8 +164,7 @@ namespace LiteDB.Engine
+ 
+         private bool Wait(TimeSpan timeout, Stopwatch elapsed)
+         {
+-            foreach (var owner in _readers.Keys)
+-                if (TransactionContext.IsExecutingOwner(owner)) throw new TransactionWaitRefusedException(null);
++            if (this.HasExecutingReader(beforeWriterWait: false)) throw new TransactionWaitRefusedException(null);
+             var remaining = timeout - elapsed.Elapsed;
+             var budget = TransactionWaitBudget.Remaining(timeout);
+             if (budget < remaining) remaining = budget;
+@@ -147,6 +174,12 @@ namespace LiteDB.Engine
+             return true;
+         }
+ 
++        private struct Lease
++        {
++            internal int Count;
++            internal int WriterWait;
++        }
++
+         private void ThrowIfDisposed()
+         {
+             if (_disposed) throw new ObjectDisposedException(nameof(TransactionGate));
+diff --git a/LiteDB/Engine/Services/TransactionMonitor.cs b/LiteDB/Engine/Services/TransactionMonitor.cs
+index 190c8bcbd..a36d40f08 100644
+--- a/LiteDB/Engine/Services/TransactionMonitor.cs
++++ b/LiteDB/Engine/Services/TransactionMonitor.cs
+@@ -118,7 +118,7 @@ namespace LiteDB.Engine
+             var transaction = _slot.Value;
+             if (transaction != null && transaction.State != TransactionState.Disposed && !transaction.IsAbandoned &&
+                 (!ReferenceEquals(transaction.FacadeOwner, _owner) || TransactionContext.For(this) != null))
+-                throw LiteException.SameThreadTransaction();
++                throw LiteException.SameThreadTransaction(ReferenceEquals(transaction.FacadeOwner, _owner));
+         }
+ 
+         /// <summary>
+@@ -229,7 +229,7 @@ namespace LiteDB.Engine
+                 throw new ArgumentException("Handle lease must belong to this facade.", nameof(lease));
+             EnsureWriteAllowed();
+             if (_slot.Value != null && _slot.Value.State != TransactionState.Disposed && !_slot.Value.IsAbandoned)
+-                throw LiteException.SameThreadTransaction();
++                throw LiteException.SameThreadTransaction(ownDatabase: true);
+             lease.Claim();
+             TransactionService transaction = null;
+             try
+diff --git a/LiteDB/Engine/Services/TransactionWaitBudget.cs b/LiteDB/Engine/Services/TransactionWaitBudget.cs
+index 111310657..65337a292 100644
+--- a/LiteDB/Engine/Services/TransactionWaitBudget.cs
++++ b/LiteDB/Engine/Services/TransactionWaitBudget.cs
+@@ -6,19 +6,24 @@ namespace LiteDB.Engine
+ {
+     // One sampled TIMEOUT per synchronous call. Only blocking admission/lock time
+     // consumes it; user callbacks, I/O and commit durability are not timed out.
++    // A budget belongs to one database: a nested call joins the budget of the calls around it on the same
++    // database (also through another connection), and never that of a call on another one.
+     internal sealed class TransactionWaitBudget : IDisposable
+     {
+         [ThreadStatic] private static TransactionWaitBudget _current;
+         private TransactionWaitBudget _previous;
+         private TransactionWaitBudget _budget;
++        private object _database;
+         private TimeSpan _timeout;
+         private TimeSpan _spent;
+ 
+-        internal TransactionWaitBudget(TimeSpan timeout) : this(timeout, isolated: false) { }
+-
++        /// <param name="timeout">The TIMEOUT that the call has.</param>
++        /// <param name="database">Names the database, by value. Null for a part of the call that opened the
++        /// innermost budget.</param>
+         /// <param name="isolated">The scope has its own budget instead of joining the caller's: a bound that
+         /// must hold whatever the calling thread is doing (Shared linger's tenure reacquisition in Dispose).</param>
+-        internal TransactionWaitBudget(TimeSpan timeout, bool isolated) => this.Begin(timeout, isolated);
++        internal TransactionWaitBudget(TimeSpan timeout, object database = null, bool isolated = false) =>
++            this.Begin(timeout, database, isolated);
+ 
+         private TransactionWaitBudget() { }
+ 
+@@ -31,16 +36,43 @@ namespace LiteDB.Engine
+         internal static TransactionWaitBudget Reusable() => new TransactionWaitBudget();
+ 
+         /// <summary>Start a fresh operation budget on this thread; dispose to end it.</summary>
+-        internal TransactionWaitBudget Begin(TimeSpan timeout, bool isolated = false)
++        internal TransactionWaitBudget Begin(TimeSpan timeout, object database, bool isolated = false)
+         {
+             _previous = _current;
+-            _budget = isolated ? this : _previous?._budget ?? this;
++            _database = database ?? _previous?._database;
++            _budget = isolated ? this : Find(database)?._budget ?? this;
+             _timeout = timeout;
+             _spent = TimeSpan.Zero;
+             _current = this;
+             return this;
+         }
+ 
++        // A budget without a database (a test's own) counts for every one.
++        private static TransactionWaitBudget Find(object database)
++        {
++            var scope = _current;
++            while (scope != null && database != null && scope._database != null && !scope._database.Equals(database))
++                scope = scope._previous;
++            return scope;
++        }
++
++        /// <summary>
++        /// Until it is disposed, the waits of this thread are for <paramref name="database"/>: they use the
++        /// budget of the innermost call on it, or none when the calls around are on other databases.
++        /// </summary>
++        internal static DatabaseScope Of(object database) => new DatabaseScope(database);
++
++        internal readonly struct DatabaseScope : IDisposable
++        {
++            private readonly TransactionWaitBudget _outer;
++            internal DatabaseScope(object database)
++            {
++                _outer = _current;
++                if (_outer != null) _current = Find(database);
++            }
++            public void Dispose() { if (_outer != null) _current = _outer; }
++        }
++
+         internal static TimeSpan Timeout(TimeSpan fallback) => _current?._budget._timeout ?? fallback;
+ 
+         internal static TimeSpan Remaining(TimeSpan fallback)
+@@ -150,6 +182,7 @@ namespace LiteDB.Engine
+             _current = _previous;
+             _previous = null;
+             _budget = null;
++            _database = null;
+         }
+     }
+ 
+diff --git a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+index d611cbbbc..8e35ebea9 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+@@ -116,15 +116,30 @@ namespace LiteDB.Engine
+         {
+             var stopBegun = false;
+             var stopOwned = false;
+-            try { return TryCheckpointCore(rationed, drain, soleParticipant, ref stopBegun, ref stopOwned); }
++            var refused = false;
++            try { return TryCheckpointCore(rationed, drain, soleParticipant, ref refused, ref stopBegun, ref stopOwned); }
+             catch (Exception error)
+             {
+-                _disk.StopAfterCheckpointFailure(error, stopBegun, stopOwned);
++                if (!refused) _disk.StopAfterCheckpointFailure(error, stopBegun, stopOwned);
+                 throw;
+             }
+         }
+ 
+-        private int TryCheckpointCore(bool rationed, bool drain, bool soleParticipant, ref bool stopBegun, ref bool stopOwned)
++        /// <summary>
++        /// The wait for this process's transactions. It can also end with an exception: a wait that only its
++        /// own caller could end, an interrupt, a close. Nothing is locked or written by then, so the engine
++        /// goes on (<paramref name="refused"/>).
++        /// </summary>
++        private bool TryEnterExclusive(int wait, out bool mustExit, ref bool refused)
++        {
++            refused = true;
++            var entered = _locker.TryEnterExclusive(out mustExit, waitForReaders: wait != 0,
++                milliseconds: wait != 0 ? wait : NO_WAIT_MILLISECONDS);
++            refused = false;
++            return entered;
++        }
++
++        private int TryCheckpointCore(bool rationed, bool drain, bool soleParticipant, ref bool refused, ref bool stopBegun, ref bool stopOwned)
+         {
+             if (_disk.GetFileLength(FileOrigin.Log) == 0) return 0;
+             // No checkpoint writes or syncs through handles a recorded failure stopped.
+@@ -169,7 +184,7 @@ namespace LiteDB.Engine
+             var costed = peers && rationed && wait;
+             var started = costed ? _backoff.Now() : 0;
+             var outcome = "refused:local-transaction";
+-            var exclusive = _locker.TryEnterExclusive(out var mustExit, waitForReaders: wait, milliseconds: wait ? readerWait : NO_WAIT_MILLISECONDS);
++            var exclusive = this.TryEnterExclusive(readerWait, out var mustExit, ref refused);
+             // Partial work under readers costs a WAL scan and several syncs.
+             // A commit only pays for it on the same back-off as the waiting attempt.
+             if (!exclusive && !wait)
+diff --git a/LiteDB/Engine/Services/WalIndexService.Drain.cs b/LiteDB/Engine/Services/WalIndexService.Drain.cs
+index ca5f3d899..4fca1c894 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Drain.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Drain.cs
+@@ -69,6 +69,7 @@ namespace LiteDB.Engine
+             // A connection does not know the TIMEOUT of a database before it has opened it once.
+             var timeout = (_getCommitLock() as HeaderPage)?.Pragmas.Timeout ?? TimeSpan.MaxValue;
+             var waited = Stopwatch.StartNew();
++            using var own = TransactionWaitBudget.Of(_locker.BudgetKey);
+             while (true)
+             {
+                 // Unknown can be a lease that is just being released: look again as well.
+diff --git a/LiteDB/Engine/SystemCollections/Register.cs b/LiteDB/Engine/SystemCollections/Register.cs
+index 2803d43d6..0fe9d90b3 100644
+--- a/LiteDB/Engine/SystemCollections/Register.cs
++++ b/LiteDB/Engine/SystemCollections/Register.cs
+@@ -19,7 +19,7 @@ namespace LiteDB.Engine
+ 
+             Add("$database", () => this.SysDatabase());
+ 
+-            Add("$cols", () => this.SysCols());
++            collections["$cols"] = new SystemCollection("$cols", this.SysCols);
+             collections["$indexes"] = new SystemCollection("$indexes", this.SysIndexes);
+ 
+             Add("$sequences", () => this.SysSequences());
+diff --git a/LiteDB/Engine/SystemCollections/SysCols.cs b/LiteDB/Engine/SystemCollections/SysCols.cs
+index 79f51effd..77b337da3 100644
+--- a/LiteDB/Engine/SystemCollections/SysCols.cs
++++ b/LiteDB/Engine/SystemCollections/SysCols.cs
+@@ -8,13 +8,13 @@ namespace LiteDB.Engine
+ {
+     public partial class LiteEngine
+     {
+-        private IEnumerable<BsonDocument> SysCols()
++        private IEnumerable<BsonDocument> SysCols(TransactionService transaction)
+         {
+-            foreach (var col in _header.GetCollections())
++            foreach (var name in this.CollectionNames(transaction))
+             {
+                 yield return new BsonDocument
+                 {
+-                    ["name"] = col.Key,
++                    ["name"] = name,
+                     ["type"] = "user"
+                 };
+             }
+diff --git a/LiteDB/Engine/SystemCollections/SysIndexes.cs b/LiteDB/Engine/SystemCollections/SysIndexes.cs
+index 06edd24a2..2e64708d4 100644
+--- a/LiteDB/Engine/SystemCollections/SysIndexes.cs
++++ b/LiteDB/Engine/SystemCollections/SysIndexes.cs
+@@ -10,22 +10,22 @@ namespace LiteDB.Engine
+     {
+         private IEnumerable<BsonDocument> SysIndexes(TransactionService transaction)
+         {
+-            foreach (var collection in _header.GetCollections())
++            foreach (var collection in this.CollectionNames(transaction))
+             {
+-                var snapshot = transaction.CreateSnapshot(LockMode.Read, collection.Key, false);
++                var snapshot = transaction.CreateSnapshot(LockMode.Read, collection, false);
+ 
+                 foreach(var index in snapshot.CollectionPage.GetCollectionIndexes())
+                 {
+                     yield return new BsonDocument
+                     {
+-                        ["collection"] = collection.Key,
++                        ["collection"] = collection,
+                         ["name"] = index.Name,
+                         ["expression"] = index.Expression,
+                         ["unique"] = index.Unique,
+                         ["indexType"] = (int)index.IndexType,
+                         ["vectorRepairDeferred"] = index.VectorRepairDeferred,
+                         // Not persisted: vectors that committed deletes left hidden since this engine opened.
+-                        ["vectorRelinkFailures"] = _header.VectorRelinkFailures.Get(collection.Key, index.Name),
++                        ["vectorRelinkFailures"] = _header.VectorRelinkFailures.Get(collection, index.Name),
+                     };
+                 }
+             }
+diff --git a/LiteDB/Engine/TransactionContext.cs b/LiteDB/Engine/TransactionContext.cs
+index 6e29271b3..6195e19f9 100644
+--- a/LiteDB/Engine/TransactionContext.cs
++++ b/LiteDB/Engine/TransactionContext.cs
+@@ -52,7 +52,7 @@ namespace LiteDB.Engine
+ 
+         internal T Execute<T>(Func<T> action)
+         {
+-            using var budget = new TransactionWaitBudget(Engine.HandleTimeout);
++            using var budget = new TransactionWaitBudget(Engine.HandleTimeout, Engine.WaitBudgetKey);
+             if (Interlocked.CompareExchange(ref _executing, 1, 0) != 0)
+                 throw new InvalidOperationException("A handle already has an executing operation.");
+             using var frame = Enter(this);
+diff --git a/LiteDB/Utils/LiteException.cs b/LiteDB/Utils/LiteException.cs
+index 03a0fe22c..fa7b9bc0c 100644
+--- a/LiteDB/Utils/LiteException.cs
++++ b/LiteDB/Utils/LiteException.cs
+@@ -283,10 +283,13 @@ namespace LiteDB
+             return new LiteException(LOCK_TIMEOUT, "Collection '{0}' lock timeout when entering in {1} mode after {2}", collection, mode, ts.ToString());
+         }
+ 
+-        internal static LiteException SameThreadTransaction()
++        /// <param name="ownDatabase">The refused database itself holds the transaction, not another facade.</param>
++        internal static LiteException SameThreadTransaction(bool ownDatabase = false)
+         {
+-            return new LiteException(SAME_THREAD_TRANSACTION,
+-                "Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.");
++            return new LiteException(SAME_THREAD_TRANSACTION, ownDatabase
++                ? "This database already has a transaction on this thread: one started with BeginTrans, or the call that " +
++                  "is running this callback. Complete it before using a transaction handle on this thread."
++                : "Another LiteDB facade owns an explicit transaction on this thread. Complete it before writing through this facade.");
+         }
+ 
+         internal static LiteException InvalidCommand(string command)

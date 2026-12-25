@@ -1,0 +1,78 @@
+5.0.21.0
+loop-update-same                          193 ms  EX LiteException: This engine instance already disposed.
+loop-delete-same                           32 ms  EX LiteException: This engine instance already disposed.
+loop-insert-same                           23 ms  EX LiteException: This engine instance already disposed.
+      o 300 via1 300
+loop-other-instance                      3062 ms  ok
+      begin True again False
+      count in 0
+      rb False count 0 commit-none False rollback-none False
+      commit True 1
+trans-basic                                18 ms  ok
+trans-with-reader                          24 ms  EX LiteException: the snapshot is disposed
+      count 1
+trans-dispose-uncommitted                  19 ms  ok
+      other done while open: False
+      count 2
+trans-other-thread-write                 1530 ms  ok
+      after dispose: ApplicationException Object synchronization method was called from an unsynchronized block of code.
+      n 301
+dispose-open-reader                        30 ms  ok
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+delete-recreate                            93 ms  ok
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+delete-recreate-nd                         88 ms  ok
+      restored: {"_id":1,"v":"old","n":1}
+copy-restore                               39 ms  ok
+      restored: {"_id":1,"v":"old","n":1}
+copy-restore-nd                            41 ms  ok
+      moved 1
+      old path 0
+move                                       28 ms  ok
+      Upgrade=true: 1
+      Initial Size=10MB: 1
+      Auto-Rebuild=true: 1
+      ReadOnly=true: 1
+      Collation=en-US/IgnoreCase: 1
+      Password=abc: LiteException File is not encrypted. <- 
+settings-differ                            23 ms  ok
+      rebuild 0
+      1
+rebuild-with-peer                          44 ms  ok
+      to 00:01:00 cp 1000 uv 0 utc False
+      cp 200 uv 5 utc True
+pragma                                     37 ms  ok
+      1000000
+fs                                        105 ms  ok
+      1000
+fs-read-while-write                        66 ms  ok
+      exited True 144ms code 0
+      n 20
+exit-no-dispose                           145 ms  ok
+      opened 0
+      count 1547 at 7977
+      insert at 7991
+      end 7991
+open-during-long-op                      8121 ms  ok
+      opened 0
+      insert at 8029
+      end 8029
+open-during-long-trans                   8182 ms  ok
+      opened 0
+      n 1 at 1
+      insert 6
+      end 6
+peer-paused-idle                         3181 ms  ok
+      n 1
+      insert finished within 8s: True 9
+peer-paused-attached                     2184 ms  ok
+      cpu ms in 10 s idle: 0.263
+idle-cpu                                11516 ms  ok

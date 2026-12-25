@@ -1,0 +1,15 @@
+cd $1; rm -rf lib-bce probe/bin/bce
+dotnet build top/LiteDB/LiteDB.csproj -c Release -f net8.0 -o $1/lib-bce 2>&1 | grep -E "error|rror\(s\)" | head -3
+(cd probe; dotnet build -c Release -p:V=bce -o bin/bce 2>&1 | grep -E " error |rror\(s\)"); (cd diff; dotnet build -c Release -p:V=bce -o bin/bce 2>&1 | grep -E " error |rror\(s\)"); 
+chmod -R a+rX probe/bin; I=mcr.microsoft.com/dotnet/runtime:8.0; rm -rf d3; mkdir d3; chmod 777 d3
+n=0
+for v in v5 head bce; do echo "== $v"
+ for o in "--user app" "--user 1000:1000" "--user www-data" "--user app --read-only --tmpfs /tmp:mode=1777"; do n=$((n+1)); mkdir -m 777 d3/$n
+  echo "-- docker run $o"
+  timeout 60 docker run --rm --memory 512m -v $PWD/probe/bin/$v:/app:ro $o -v $PWD/d3/$n:/data $I dotnet /app/probe.dll tmp /data/x.db; done
+ echo "-- existing database (made by the first run), --user 1000:1000"; chmod -R a+rwX d3/$((n-3)) 2>/dev/null; docker run --rm -v $PWD/d3/$((n-3)):/data $I sh -c 'chmod -R a+rwX /data; ls -A /data'
+ timeout 60 docker run --rm --memory 512m -v $PWD/probe/bin/$v:/app:ro --user 1000:1000 -v $PWD/d3/$((n-3)):/data $I dotnet /app/probe.dll tmp /data/x.db
+ echo "-- single bind-mounted database file, root"; cp probe/seed.db d3/s$v.db 2>/dev/null; timeout 60 docker run --rm -v $PWD/probe/bin/$v:/app:ro -v $PWD/d3/$((n-3))/x.db:/srv/x.db $I dotnet /app/probe.dll open /srv/x.db
+done
+docker run --rm -v $PWD/d3:/d3 $I sh -c 'rm -rf /d3/*'
+echo END

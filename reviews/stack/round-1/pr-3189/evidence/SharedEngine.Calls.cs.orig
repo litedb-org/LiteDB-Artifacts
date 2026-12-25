@@ -1,0 +1,277 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using LiteDB.Client.Shared;
+using LiteDB.Engine;
+using LiteDB.Utils;
+
+namespace LiteDB
+{
+    public partial class SharedEngine
+    {
+        /// <summary>How long Dispose waits for admitted calls of other threads to return.</summary>
+        internal static readonly TimeSpan DisposeCallWait = TimeSpan.FromSeconds(10);
+
+        // Calls admitted to the engine (they own the mutex and passed the disposed check)
+        // that have not returned yet, per thread. Guarded by _useLock.
+        private readonly Dictionary<int, int> _admitted = new Dictionary<int, int>();
+        private int _admittedCalls;
+        // Every connection to one database shares its native mutex, and so this name.
+        private readonly string _mutexName;
+        private Func<bool> _callRetains;
+
+        /// <summary>
+        /// Under _useLock, with the mutex owned: refuse a call once Dispose started, else count
+        /// it. Dispose closes the engine only after every counted call of another thread
+        /// returned. An engine closed under a live call can neither dispose its busy page
+        /// cache (the call's pinned or writable pages leak) nor finish the call's transaction.
+        /// </summary>
+        private void AdmitLocked()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                Reachability.Sometimes("refusal:shared-call-after-dispose");
+                throw new ObjectDisposedException(nameof(SharedEngine));
+            }
+            // Parked (Shared linger): nothing reaches the connection until an opener adopts it.
+            if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
+            var thread = Environment.CurrentManagedThreadId;
+            _admitted.TryGetValue(thread, out var depth);
+            _admitted[thread] = depth + 1;
+            _admittedCalls++;
+        }
+
+        private int AdmittedDepth()
+        {
+            lock (_useLock) return _admitted.TryGetValue(Environment.CurrentManagedThreadId, out var depth) ? depth : 0;
+        }
+
+        // User callbacks and custom streams may open readers that escape the call.
+        private bool CanScope => _settings.ReadTransform == null && _settings.DataStream == null &&
+            _settings.LogStream == null && _settings.TempStream == null;
+
+        private T QueryDatabase<T>(Func<T> Query) => this.Call(() =>
+        {
+            var use = OpenDatabase(scoped: this.CanScope);
+            try
+            {
+                var result = Query();
+                if (!_engine.HasActiveTransaction) this.ObserveHandleTimeout(_engine.HandleTimeout);
+                return result;
+            }
+            finally
+            {
+                try { this.ReconcileTransaction(); }
+                finally { CloseDatabase(use); }
+            }
+        });
+
+        /// <summary>Run a public call; the admission it made, if any, ends when it returns.</summary>
+        private T Call<T>(Func<T> call)
+        {
+            using var budget = new TransactionWaitBudget(SharedHandleTimeout);
+            var readers = default(ConversionTurns);
+            while (true)
+            {
+                this.ThrowIfTeardownReentry();
+                // Parked (Shared linger): no call reaches the connection, not even a read served from the participant's cache.
+                if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
+                if (Volatile.Read(ref _disposed) == 0) _admission?.EnsureValid();
+                var depth = this.AdmittedDepth();
+                var frame = this.OwnershipFrame(this.CallRetains);
+                try
+                {
+                    return call();
+                }
+                // Only an open that would convert a 5.x file and met an open reader is repeated. It ran before
+                // the operation, changed nothing, and has given back the mutex and the fence by now.
+                catch (LiteException error) when (IsReaderRefusal(error))
+                {
+                    if (!readers.Next()) throw;
+                }
+                finally
+                {
+                    frame.Dispose();
+                    this.EndAdmissions(depth);
+                    if (depth == 0 && ReferenceEquals(Volatile.Read(ref _disposeAfterCall), Thread.CurrentThread))
+                    {
+                        Volatile.Write(ref _disposeAfterCall, null);
+                        this.CompleteDeferredDispose();
+                    }
+                }
+                readers.Pause();
+            }
+        }
+
+        private Func<bool> CallRetains => _callRetains ?? (_callRetains = this.RetainsOwnershipOnCurrentThread);
+
+        /// <summary>
+        /// Whether a call of this connection executing on the current thread keeps the native
+        /// mutex: its ownership belongs to this thread, or this thread's operation is inside
+        /// the pin. Either ends only after that call, and any callback it runs, returns.
+        /// </summary>
+        private bool RetainsOwnershipOnCurrentThread()
+        {
+            if (_owner.IsOwnedByCurrentThread) return true;
+            var pin = _pin;
+            return pin != null && pin.IsOperatingOn(Thread.CurrentThread);
+        }
+
+        // A holder thread owns the OS mutex until the close it runs has returned.
+        private static readonly Func<bool> HolderRetains = () => true;
+
+        /// <summary>
+        /// Frame for work outside a public call that can run user code (a caller stream while
+        /// an engine closes) under the mutex; <paramref name="retains"/> tells whether it still holds it.
+        /// </summary>
+        private SharedCallFrames.Scope OwnershipFrame(Func<bool> retains) =>
+            SharedCallFrames.Enter(_mutexName, this, retains);
+
+        /// <summary>
+        /// A reader streaming under the ownership of <paramref name="use"/>, or else of the
+        /// connection's ownership <paramref name="generation"/>, which it keeps until disposed.
+        /// </summary>
+        private SharedDataReader RetainingReader(IBsonDataReader reader, Action dispose, SharedMutexPin use, int generation)
+        {
+            Func<bool> retains = use != null
+                ? () => ReferenceEquals(_pin, use)
+                : (Func<bool>)(() => _owner.Generation == generation);
+            return new SharedDataReader(reader, () =>
+            {
+                try { if (retains()) this.ReconcileTransaction(); }
+                finally
+                {
+                    this.AtOwnershipStage("result-reconciled");
+                    dispose();
+                }
+            }, _mutexName, this, retains,
+                () => this.ReadRetained(reader, use, generation));
+        }
+
+        /// <summary>
+        /// Before any blocking acquisition of the native mutex: refuse when a call or reader of
+        /// another connection to this database retains the mutex on this thread, for example
+        /// when its input sequence or ReadTransform callback calls this connection. The wait
+        /// could never end, because that ownership is released only after the callback returns.
+        /// An idle owner (a reader, pin or transaction between calls) is not in a frame and is
+        /// still waited for: a pin ends for the waiter and a result may be disposed on any thread.
+        /// An explicit transaction completes only on its own thread (#3073).
+        /// </summary>
+        private void ThrowIfCallerRetainsOwnership()
+        {
+            if (_handleLease != null && _pin?.IsOperatingOn(Thread.CurrentThread) == true)
+                throw new InvalidOperationException("Cannot wait for this Shared handle from its executing callback.");
+            if (!SharedCallFrames.RetainedByOther(_mutexName, this)) return;
+            Reachability.Sometimes("refusal:shared-peer-waits-for-own-ownership");
+            throw new InvalidOperationException(
+                "Cannot wait for shared-mode ownership of this database from inside an operation of another " +
+                "connection to it that holds the ownership on this thread, such as its input sequence or " +
+                "ReadTransform callback. Use that connection for nested operations, or run them after it returns.");
+        }
+
+        private void ThrowIfTeardownReentry()
+        {
+            if (!SharedCallFrames.IsTearingDown(this)) return;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                Reachability.Sometimes("refusal:shared-teardown-reentry-after-dispose");
+                throw new ObjectDisposedException(nameof(SharedEngine));
+            }
+            Reachability.Sometimes("refusal:shared-teardown-reentry");
+            throw new InvalidOperationException("Cannot reenter a shared connection from inside its executing core teardown.");
+        }
+
+        /// <summary>Keep writer ownership until actual teardown returns, including caller-stream callbacks.</summary>
+        // repair: an ordinary close that ends this connection's writer tenure repairs a fence its
+        // core's opted-out commits set (Q1). Defaults to checkpoint.
+        private List<Exception> CloseRetainedCore(LiteEngine core, bool checkpoint = true, bool final = false, bool? repair = null)
+        {
+            using (SharedCallFrames.Enter(_mutexName, this, HolderRetains, teardown: true))
+            {
+                SharedOwnershipEvents.Core(this, core, SharedOwnershipEvents.Closing);
+                try
+                {
+                    var errors = core.Close(checkpoint: checkpoint, final: final, repairOptOut: repair ?? checkpoint);
+                    this.AtOwnershipStage("core-closed");
+                    SharedOwnershipEvents.Core(this, core, SharedOwnershipEvents.Closed);
+                    this.ExitMappedWriter(!core.StorageUncertain && (errors == null || errors.Count == 0));
+                    return errors;
+                }
+                catch
+                {
+                    // Leave an odd mapped fence for the next protected opener. A
+                    // partial close must never make its state look committed.
+                    this.ExitMappedWriter(false);
+                    throw;
+                }
+            }
+        }
+
+        private void EnterMappedWriter(bool abandonedOwner = false)
+        {
+#if NET8_0_OR_GREATER
+            if (!_settings.SharedOneFile) return;
+            if (_mappedWriterHeld)
+            {
+                (_readers as SharedMemoryReaders)?.Table.ValidateWriter();
+                return;
+            }
+            if (!(_readers is SharedMemoryReaders mapped))
+                throw new InvalidOperationException("SharedOneFile has no mapped participant.");
+            mapped.Table.EnterWriter(abandonedOwner);
+            _mappedWriterHeld = true;
+#endif
+        }
+
+        private void ExitMappedWriter(bool publish)
+        {
+#if NET8_0_OR_GREATER
+            if (!_mappedWriterHeld) return;
+            try
+            {
+                if (_readers is SharedMemoryReaders mapped) mapped.Table.ExitWriter(publish);
+            }
+            finally { _mappedWriterHeld = false; }
+#endif
+        }
+
+        private void EndAdmissions(int depth)
+        {
+            var thread = Environment.CurrentManagedThreadId;
+            lock (_useLock)
+            {
+                if (!_admitted.TryGetValue(thread, out var current) || current <= depth) return;
+                _admittedCalls -= current - depth;
+                if (depth == 0) _admitted.Remove(thread);
+                else _admitted[thread] = depth;
+                Monitor.PulseAll(_useLock);
+            }
+        }
+
+        /// <summary>
+        /// Dispose's drain: wait until no other thread's admitted call is running. Calls of the
+        /// disposing thread itself (Dispose from inside an operation) are not waited for. The
+        /// wait is bounded: a call blocked on something only this Dispose would end (another
+        /// thread's explicit transaction holding an engine lock) must not hang it; past the
+        /// bound Dispose proceeds, and that call fails on the closed engine.
+        /// </summary>
+        private void WaitForAdmittedCalls()
+        {
+            var waited = Stopwatch.StartNew();
+            var thread = Environment.CurrentManagedThreadId;
+            lock (_useLock)
+            {
+                while (true)
+                {
+                    _admitted.TryGetValue(thread, out var own);
+                    if (_admittedCalls - own <= 0) return;
+                    Reachability.Sometimes("maintenance:shared-dispose-during-active-call");
+                    var remaining = DisposeCallWait - waited.Elapsed;
+                    if (remaining <= TimeSpan.Zero) return;
+                    Monitor.Wait(_useLock, remaining);
+                }
+            }
+        }
+    }
+}

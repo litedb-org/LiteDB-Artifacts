@@ -1,0 +1,86 @@
+== busy (host)
+C checkpoint => EX Exception  after 5s IOException Database admission is busy; retry opening.
+A commit => True
+B rebuild => ok 8s
+count => 2
+mcr.microsoft.com/dotnet/runtime:8.0
+Microsoft.NETCore.App 8.0.34 [/usr/share/dotnet/shared/Microsoft.NETCore.App]
+-- runtime:8.0 --user app
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- runtime:8.0 --user 1000:1000
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- runtime:8.0 --user 1000:1000 -e HOME=/tmp
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- runtime:8.0 --user www-data
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+-- runtime:8.0 --user app --read-only --tmpfs /tmp:mode=1777
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'
+mcr.microsoft.com/dotnet/runtime:10.0
+Microsoft.NETCore.App 10.0.16 [/usr/share/dotnet/shared/Microsoft.NETCore.App]
+-- runtime:10.0 --user app
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- runtime:10.0 --user 1000:1000
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- runtime:10.0 --user 1000:1000 -e HOME=/tmp
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- runtime:10.0 --user www-data
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+-- runtime:10.0 --user app --read-only --tmpfs /tmp:mode=1777
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+-- runtime:10.0 --user 1000:1000 -e XDG_RUNTIME_DIR=/run/lite (tmpfs owned by 1000)
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+10.0: ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash
+8.0: 
+-- runtime:10.0 --user 4242:4242
+open+insert => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+reopen+count => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+checkpoint => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+rebuild => EX IOException  The system cannot open the device or file specified. : 'Global\LiteDB.Admission.Path.D9DF4F7558708D559527975B5CD2D20F30333A31.Mutex'.
+-- runtime:10.0 --user 4242:4242 --tmpfs /run/lite:uid=4242,mode=0700 -e XDG_RUNTIME_DIR=/run/lite
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- runtime:8.0 --user 1000:1000 --tmpfs /run/lite:uid=1000,mode=0700 -e XDG_RUNTIME_DIR=/run/lite
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0
+-- runtime:8.0 --user app --read-only --tmpfs /tmp:mode=1777 --tmpfs /run/lite:mode=1777 -e XDG_RUNTIME_DIR=/run/lite
+open+insert => True
+reopen+count => 1
+checkpoint => ok
+rebuild => 0

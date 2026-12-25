@@ -1,0 +1,20 @@
+export S=/tmp/scratchpad
+p() { v=$1; shift; dotnet $S/q-$v/bin/Release/net8.0/p.dll "$@" 2>&1 | cut -c1-420; }
+rm -rf $S/t; mkdir $S/t; cd $S/t
+for v in v5 v6 ns; do echo "######## $v"; mkdir -p $v/orig; T=$S/t/$v
+ p $v mk $T/orig/t.db; echo "files after close: $(ls -A $T/orig | tr '\n' ' ')"
+ cp -r $T/orig $T/copied; mkdir $T/dbonly $T/dbshm $T/nolock; cp $T/orig/t.db $T/dbonly; cp $T/orig/t.db $T/dbshm; cp $T/orig/t.db-shm $T/dbshm 2>/dev/null
+ mv $T/orig $T/moved
+ echo "-- moved folder"; p $v try $T/moved/t.db; p $v try $T/moved/t.db; echo "-- moved, read-only"; p $v try $T/moved/t.db "readonly=true"
+ echo "-- copied folder"; p $v try $T/copied/t.db
+ echo "-- only t.db copied"; p $v try $T/dbonly/t.db; echo "-- only t.db + t.db-shm"; p $v try $T/dbshm/t.db
+ echo "-- copied, Shared One File=false"; p $v try $T/copied/t.db "shared one file=false"
+ echo "-- moved back"; mv $T/moved $T/orig; p $v try $T/orig/t.db; mv $T/orig $T/moved
+ echo "-- moved, after rm t.db-shm"; rm -f $T/moved/t.db-shm; p $v try $T/moved/t.db; p $v try $T/moved/t.db
+done
+echo "######## db renamed in place"; p v6 mk $S/t/n/../r.db; mv $S/t/r.db $S/t/r2.db; p v6 try $S/t/r2.db
+for v in v5 v6 ns; do echo "######## $v suspended idle peer"; mkdir -p $S/t/s; dotnet $S/q-$v/bin/Release/net8.0/p.dll idle $S/t/s/$v.db & P=$!; sleep 3; kill -STOP $P; p $v try $S/t/s/$v.db; kill -CONT $P; kill $P; wait $P 2>/dev/null; done
+echo "######## modern beside netstandard"; dotnet $S/q-ns/bin/Release/net8.0/p.dll idle $S/t/s/mix.db & P=$!; sleep 2; p v6 try $S/t/s/mix.db;  p v6 try $S/t/s/mix.db "shared one file=false"; kill $P
+echo "######## unwritable -shm"; for v in v5 v6; do p $v mk $S/t/s/ro$v.db; chmod 0444 $S/t/s/ro$v.db-shm 2>/dev/null; p $v try $S/t/s/ro$v.db; done
+dotnet $S/q-v6/bin/Release/net8.0/p.dll idle $S/t/s/rolive.db & P=$!; sleep 2; chmod 0444 $S/t/s/rolive.db-shm; p v6 try $S/t/s/rolive.db "readonly=true"; kill $P
+for v in v5 v6; do echo "######## $v others"; p $v mvnow $S/t/s/mv$v.db; p $v timeout $S/t/s/to$v.db; p $v cpu $S/t/s/c$v 1; p $v cpu $S/t/s/c$v 50; p $v settings $S/t/s/set$v.db; p $v mk /nonexistent-x/y.db; done

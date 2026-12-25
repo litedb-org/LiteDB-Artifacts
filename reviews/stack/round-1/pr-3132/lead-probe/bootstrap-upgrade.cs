@@ -1,0 +1,4 @@
+using LiteDB; using System.Diagnostics; using System.Linq;
+var cs=$"filename={args[1]};connection=shared"; var w=Stopwatch.StartNew();
+if (args[0]=="fill") { using var db=new LiteDatabase(cs); var c=db.GetCollection("p"); c.EnsureIndex("n"); c.EnsureIndex("m"); var n=int.Parse(args[2]); for(var i=0;i<n;i+=50000) c.InsertBulk(Enumerable.Range(i,50000).Select(k=>new BsonDocument{["_id"]=k,["n"]="Name "+(k*7919L%n),["m"]="Other-"+(k*104729L%n),["t"]=new string('x',60)})); db.Checkpoint(); System.Console.WriteLine($"filled {w.ElapsedMilliseconds}"); }
+else try { using var db=new LiteDatabase(cs); System.Console.WriteLine($"{args[2]} opened after {w.ElapsedMilliseconds} ms, count {db.GetCollection("p").Count()}"); } catch(System.Exception e) { System.Console.WriteLine($"{args[2]} FAILED after {w.ElapsedMilliseconds} ms: {e.GetType().Name}: {e.Message}"); }

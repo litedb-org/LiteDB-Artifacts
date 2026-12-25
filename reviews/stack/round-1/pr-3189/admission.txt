@@ -1,0 +1,426 @@
+diff --git a/LiteDB/Client/Direct/DirectHostSettings.cs b/LiteDB/Client/Direct/DirectHostSettings.cs
+index eb3674101..f266f30c1 100644
+--- a/LiteDB/Client/Direct/DirectHostSettings.cs
++++ b/LiteDB/Client/Direct/DirectHostSettings.cs
+@@ -1,22 +1,25 @@
+ using System;
+ using LiteDB.Engine;
+ 
+ namespace LiteDB.Client.Direct
+ {
+     internal static class DirectHostSettings
+     {
+-        internal static void RequireCompatible(EngineSettings a, EngineSettings b, string collation)
++        /// <param name="legacyScan">The open engine reads a file whose indexes await migration. Only then does a
++        /// joining LegacyIndexScan mean anything: false refuses such a file.</param>
++        internal static void RequireCompatible(EngineSettings a, EngineSettings b, string collation, bool legacyScan)
+         {
+             // A joining facade opens no disk service of its own: refuse its mode here (D-03 opt-in, Shared mode 1).
+             b.EffectiveCheckpointSyncs();
++            if (legacyScan && b.ReadOnly && !b.LegacyIndexScan) throw LiteEngine.IndexMigrationRequired();
+             if (a.Password != b.Password || a.ReadOnly != b.ReadOnly || a.DurableCommits != b.DurableCommits || a.CheckpointSyncs != b.CheckpointSyncs ||
+-                a.CompactStorage != b.CompactStorage || a.LegacyIndexScan != b.LegacyIndexScan ||
++                a.CompactStorage != b.CompactStorage ||
+                 a.GetCacheSize() != b.GetCacheSize() || a.TransactionPageLimit != b.TransactionPageLimit ||
+                 a.InitialSize != b.InitialSize || a.IndexMigrationLimitSize != b.IndexMigrationLimitSize ||
+                 (b.Collation != null && b.Collation.ToString() != collation) || a.Upgrade != b.Upgrade || a.AutoRebuild != b.AutoRebuild ||
+                 a.RejectInvalidLocalTime != b.RejectInvalidLocalTime || !DirectReadTransform.Matches(a.ReadTransform, b.ReadTransform) ||
+                 !ReferenceEquals(a.LogStream, b.LogStream) || !ReferenceEquals(a.TempStream, b.TempStream) || !Equals(a.LocalTimeZone, b.LocalTimeZone))
+                 throw new InvalidOperationException("Incompatible Direct engine settings for an already-open physical database. Close all existing facades before changing settings.");
+         }
+     }
+ }
+diff --git a/LiteDB/Client/Direct/DirectProcessHost.cs b/LiteDB/Client/Direct/DirectProcessHost.cs
+index 304c1299e..6c23ddad8 100644
+--- a/LiteDB/Client/Direct/DirectProcessHost.cs
++++ b/LiteDB/Client/Direct/DirectProcessHost.cs
+@@ -101,61 +101,62 @@ namespace LiteDB.Client.Direct
+             // bounded, and must not hold the process-wide host registry while it does.
+             NativeAdmission first = OpenAdmission(settings, create, platform);
+             while (true)
+             {
+                 DirectProcessHost waiting = null;
+                 NativeAdmission admission = null;
+                 NativeAdmission.Entry openingKey = null;
+                 lock (Gate)
+                 {
+                     admission = first ?? (platform != null ? NativeAdmission.OpenPlatformUnlocked(settings, platform)
+                         : NativeAdmission.Open(settings, shared: false, normalized: true, create: create, allowUnqualified: true));
+                     first = null;
+                     try
+                     {
+                         if (Hosts.TryGetValue(admission.RegistryKey, out var host))
+                         {
+                             if (host._closed)
+                             {
+                                 if (host._closingThread == Thread.CurrentThread)
+                                     throw new InvalidOperationException("The Direct host is closing. Retry after Dispose returns.");
+                                 waiting = host;
+                             }
+                             else
+                             {
+                                 if (host._maintaining)
+                                 {
+                                     Utils.Reachability.Sometimes("refusal:direct-attach-during-maintenance");
+                                     throw new InvalidOperationException("The Direct host is performing maintenance. Retry when it finishes.");
+                                 }
+                                 host.Engine.ValidateHost();
+-                                DirectHostSettings.RequireCompatible(host.Settings, settings, host.Engine.Pragma(Pragmas.COLLATION).AsString);
++                                DirectHostSettings.RequireCompatible(host.Settings, settings, host.Engine.Pragma(Pragmas.COLLATION).AsString,
++                                    legacyScan: !host.Engine.IndexesOrdered);
+                                 host._references++;
+                                 return host;
+                             }
+                         }
+                         else if (Opening.TryGetValue(admission.RegistryKey, out var opener))
+                         {
+                             if (opener == Thread.CurrentThread)
+                                 throw new InvalidOperationException("Recursive opening of a Direct host is unsupported.");
+                             // Wait releases the registry gate. The retained admission
+                             // keeps the physical entry stable until we retry.
+ #if DEBUG || TESTING
+                             BeforeHostWait?.Invoke(settings.Filename);
+ #endif
+                             Monitor.Wait(Gate);
+                         }
+                         else
+                         {
+                             openingKey = admission.RegistryKey;
+                             Opening.Add(openingKey, Thread.CurrentThread);
+                         }
+                     }
+                     finally
+                     {
+                         if (openingKey == null) admission.Dispose();
+                     }
+                 }
+                 if (openingKey != null)
+                 {
+                     try
+                     {
+diff --git a/LiteDB/Client/Shared/SharedMemoryMaintenance.cs b/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
+index 8f2e9ff60..5f8c671b7 100644
+--- a/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
++++ b/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
+@@ -69,61 +69,63 @@ namespace LiteDB.Client.Shared
+         }
+ 
+         private void ReleaseBootstrap()
+         {
+             _held = false;
+             _bootstrap.ReleaseMutex();
+         }
+ 
+         private static Exception NotAlone() => NativeAdmission.MarkRefusedByAnotherProcess(
+             new InvalidOperationException("Shared maintenance requires the only participant. Close all other processes, facades and readers first."));
+ 
+         public void Dispose()
+         {
+             if (_disposed) return;
+             _disposed = true;
+             try
+             {
+                 if (_exclusive)
+                 {
+                     // Installation's native admission has already followed the live
+                     // inode, including bounded rollback which left a replacement live.
+                     var authority = _table.Authority;
+                     var identity = _table.Admission.Identity;
+                     if (!authority.Header.MatchesIdentity(identity))
+                     {
+                         Stage("before-rekey");
+                         authority.Rekey(_settings, identity);
+                         Stage("rekeyed");
+                     }
+                     _table.Settings.Password = _settings.Password;
+-                    _table.Settings.Collation = _settings.Collation;
++                    // Null: this connection never asked for one and no rebuild has set one. The table keeps
++                    // what it read from the file, which every later opener is compared with.
++                    if (_settings.Collation != null) _table.Settings.Collation = _settings.Collation;
+                     _table.Settings.CompactStorage = _settings.CompactStorage;
+                     if (_structural) _table.StructuralEnd(-1);
+                     Stage("published");
+                 }
+             }
+             catch
+             {
+                 _table.FenceUncertain();
+                 throw;
+             }
+             finally
+             {
+                 try
+                 {
+                     // A nested replacement lease must leave its outer DMS conversion
+                     // intact. Only the outermost scope returns to shared admission.
+                     _table.EndMaintenance();
+                     if (_converted) _table.Authority.Locks.DowngradeDms();
+                 }
+                 finally
+                 {
+                     try { if (_held) _bootstrap.ReleaseMutex(); }
+                     finally { try { _bootstrap?.Dispose(); } finally { _path?.Dispose(); } }
+                 }
+             }
+         }
+ 
+ #if DEBUG || TESTING
+         internal static Action<string> MaintenanceStage;
+ #endif
+diff --git a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+index 65e449b75..e1aeb3e85 100644
+--- a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
++++ b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+@@ -41,60 +41,61 @@ namespace LiteDB.Client.Shared
+         internal Action ClosedCallback;
+         private int _references = 1;
+         private bool _closing;
+         private int _facades, _writableFacades;
+         private int _maintenanceDepth;
+         internal void AttachFacade(bool writable = false)
+         {
+             lock (_gate)
+             {
+                 if (_maintenanceDepth != 0) throw new InvalidOperationException("Shared maintenance requires the only participant; retry after maintenance completes.");
+                 _facades++;
+                 if (writable) _writableFacades++;
+             }
+ #if NET8_0_OR_GREATER
+             // A writable connection that attaches may write: this process is no longer leaving. A read-only
+             // one never writes, so it leaves the word as it is (review r-linger-g1 F1).
+             if (writable) this.WithdrawLeaving();
+ #endif
+         }
+         internal void DetachFacade(bool writable = false, bool stampRefused = false)
+         {
+             lock (_gate)
+             {
+                 _facades--;
+                 if (writable) _writableFacades--;
+             }
+             this.Release(stampRefused);
+         }
+         internal IDisposable Maintain(EngineSettings settings) => new SharedMemoryMaintenance(this, settings);
+         public IDisposable TryEnterTruncate() => SharedMemoryTruncate.TryEnter(Authority, Settings.Filename);
++        public int[] LocalReaders() { lock (_gate) return _versions.Keys.ToArray(); }
+         public bool TruncateWithPeers => Settings.SharedTruncateWithPeers;
+         public IDisposable TryEnterReset() => SharedMemoryTruncate.TryEnterReset(Authority, Settings.Filename);
+         private readonly SharedWalReport _walReport = new SharedWalReport();
+         public void WalHeld(long walBytes, long checkpointBytes, int oldestVersion) =>
+             _walReport.Held(Authority, Settings.Filename, walBytes, checkpointBytes, oldestVersion);
+         internal void BeginMaintenance()
+         {
+             lock (_gate)
+             {
+                 if (_facades > 1 || _versions.Count != 0)
+                     throw new InvalidOperationException("Shared maintenance requires the only participant. Close all other facades and readers first.");
+                 _maintenanceDepth++;
+             }
+         }
+         internal bool EndMaintenance() { lock (_gate) return --_maintenanceDepth == 0; }
+         private readonly SharedMemoryWriter _writer;
+         // Zero references starts final close, which can still checkpoint and open
+         // files. Completion observers must wait for its storage/native teardown.
+         internal bool Closed { get { lock (_gate) return _references == 0 && !_closing; } }
+         internal bool HasReaders { get { lock (_gate) return _versions.Count != 0; } }
+ 
+         private SharedMemoryReaderTable(SharedMemoryAuthority authority, NativeAdmission admission, EngineSettings settings)
+         {
+             Settings = settings;
+             if (settings.SharedLinger > 0) ReadCache.IdleLimit = TimeSpan.FromMilliseconds(settings.SharedLinger);
+             Authority = authority;
+             ProtectedSnapshot = new SharedProtectedSnapshot(authority);
+             _writer = new SharedMemoryWriter(authority);
+             Reads = new SharedMemoryReadAdmission(authority);
+             _admission = admission;
+diff --git a/LiteDB/Client/Shared/SharedParticipantRegistry.cs b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+index 965111ebf..107d2e0ef 100644
+--- a/LiteDB/Client/Shared/SharedParticipantRegistry.cs
++++ b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+@@ -298,47 +298,48 @@ namespace LiteDB.Client.Shared
+         }
+ #endif
+ 
+         private static void Retire(string identity, Entry entry)
+         {
+             entry.Retired = true;
+             // Conditional removal cannot erase a successor entry after close/retry.
+             ((ICollection<KeyValuePair<string, Entry>>)Entries).Remove(new KeyValuePair<string, Entry>(identity, entry));
+         }
+ 
+         private static void RequireCompatible(SharedMemoryReaderTable table, EngineSettings requested)
+         {
+             var captured = table.Settings;
+             try
+             {
+                 Func<string, BsonValue, BsonValue> transform = null;
+                 if (table.HasReadTransform && !table.ReadTransform.TryGetTarget(out transform) ||
+                     !ReferenceEquals(transform, requested.ReadTransform))
+                     throw new InvalidOperationException("Shared read transforms differ.");
+                 var opening = requested.Clone();
+                 opening.ReadTransform = null;
+                 // Access is enforced by each facade's own core/snapshot settings.
+                 // The table owns coordination, not a shared writable storage core.
+                 // Final close follows the most capable access that attached (NoteAccess),
+                 // not this first table's captured ReadOnly.
+                 if (!captured.SharedOneFileOverride.HasValue && !requested.SharedOneFileOverride.HasValue)
+                     opening.ReadOnly = captured.ReadOnly;
+                 // A sort-spill TempStream belongs to each facade's own core (CreateEngine uses the facade's
+                 // settings), as on the lease-file path. Direct's same-stream rule guards one shared engine.
+                 opening.TempStream = captured.TempStream;
+-                DirectHostSettings.RequireCompatible(captured, opening, captured.Collation.ToString());
++                // LegacyIndexScan is not compared: it acts in each facade's own core, which refuses an unmigrated file itself.
++                DirectHostSettings.RequireCompatible(captured, opening, captured.Collation.ToString(), legacyScan: false);
+                 if (captured.SharedLingerMilliseconds != requested.SharedLingerMilliseconds)
+                     throw new InvalidOperationException("Shared linger settings differ.");
+                 if (captured.SharedMutexNameStrategy != requested.SharedMutexNameStrategy ||
+                     !ReferenceEquals(captured.SharedReaderFiles, requested.SharedReaderFiles))
+                     throw new InvalidOperationException("Shared opening settings differ.");
+             }
+             catch (InvalidOperationException error)
+             {
+                 throw new InvalidOperationException("Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.", error);
+             }
+             // Capacity/size requests deliberately do not participate: live header
+             // declarations win for every later opener, including local facades.
+         }
+     }
+ }
+ #endif
+diff --git a/LiteDB/Engine/EngineSettings.Fingerprint.cs b/LiteDB/Engine/EngineSettings.Fingerprint.cs
+index cea7ba7db..e4f87d48e 100644
+--- a/LiteDB/Engine/EngineSettings.Fingerprint.cs
++++ b/LiteDB/Engine/EngineSettings.Fingerprint.cs
+@@ -1,57 +1,58 @@
+ using System;
+ using System.IO;
+ 
+ namespace LiteDB.Engine
+ {
+     public partial class EngineSettings
+     {
+         /// <summary>
+         /// Shared linger connection reuse (design v2.3 section 6.3): the settings a Shared
+         /// connection was constructed from, compared field by field with a later opener's. Null
+         /// when the settings cannot be fingerprinted: a caller delegate, stream or resource is set,
+         /// or the filename has no full path. The password is compared in memory.
+         /// </summary>
+         /// <remarks>
+         /// Every instance property of <see cref="EngineSettings"/> is in exactly one of
+         /// <see cref="FingerprintCompared"/>, <see cref="FingerprintRefusedWhenSet"/> and
+         /// <see cref="FingerprintDerived"/>; a reflection test enforces that, and that changing
+         /// any compared property changes the fingerprint.
+         /// </remarks>
+         internal EngineSettingsFingerprint LingerFingerprint()
+         {
+             // A caller delegate, stream or resource: its identity is not a value to compare.
+             if (this.ReadTransform != null || this.DataStream != null || this.LogStream != null || this.TempStream != null ||
+                 this.SharedReaderVersions != null || this.AutoRebuildAllowed != null || this.SharedMaintenance != null ||
+                 this.CheckpointBackoff != null || this.SharedReaderFiles != null || this.SharedDurability != null ||
+                 this.SharedFileHandles != null || this.CoordinationSignals != null || this.DurableCommitPublication != null ||
+-                this.TransactionOwner != null || this.OpenValidated != null || this.SharedAdmission != null) return null;
++                this.TransactionOwner != null || this.OpenValidated != null || this.SharedAdmission != null ||
++                this.ConversionWait != null) return null;
+ #if DEBUG || TESTING
+             if (this.CheckpointStage != null || this.CheckpointOutcome != null || this.BeforeLogValidationOpen != null) return null;
+ #endif
+             if (string.IsNullOrEmpty(this.Filename) || this.Filename == ":memory:" || this.Filename == ":temp:") return null;
+             string path;
+             // The canonical path (symlinks resolved, the volume's own case), the key of the participant registry:
+             // every spelling of one file has the same fingerprint and reuses the parked connection (S8).
+             // A path that cannot be canonicalized (a dangling link, no access) is not reused.
+             try
+             {
+ #if NET8_0_OR_GREATER
+                 path = LiteDB.Client.Shared.DatabaseFileIdentity.CanonicalPath(this.Filename);
+ #else
+                 path = Path.GetFullPath(this.Filename);
+ #endif
+             }
+             catch (Exception) { return null; }
+             return new EngineSettingsFingerprint(this.LingerValues(path, engineManaged: true));
+         }
+ 
+         /// <summary>
+         /// The fingerprinted values of a connection's own settings as they are now, without the fields its
+         /// engine manages itself (writer tenure, Shared mode). A Shared connection records them when it is
+         /// constructed and parks only while they are unchanged: a rebuild that rekeys the file or changes its
+         /// collation updates the connection's settings in place, after the lease's fingerprint was taken.
+         /// </summary>
+         internal EngineSettingsFingerprint ConnectionValues() =>
+             new EngineSettingsFingerprint(this.LingerValues(this.Filename, engineManaged: false));
+ 
+         private object[] LingerValues(string path, bool engineManaged)
+@@ -101,69 +102,71 @@ namespace LiteDB.Engine
+                 this.NativeAdmissionOff,
+                 this.RebuildCandidate,
+ #if DEBUG || TESTING
+                 this.CheckpointDrainMilliseconds,
+ #endif
+             };
+         }
+ 
+         /// <summary>Properties whose values the fingerprint compares (Filename as its canonical path).</summary>
+         internal static readonly string[] FingerprintCompared =
+         {
+             nameof(Filename), nameof(Password), nameof(InitialSize), nameof(IndexMigrationLimitSize), nameof(CacheSize),
+             nameof(TransactionPageLimit), nameof(MemoryProfile), nameof(CompactStorage), nameof(Collation), nameof(ReadOnly),
+             nameof(ReadOnlyStorage), nameof(LegacyIndexScan), nameof(AutoRebuild), nameof(Upgrade), nameof(RejectInvalidLocalTime),
+             nameof(DurableCommits), nameof(CheckpointSyncs), nameof(CheckpointSyncsExperimental), nameof(LocalTimeZone), nameof(SharedMutexNameStrategy), nameof(SharedLinger),
+             nameof(SharedOneFileOverride), nameof(SharedOneFile), nameof(SharedTruncateWithPeersOverride), nameof(SharedTruncateWithPeers),
+             nameof(SharedMemorySize), nameof(SharedProcessCapacity), nameof(SharedGenerationCapacity), nameof(SharedReadSnapshot),
+             nameof(CloseCheckpointPages), nameof(CheckpointEachCommit), nameof(SharedWriterTenure), nameof(BypassDirectHost), nameof(SharedMode),
+             nameof(NativeAdmitted), nameof(NativeAdmissionOff), nameof(RebuildCandidate),
+ #if DEBUG || TESTING
+             nameof(CheckpointDrainMilliseconds),
+ #endif
+         };
+ 
+         /// <summary>Properties that hold a caller delegate, stream or resource: any non-null value means no fingerprint.</summary>
+         internal static readonly string[] FingerprintRefusedWhenSet =
+         {
+             nameof(ReadTransform), nameof(DataStream), nameof(LogStream), nameof(TempStream), nameof(SharedReaderVersions),
+             nameof(AutoRebuildAllowed), nameof(SharedMaintenance), nameof(CheckpointBackoff), nameof(SharedReaderFiles),
+             nameof(SharedDurability), nameof(SharedFileHandles), nameof(CoordinationSignals), nameof(DurableCommitPublication),
+-            nameof(TransactionOwner), nameof(OpenValidated), nameof(SharedAdmission),
++            nameof(TransactionOwner), nameof(OpenValidated), nameof(SharedAdmission), nameof(ConversionWait),
+ #if DEBUG || TESTING
+             nameof(CheckpointStage), nameof(CheckpointOutcome), nameof(BeforeLogValidationOpen),
+ #endif
+         };
+ 
+         /// <summary>Properties that only expose another compared property.</summary>
+         internal static readonly string[] FingerprintDerived =
+         {
++            // What LegacyIndexScan was set to; the compared property is the effective value.
++            nameof(LegacyIndexScanOverride),
+             // The same field as SharedLinger.
+             nameof(SharedLingerMilliseconds),
+             // The requested admission mode acts only through NativeAdmissionOff: on native storage the opt-in
+             // changes nothing, and elsewhere a default opener is refused before it could reuse anything (D-28b).
+             nameof(Admission),
+         };
+     }
+ 
+     /// <summary>A value of <see cref="EngineSettings.LingerFingerprint"/>; equal when every compared field is equal.</summary>
+     internal sealed class EngineSettingsFingerprint : IEquatable<EngineSettingsFingerprint>
+     {
+         private readonly object[] _values;
+ 
+         internal EngineSettingsFingerprint(object[] values) { _values = values; }
+ 
+         /// <summary>The compared filename: the canonical path for a connection's own fingerprint.</summary>
+         internal string Path => _values[0] as string;
+ 
+         public bool Equals(EngineSettingsFingerprint other)
+         {
+             if (other == null || other._values.Length != _values.Length) return false;
+             for (var i = 0; i < _values.Length; i++)
+                 if (!object.Equals(_values[i], other._values[i])) return false;
+             return true;
+         }
+ 
+         public override bool Equals(object obj) => this.Equals(obj as EngineSettingsFingerprint);
+ 
+         // Never hashed: compared only against the one parked connection of a participant.
+         public override int GetHashCode() => _values.Length;

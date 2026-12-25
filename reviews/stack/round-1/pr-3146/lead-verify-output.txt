@@ -1,0 +1,184 @@
+######## v5
+   119 ms [mk] insert ok
+files after close: t.db 
+-- moved folder
+    34 ms [try] open
+    97 ms [try] count 1
+   120 ms [try] open+count+insert ok
+    35 ms [try] open
+   109 ms [try] count 2
+   138 ms [try] open+count+insert ok
+-- moved, read-only
+    34 ms [try] open
+    94 ms [try] count 3
+    94 ms [try] open+count+insert ok
+-- copied folder
+    34 ms [try] open
+    97 ms [try] count 1
+   122 ms [try] open+count+insert ok
+-- only t.db copied
+    34 ms [try] open
+   101 ms [try] count 1
+   126 ms [try] open+count+insert ok
+-- only t.db + t.db-shm
+    34 ms [try] open
+    97 ms [try] count 1
+   121 ms [try] open+count+insert ok
+-- copied, Shared One File=false
+    36 ms [try] open
+    99 ms [try] count 2
+   123 ms [try] open+count+insert ok
+-- moved back
+    36 ms [try] open
+   100 ms [try] count 3
+   124 ms [try] open+count+insert ok
+-- moved, after rm t.db-shm
+    36 ms [try] open
+   100 ms [try] count 4
+   126 ms [try] open+count+insert ok
+    37 ms [try] open
+    99 ms [try] count 5
+   122 ms [try] open+count+insert ok
+######## v6
+   260 ms [mk] insert ok
+files after close: .litedb-admission t.db t.db-lock t.db-shm 
+-- moved folder
+    67 ms [try] open+count+insert FAILED IOException: Shared coordination database identity/namespace mismatch.
+    71 ms [try] open+count+insert FAILED IOException: Shared coordination database identity/namespace mismatch.
+-- moved, read-only
+    65 ms [try] open+count+insert FAILED IOException: Shared coordination database identity/namespace mismatch.
+-- copied folder
+    71 ms [try] open+count+insert FAILED IOException: Shared coordination database identity/namespace mismatch.
+-- only t.db copied
+   140 ms [try] open
+   208 ms [try] count 1
+   326 ms [try] open+count+insert ok
+-- only t.db + t.db-shm
+    70 ms [try] open+count+insert FAILED IOException: Shared coordination database identity/namespace mismatch.
+-- copied, Shared One File=false
+    83 ms [try] open
+   214 ms [try] count 1
+   381 ms [try] open+count+insert ok
+-- moved back
+   146 ms [try] open
+   222 ms [try] count 1
+   354 ms [try] open+count+insert ok
+-- moved, after rm t.db-shm
+   142 ms [try] open
+   210 ms [try] count 2
+   347 ms [try] open+count+insert ok
+   146 ms [try] open
+   212 ms [try] count 3
+   310 ms [try] open+count+insert ok
+######## ns
+   326 ms [mk] insert ok
+files after close: .litedb-admission t.db t.db-lock 
+-- moved folder
+    71 ms [try] open
+   182 ms [try] count 1
+   304 ms [try] open+count+insert ok
+    52 ms [try] open
+   181 ms [try] count 2
+   291 ms [try] open+count+insert ok
+-- moved, read-only
+    61 ms [try] open
+   163 ms [try] count 3
+   165 ms [try] open+count+insert ok
+-- copied folder
+    65 ms [try] open
+   177 ms [try] count 1
+   314 ms [try] open+count+insert ok
+-- only t.db copied
+    85 ms [try] open
+   202 ms [try] count 1
+   322 ms [try] open+count+insert ok
+-- only t.db + t.db-shm
+    65 ms [try] open
+   202 ms [try] count 1
+   330 ms [try] open+count+insert ok
+-- copied, Shared One File=false
+    52 ms [try] open
+   161 ms [try] count 2
+   279 ms [try] open+count+insert ok
+-- moved back
+    67 ms [try] open
+   176 ms [try] count 3
+   302 ms [try] open+count+insert ok
+-- moved, after rm t.db-shm
+    81 ms [try] open
+   223 ms [try] count 4
+   360 ms [try] open+count+insert ok
+    82 ms [try] open
+   205 ms [try] count 5
+   351 ms [try] open+count+insert ok
+######## db renamed in place
+   363 ms [mk] insert ok
+   196 ms [try] open
+   271 ms [try] count 1
+   399 ms [try] open+count+insert ok
+######## v5 suspended idle peer
+   172 ms [idle] idle
+    37 ms [try] open
+   112 ms [try] count 1
+   141 ms [try] open+count+insert ok
+######## v6 suspended idle peer
+   226 ms [idle] idle
+  5069 ms [try] open+count+insert FAILED IOException: Protected Shared storage validation timed out.
+######## ns suspended idle peer
+   199 ms [idle] idle
+    52 ms [try] open
+   159 ms [try] count 1
+   272 ms [try] open+count+insert ok
+######## modern beside netstandard
+   199 ms [idle] idle
+    86 ms [try] open+count+insert FAILED IOException: Database admission refused: another process holds incompatible Direct/Shared access. Incompatible Shared coordination ABI family; stop all participants before switching.
+    69 ms [try] open
+   230 ms [try] count 1
+   432 ms [try] open+count+insert ok
+######## unwritable -shm
+   160 ms [mk] insert ok
+    37 ms [try] open
+   131 ms [try] count 1
+   174 ms [try] open+count+insert ok
+   298 ms [mk] insert ok
+    62 ms [try] open+count+insert FAILED UnauthorizedAccessException: Database access denied: /tmp/scratchpad/t/s/rov6.db-shm
+   209 ms [idle] idle
+    64 ms [try] open+count+insert FAILED IOException: Database admission refused: another process holds incompatible Direct/Shared access. Incompatible Shared coordination ABI family; stop all participants before switching.
+######## v5 others
+   118 ms [mvnow] first ok
+   139 ms [mvnow] count 1
+   139 ms [mvnow] open moved ok
+  1840 ms [mvnow] count 1
+  1840 ms [mvnow] open moved later ok
+  5129 ms [timeout] insert beside tx ok
+ 11620 ms [cpu] 1 dbs, 10 s idle: 0 ms cpu, 7 threads
+ 12340 ms [cpu] 50 dbs, 10 s idle: 0 ms cpu, 7 threads
+   102 ms [settings] upgrade=true ok
+   109 ms [settings] initial size=10MB ok
+   109 ms [settings] auto-rebuild=true ok
+    47 ms [mk] insert FAILED DirectoryNotFoundException: Could not find a part of the path '/nonexistent-x/y.db'.
+######## v6 others
+   245 ms [mvnow] first ok
+   249 ms [mvnow] open moved FAILED IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database alias.
+  1983 ms [mvnow] count 1
+  1984 ms [mvnow] open moved later ok
+  2519 ms [timeout] insert beside tx FAILED LiteException: Database lock timeout when entering in Shared native writer mode after 00:00:01.9998929
+ 11715 ms [cpu] 1 dbs, 10 s idle: 30 ms cpu, 12 threads
+ 13440 ms [cpu] 50 dbs, 10 s idle: 620 ms cpu, 61 threads
+   120 ms [settings] upgrade=true FAILED InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+   127 ms [settings] initial size=10MB FAILED InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+   127 ms [settings] auto-rebuild=true FAILED InvalidOperationException: Incompatible Shared engine settings for an already-open physical database. Close all facades and results before changing settings.
+    35 ms [mk] insert FAILED DirectoryNotFoundException: Database directory does not exist: /nonexistent-x/y.db
+######## moved with a log left by an ended process (v6)
+   296 ms [idle] idle
+ 
+4096 .litedb-admission
+8192 t.db
+0 t.db-lock
+1064960 t.db-shm
+40960 t-log.db
+   112 ms [try] open+count+insert FAILED IOException: Shared coordination database identity/namespace mismatch.
+-- rm t.db-shm only, log kept
+   225 ms [try] open
+   302 ms [try] count 1
+   426 ms [try] open+count+insert ok

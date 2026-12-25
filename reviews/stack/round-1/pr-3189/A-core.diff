@@ -1,0 +1,1151 @@
+diff --git a/LiteDB/Client/Direct/DirectHostSettings.cs b/LiteDB/Client/Direct/DirectHostSettings.cs
+index eb3674101..f266f30c1 100644
+--- a/LiteDB/Client/Direct/DirectHostSettings.cs
++++ b/LiteDB/Client/Direct/DirectHostSettings.cs
+@@ -5,12 +5,15 @@ namespace LiteDB.Client.Direct
+ {
+     internal static class DirectHostSettings
+     {
+-        internal static void RequireCompatible(EngineSettings a, EngineSettings b, string collation)
++        /// <param name="legacyScan">The open engine reads a file whose indexes await migration. Only then does a
++        /// joining LegacyIndexScan mean anything: false refuses such a file.</param>
++        internal static void RequireCompatible(EngineSettings a, EngineSettings b, string collation, bool legacyScan)
+         {
+             // A joining facade opens no disk service of its own: refuse its mode here (D-03 opt-in, Shared mode 1).
+             b.EffectiveCheckpointSyncs();
++            if (legacyScan && b.ReadOnly && !b.LegacyIndexScan) throw LiteEngine.IndexMigrationRequired();
+             if (a.Password != b.Password || a.ReadOnly != b.ReadOnly || a.DurableCommits != b.DurableCommits || a.CheckpointSyncs != b.CheckpointSyncs ||
+-                a.CompactStorage != b.CompactStorage || a.LegacyIndexScan != b.LegacyIndexScan ||
++                a.CompactStorage != b.CompactStorage ||
+                 a.GetCacheSize() != b.GetCacheSize() || a.TransactionPageLimit != b.TransactionPageLimit ||
+                 a.InitialSize != b.InitialSize || a.IndexMigrationLimitSize != b.IndexMigrationLimitSize ||
+                 (b.Collation != null && b.Collation.ToString() != collation) || a.Upgrade != b.Upgrade || a.AutoRebuild != b.AutoRebuild ||
+diff --git a/LiteDB/Client/Direct/DirectProcessHost.cs b/LiteDB/Client/Direct/DirectProcessHost.cs
+index 304c1299e..6c23ddad8 100644
+--- a/LiteDB/Client/Direct/DirectProcessHost.cs
++++ b/LiteDB/Client/Direct/DirectProcessHost.cs
+@@ -128,7 +128,8 @@ namespace LiteDB.Client.Direct
+                                     throw new InvalidOperationException("The Direct host is performing maintenance. Retry when it finishes.");
+                                 }
+                                 host.Engine.ValidateHost();
+-                                DirectHostSettings.RequireCompatible(host.Settings, settings, host.Engine.Pragma(Pragmas.COLLATION).AsString);
++                                DirectHostSettings.RequireCompatible(host.Settings, settings, host.Engine.Pragma(Pragmas.COLLATION).AsString,
++                                    legacyScan: !host.Engine.IndexesOrdered);
+                                 host._references++;
+                                 return host;
+                             }
+diff --git a/LiteDB/Client/Shared/NativeAdmission.Replacement.cs b/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
+index 6d475ca6d..61cb616e7 100644
+--- a/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
++++ b/LiteDB/Client/Shared/NativeAdmission.Replacement.cs
+@@ -7,6 +7,35 @@ namespace LiteDB.Client.Shared
+     // A rebuild's replacement of the database file under its native admission.
+     internal sealed partial class NativeAdmission
+     {
++        // The first opener's descriptor holds the locks of this process until the last one closes, also after
++        // the first one did (Shared linger). Linux and macOS grant an exclusive lock only through a descriptor
++        // open for writing (EBADF), and Rebuild and the offline upgrades convert the admission to exclusive.
++        // So a writable connection never joins on a read-only one's descriptor. (Windows needs no write access,
++        // and a folder-keyed lock file is opened for writing where that is possible.)
++        private static bool NeedsWritableLock(Entry entry, DatabaseFileLock file) =>
++            !DatabaseFileIdentity.Windows && entry.Shared && entry.Folder == null && entry.File.ReadOnly && !file.ReadOnly;
++
++        /// <summary>
++        /// Under Gate: takes every shared lock of the entry on <paramref name="file"/> as well, another
++        /// descriptor of the same file, and then closes the entry's own. There is no moment without a lock.
++        /// A failure leaves the entry as it was, and <paramref name="file"/> to the caller.
++        /// </summary>
++        private static void MoveLocks(Entry entry, DatabaseFileLock file)
++        {
++            file.Admit(shared: true);
++            DatabasePathLock.Claim(file, entry.Path);
++            ClaimFamily(file, entry.OneFile);
++            var point = entry.CoordinationUsers > 0 ? DatabaseCoordinationLock.Claim(file, entry.Coordination) : 0;
++            var previous = entry.File;
++            entry.File = file;
++            if (entry.CoordinationUsers > 0)
++            {
++                entry.CoordinationPoint = point;
++                entry.CoordinationFile = file;
++            }
++            previous.Dispose();
++        }
++
+         // Called before the recovery marker permits any rename. The path mutex
+         // fences openers across the missing-name interval, and both inodes are locked.
+         internal static Replacement LockReplacement(EngineSettings settings, string candidate)
+diff --git a/LiteDB/Client/Shared/NativeAdmission.cs b/LiteDB/Client/Shared/NativeAdmission.cs
+index aa4bab9da..90a79deb8 100644
+--- a/LiteDB/Client/Shared/NativeAdmission.cs
++++ b/LiteDB/Client/Shared/NativeAdmission.cs
+@@ -137,6 +137,12 @@ namespace LiteDB.Client.Shared
+                             DatabaseFileIdentity.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+                             throw new LocalConflictException("Incompatible local Direct/Shared access or database alias.");
+                         if (entry.Faulted) throw new LocalConflictException("Native replacement failed. Close all local connections before reopening.");
++                        if (NeedsWritableLock(entry, file))
++                        {
++                            MoveLocks(entry, file);
++                            file = null;
++                        }
++                        // Last: its finalizer gives back a reference, also one that was never counted.
+                         var reference = new NativeAdmission(entry);
+                         entry.References++;
+                         return reference;
+diff --git a/LiteDB/Client/Shared/SharedEngine.Calls.cs b/LiteDB/Client/Shared/SharedEngine.Calls.cs
+index 1f205280b..c6c107bc8 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Calls.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Calls.cs
+@@ -71,25 +71,36 @@ namespace LiteDB
+         private T Call<T>(Func<T> call)
+         {
+             using var budget = new TransactionWaitBudget(SharedHandleTimeout);
+-            this.ThrowIfTeardownReentry();
+-            // Parked (Shared linger): no call reaches the connection, not even a read served from the participant's cache.
+-            if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
+-            if (Volatile.Read(ref _disposed) == 0) _admission?.EnsureValid();
+-            var depth = this.AdmittedDepth();
+-            var frame = this.OwnershipFrame(this.CallRetains);
+-            try
+-            {
+-                return call();
+-            }
+-            finally
++            var readers = default(ConversionTurns);
++            while (true)
+             {
+-                frame.Dispose();
+-                this.EndAdmissions(depth);
+-                if (depth == 0 && ReferenceEquals(Volatile.Read(ref _disposeAfterCall), Thread.CurrentThread))
++                this.ThrowIfTeardownReentry();
++                // Parked (Shared linger): no call reaches the connection, not even a read served from the participant's cache.
++                if (_parked) throw new ObjectDisposedException(nameof(SharedEngine));
++                if (Volatile.Read(ref _disposed) == 0) _admission?.EnsureValid();
++                var depth = this.AdmittedDepth();
++                var frame = this.OwnershipFrame(this.CallRetains);
++                try
++                {
++                    return call();
++                }
++                // Only an open that would convert a 5.x file and met an open reader is repeated. It ran before
++                // the operation, changed nothing, and has given back the mutex and the fence by now.
++                catch (LiteException error) when (IsReaderRefusal(error))
++                {
++                    if (!readers.Next()) throw;
++                }
++                finally
+                 {
+-                    Volatile.Write(ref _disposeAfterCall, null);
+-                    this.CompleteDeferredDispose();
++                    frame.Dispose();
++                    this.EndAdmissions(depth);
++                    if (depth == 0 && ReferenceEquals(Volatile.Read(ref _disposeAfterCall), Thread.CurrentThread))
++                    {
++                        Volatile.Write(ref _disposeAfterCall, null);
++                        this.CompleteDeferredDispose();
++                    }
+                 }
++                readers.Pause();
+             }
+         }
+ 
+diff --git a/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs b/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs
+index ee9b9f7bd..b4486d972 100644
+--- a/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs
++++ b/LiteDB/Client/Shared/SharedEngine.CoordinatedReads.cs
+@@ -351,8 +351,8 @@ namespace LiteDB
+             }
+             finally
+             {
+-                if (local != null) this.RemoveLocalReader(local);
+-                else if (checkpoint) this.CheckpointAfterLastReader();
++                if (local != null) this.RemoveLocalReader(local, snapshot.Engine);
++                else if (checkpoint) this.CheckpointAfterLastReader(snapshot.Engine);
+             }
+         }
+ 
+diff --git a/LiteDB/Client/Shared/SharedEngine.Coordination.cs b/LiteDB/Client/Shared/SharedEngine.Coordination.cs
+index f29f63feb..16d6b6239 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Coordination.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Coordination.cs
+@@ -21,6 +21,7 @@ namespace LiteDB
+             var recovering = false;
+             SharedMemoryReaderTable mapped = null;
+ #endif
++            this.BeginConversionWait(final);
+             try
+             {
+ #if NET8_0_OR_GREATER
+@@ -56,10 +57,11 @@ namespace LiteDB
+                 _engine = opened;
+                 this.ObserveHandleTimeout(opened.HandleTimeout);
+             }
+-            catch
++            catch (Exception error)
+             {
+                 // Opening is not complete until publication succeeds. Keep failed
+                 // engines out of connection state and preserve the original error.
++                this.EndConversionWait(error, final);
+ #if NET8_0_OR_GREATER
+                 try { if (writableMapped && _mappedWriterHeld) mapped?.Stopped(_settings.SharedWriterTenure); }
+                 catch (Exception) { /* Unavailable authority already refuses readers. */ }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Handles.cs b/LiteDB/Client/Shared/SharedEngine.Handles.cs
+index 7a817cf29..7bde95360 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Handles.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Handles.cs
+@@ -78,6 +78,7 @@ namespace LiteDB
+         {
+             var settings = _settings.Clone();
+             var weak = new WeakReference(this, true);
++            settings.ConversionWait = _conversionWait;
+             settings.AutoRebuildAllowed = () => (weak.Target as SharedEngine)?._readers.OldestVersion().HasValue == false;
+             if (_settings.ReadTransform != null)
+             {
+diff --git a/LiteDB/Client/Shared/SharedEngine.Linger.cs b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+index 5a31cf246..244bf7d82 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Linger.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Linger.cs
+@@ -12,7 +12,12 @@ namespace LiteDB
+         {
+ #if NET8_0_OR_GREATER
+             if (this.CanScope && _settings.SharedOneFile && _settings.SharedLinger > 0)
+-                return (_readers as SharedMemoryReaders)?.Table.ProtectedSnapshot.Take(abandoned);
++            {
++                var snapshot = (_readers as SharedMemoryReaders)?.Table.ProtectedSnapshot.Take(abandoned);
++                // A connection that may scan an unmigrated file parked it. One that refuses such a file opens its own, which throws.
++                if (snapshot == null || snapshot.IndexesOrdered || !_settings.ReadOnly || _settings.LegacyIndexScan) return snapshot;
++                snapshot.Dispose();
++            }
+ #endif
+             return null;
+         }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Query.cs b/LiteDB/Client/Shared/SharedEngine.Query.cs
+index 9d6907c6e..9e4c7129b 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Query.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Query.cs
+@@ -138,6 +138,8 @@ namespace LiteDB
+                     return this.QueryUnderMutex(collection, query, use);
+                 }
+                 var settings = _settings.Clone();
++                // The snapshot is read-only, but the connection's own answer to a legacy file stands.
++                settings.LegacyIndexScan = _settings.LegacyIndexScan;
+                 settings.ReadOnly = true;
+                 settings.Upgrade = false;
+                 settings.AutoRebuild = false;
+@@ -154,7 +156,7 @@ namespace LiteDB
+                     finally
+                     {
+                         try { ownedLease.Dispose(); }
+-                        finally { this.RemoveLocalReader(owner); }
++                        finally { this.RemoveLocalReader(owner, ownedSnapshot); }
+                     }
+                 }, ownsResources: true, leaseFiles: (_readers as SharedReaderRegistry)?.LeaseFiles);
+                 // The escaping result now owns disposal; a lease finalizer must
+@@ -313,7 +315,7 @@ namespace LiteDB
+                     finally
+                     {
+                         try { ownedLease.Dispose(); }
+-                        finally { this.RemoveLocalReader(owner); }
++                        finally { this.RemoveLocalReader(owner, ownedSnapshot); }
+                     }
+                 }, ownsResources: true, leaseFiles: (_readers as SharedReaderRegistry)?.LeaseFiles);
+                 // The escaping result now owns disposal; a lease finalizer must
+diff --git a/LiteDB/Client/Shared/SharedEngine.Readers.cs b/LiteDB/Client/Shared/SharedEngine.Readers.cs
+index 1371c0a77..bac028a99 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Readers.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Readers.cs
+@@ -47,7 +47,7 @@ namespace LiteDB
+             return thread;
+         }
+ 
+-        private void RemoveLocalReader(Thread owner)
++        private void RemoveLocalReader(Thread owner, Engine.LiteEngine snapshot)
+         {
+             lock (_localReaders)
+             {
+@@ -68,7 +68,7 @@ namespace LiteDB
+                 pin.WaitReleased();
+                 this.NoteReaderCleanup("pin-released");
+             }
+-            this.CheckpointAfterLastReader();
++            this.CheckpointAfterLastReader(snapshot);
+         }
+ 
+         private bool HasLocalReaders(Thread thread)
+@@ -296,10 +296,20 @@ namespace LiteDB
+         /// engine here so the data file alone is again the whole database, as it
+         /// was after the pre-v13 reader closed its engine. Best effort: it never
+         /// waits for another owner of the mutex, whose own close checkpoints.
++        /// Beside a <paramref name="snapshot"/> of a log of 5.x there were no such writes: the first one
++        /// converts the file, which waits for the reader. Closing an engine here would do the same, for a
++        /// caller that only read, and its refusal would reach that caller after the last row. Only a torn log
++        /// has no page to wait for: what a writer adds beside its reader stays in the log until the final
++        /// close, or the next automatic checkpoint.
+         /// </summary>
+-        private void CheckpointAfterLastReader()
++        private void CheckpointAfterLastReader(Engine.LiteEngine snapshot)
+         {
+-            if (_settings.ReadOnly || !LogHasContent(_settings.Filename))
++            if (snapshot.ReadsLegacyLog)
++            {
++                this.NoteReaderCleanup("legacy-log");
++                return;
++            }
++            if (_settings.ReadOnly || !this.LogHasContent())
+             {
+                 this.NoteReaderCleanup(_settings.ReadOnly ? "read-only" : "no-log-content");
+                 return;
+@@ -336,7 +346,7 @@ namespace LiteDB
+                     return;
+                 }
+                 using (this.OwnershipFrame(this.CallRetains)) this.CloseFinally();
+-                this.NoteReaderCleanup(LogHasContent(_settings.Filename) ? "closed-log-left" : "truncated");
++                this.NoteReaderCleanup(this.LogHasContent() ? "closed-log-left" : "truncated");
+             }
+             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+             {
+@@ -368,7 +378,7 @@ namespace LiteDB
+             // exclusive DMS. A facade's cleanup must not reopen and bless a core
+             // whose holder just failed its close and left an uncertain fence.
+             if (_settings.SharedOneFile) return;
+-            if (_settings.ReadOnly || !LogHasContent(_settings.Filename)) return;
++            if (_settings.ReadOnly || !this.LogHasContent()) return;
+             if (!this.TryEnterForDispose(out var abandoned)) return;
+             try
+             {
+@@ -394,7 +404,9 @@ namespace LiteDB
+             while (true)
+             {
+                 if (this.TryEnterForCleanup(out abandoned)) return true;
+-                if (waited.Elapsed >= DisposeCheckpointWait || !LogHasContent(_settings.Filename)) return false;
++                // An open BeginTrans of this thread cannot end while it waits; that connection's close checkpoints.
++                if (SharedTransactionOwnership.IsHeldByOther(_mutexName, this, Thread.CurrentThread)) return false;
++                if (waited.Elapsed >= DisposeCheckpointWait || !this.LogHasContent()) return false;
+                 Thread.Sleep(10);
+             }
+         }
+@@ -425,11 +437,12 @@ namespace LiteDB
+             this.NoteFinalCloseErrors(errors);
+         }
+ 
+-        private static bool LogHasContent(string filename)
++        private bool LogHasContent()
+         {
+             SharedCoordinationDiagnostics.Operation();
+-            var log = new FileInfo(FileHelper.GetLogFile(filename));
+-            return log.Exists && log.Length > 0;
++            try { return !_settings.SharedLogIsEmpty(); }
++            // Not a log of this database, or not readable now: the open that needs it says why.
++            catch (Exception ex) when (ex is LiteException || ex is IOException || ex is UnauthorizedAccessException) { return true; }
+         }
+     }
+ }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Transactions.cs b/LiteDB/Client/Shared/SharedEngine.Transactions.cs
+index d7f36227d..0628ebc82 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Transactions.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Transactions.cs
+@@ -204,12 +204,15 @@ namespace LiteDB
+             if (_localTransactions?.IsHeldByOther(this, Thread.CurrentThread) == true)
+             {
+                 if (writing) throw LiteException.SameThreadTransaction();
+-                throw new InvalidOperationException(
+-                    "Another connection (mapped Shared facade) owns the writable transaction on this thread. " +
+-                    "Complete it before using this facade on the same thread.");
++                throw ForeignLocalTransaction();
+             }
+         }
+ 
++        private static InvalidOperationException ForeignLocalTransaction() =>
++            new InvalidOperationException(
++                "Another connection (Shared facade) owns the writable transaction on this thread. " +
++                "Complete it before using this facade on the same thread.");
++
+         /// <summary>
+         /// The terminal transaction transition. The caller owns native main (or
+         /// its pin), so no successor can observe half-detached facade state. Capture
+diff --git a/LiteDB/Client/Shared/SharedEngine.Waiters.cs b/LiteDB/Client/Shared/SharedEngine.Waiters.cs
+index 0fa62059b..a61929f99 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Waiters.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Waiters.cs
+@@ -1,4 +1,5 @@
+ using System.Threading;
++using LiteDB.Client.Shared;
+ 
+ namespace LiteDB
+ {
+@@ -23,6 +24,9 @@ namespace LiteDB
+             // Refuse before waiting at the gate too: another thread of this connection can
+             // hold it only while it waits for the same native mutex.
+             this.ThrowIfCallerRetainsOwnership();
++            // So can another connection's BeginTrans on this thread, which only this thread can complete.
++            if (SharedTransactionOwnership.IsHeldByOther(_mutexName, this, Thread.CurrentThread))
++                throw ForeignLocalTransaction();
+ #if NET8_0_OR_GREATER
+             long request = 0;
+             if (writing)
+@@ -85,6 +89,34 @@ namespace LiteDB
+         }
+ #endif
+ 
++        // What the open of the engine is told about its wait for readers of a 5.x log, and answers.
++        // One at a time: every open owns the mutex.
++        private readonly Engine.ConversionWait _conversionWait = new Engine.ConversionWait();
++
++        // The refusal of this thread's last open because of such a reader. Compared by reference, once: the
++        // same error out of a nested call must not repeat the outer operation, which has already begun.
++        [System.ThreadStatic] private static System.Exception _readerRefusal;
++
++        /// <summary>A final close takes only what is free: this connection has nothing of its own to lose.</summary>
++        private void BeginConversionWait(bool final) => _conversionWait.Begin(final ? 0 : Engine.ConversionTurns.Take());
++
++        private void EndConversionWait(System.Exception error, bool final)
++        {
++            _readerRefusal = !final && _conversionWait.ReaderOpen && !_conversionWait.Exhausted ? error : null;
++#if NET8_0_OR_GREATER
++            // Opened again, it is still one operation: a one-shot connection creates no coordination
++            // files, whose syncs could take longer than the whole wait.
++            if (_readerRefusal != null && _coordination == null) _coordinationDemand--;
++#endif
++        }
++
++        private static bool IsReaderRefusal(System.Exception error)
++        {
++            if (!ReferenceEquals(error, _readerRefusal)) return false;
++            _readerRefusal = null;
++            return true;
++        }
++
+         private bool HasMutexWaiters() => Volatile.Read(ref _mutexWaiters) > 0;
+ 
+         private void AddMutexWaiter()
+diff --git a/LiteDB/Client/Shared/SharedMemoryMaintenance.cs b/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
+index 8f2e9ff60..5f8c671b7 100644
+--- a/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
++++ b/LiteDB/Client/Shared/SharedMemoryMaintenance.cs
+@@ -96,7 +96,9 @@ namespace LiteDB.Client.Shared
+                         Stage("rekeyed");
+                     }
+                     _table.Settings.Password = _settings.Password;
+-                    _table.Settings.Collation = _settings.Collation;
++                    // Null: this connection never asked for one and no rebuild has set one. The table keeps
++                    // what it read from the file, which every later opener is compared with.
++                    if (_settings.Collation != null) _table.Settings.Collation = _settings.Collation;
+                     _table.Settings.CompactStorage = _settings.CompactStorage;
+                     if (_structural) _table.StructuralEnd(-1);
+                     Stage("published");
+diff --git a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+index 65e449b75..e1aeb3e85 100644
+--- a/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
++++ b/LiteDB/Client/Shared/SharedMemoryReaderTable.cs
+@@ -68,6 +68,7 @@ namespace LiteDB.Client.Shared
+         }
+         internal IDisposable Maintain(EngineSettings settings) => new SharedMemoryMaintenance(this, settings);
+         public IDisposable TryEnterTruncate() => SharedMemoryTruncate.TryEnter(Authority, Settings.Filename);
++        public int[] LocalReaders() { lock (_gate) return _versions.Keys.ToArray(); }
+         public bool TruncateWithPeers => Settings.SharedTruncateWithPeers;
+         public IDisposable TryEnterReset() => SharedMemoryTruncate.TryEnterReset(Authority, Settings.Filename);
+         private readonly SharedWalReport _walReport = new SharedWalReport();
+diff --git a/LiteDB/Client/Shared/SharedParticipantRegistry.cs b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+index 965111ebf..107d2e0ef 100644
+--- a/LiteDB/Client/Shared/SharedParticipantRegistry.cs
++++ b/LiteDB/Client/Shared/SharedParticipantRegistry.cs
+@@ -325,7 +325,8 @@ namespace LiteDB.Client.Shared
+                 // A sort-spill TempStream belongs to each facade's own core (CreateEngine uses the facade's
+                 // settings), as on the lease-file path. Direct's same-stream rule guards one shared engine.
+                 opening.TempStream = captured.TempStream;
+-                DirectHostSettings.RequireCompatible(captured, opening, captured.Collation.ToString());
++                // LegacyIndexScan is not compared: it acts in each facade's own core, which refuses an unmigrated file itself.
++                DirectHostSettings.RequireCompatible(captured, opening, captured.Collation.ToString(), legacyScan: false);
+                 if (captured.SharedLingerMilliseconds != requested.SharedLingerMilliseconds)
+                     throw new InvalidOperationException("Shared linger settings differ.");
+                 if (captured.SharedMutexNameStrategy != requested.SharedMutexNameStrategy ||
+diff --git a/LiteDB/Client/Shared/SharedTransactionOwnership.cs b/LiteDB/Client/Shared/SharedTransactionOwnership.cs
+index aecfa8a6e..58cac5b14 100644
+--- a/LiteDB/Client/Shared/SharedTransactionOwnership.cs
++++ b/LiteDB/Client/Shared/SharedTransactionOwnership.cs
+@@ -7,7 +7,7 @@ namespace LiteDB.Client.Shared
+     /// <summary>
+     /// Process-local visibility for legacy, thread-bound Shared transactions. The
+     /// native mutex still orders storage access; this registry only prevents a
+-    /// same-thread peer write from waiting on an owner that only that thread can
++    /// same-thread peer from waiting on an owner that only that thread can
+     /// complete.
+     /// </summary>
+     internal static class SharedTransactionOwnership
+@@ -65,13 +65,18 @@ namespace LiteDB.Client.Shared
+         }
+ 
+         internal static void EnsureWriteAllowed(string ns, object facade, Thread thread)
++        {
++            if (IsHeldByOther(ns, facade, thread)) throw LiteDB.LiteException.SameThreadTransaction();
++        }
++
++        /// <summary>Whether another facade's transaction on <paramref name="thread"/> owns the database.</summary>
++        internal static bool IsHeldByOther(string ns, object facade, Thread thread)
+         {
+             lock (Gate)
+             {
+                 RemoveDeadOwnerLocked(ns);
+-                if (Entries.TryGetValue(ns, out var entry) && !ReferenceEquals(entry.Facade, facade) &&
+-                    ReferenceEquals(entry.Thread, thread))
+-                    throw LiteDB.LiteException.SameThreadTransaction();
++                return Entries.TryGetValue(ns, out var entry) && !ReferenceEquals(entry.Facade, facade) &&
++                    ReferenceEquals(entry.Thread, thread);
+             }
+         }
+ 
+diff --git a/LiteDB/Client/Structures/ConnectionString.cs b/LiteDB/Client/Structures/ConnectionString.cs
+index 72a17dc96..75f007917 100644
+--- a/LiteDB/Client/Structures/ConnectionString.cs
++++ b/LiteDB/Client/Structures/ConnectionString.cs
+@@ -82,13 +82,22 @@ namespace LiteDB
+         /// <summary>
+         /// "legacy index scan": With ReadOnly, open a file whose indexes still need the v11
+         /// ordering migration without migrating it; queries then use full scans instead of
+-        /// those indexes. Ignored by writable opens, which always migrate (default: false).
++        /// those indexes. Ignored by writable opens, which always migrate. An explicit false
++        /// makes a read-only open refuse such a file (default: the value of ReadOnly).
+         /// </summary>
+-        public bool LegacyIndexScan { get; set; } = false;
++        public bool LegacyIndexScan
++        {
++            get => this.LegacyIndexScanOverride ?? this.ReadOnly;
++            set => this.LegacyIndexScanOverride = value;
++        }
++
++        /// <summary>Null until <see cref="LegacyIndexScan"/> is set or parsed.</summary>
++        internal bool? LegacyIndexScanOverride { get; set; }
+ 
+         /// <summary>
+         /// "cache size": Soft page-cache target in bytes. Supports KB, MB,
+         /// and GB suffixes. Zero selects the profile's storage-specific default.
++        /// A connection-string value below 1 MB without a unit is a LiteDB 4 page count, and is ignored.
+         /// </summary>
+         public long CacheSize { get; set; } = 0;
+ 
+@@ -223,7 +232,7 @@ namespace LiteDB
+             if (_values.ContainsKey("index migration limit size"))
+                 this.IndexMigrationLimitSize = _values.GetFileSize("index migration limit size", 0);
+             this.ReadOnly = _values.GetValue("readonly", this.ReadOnly);
+-            this.LegacyIndexScan = _values.GetValue("legacy index scan", this.LegacyIndexScan);
++            if (_values.ContainsKey("legacy index scan")) this.LegacyIndexScan = _values.GetValue("legacy index scan", false);
+ 
+             this.Collation = _values.ContainsKey("collation") ? new Collation(_values.GetValue<string>("collation")) : this.Collation;
+ 
+@@ -340,7 +349,9 @@ namespace LiteDB
+ 
+             if (value > 0 && value < 1024L * 1024 && unit.Length == 0 && match.Groups[3].Length == 0)
+             {
+-                throw new LiteException(0, "`cache size` values below 1 MB must include a size unit (for example, `512KB`)");
++                // A page count from a LiteDB 4 connection string (`cache size=5000`), which 5.x ignored
++                // like the other v4 options. As bytes it could only be a mistake: keep the default.
++                return 0;
+             }
+ 
+             return value;
+@@ -362,7 +373,7 @@ namespace LiteDB
+                 TransactionPageLimit = this.TransactionPageLimit,
+                 ReadOnly = this.ReadOnly,
+                 CompactStorage = this.CompactStorage,
+-                LegacyIndexScan = this.LegacyIndexScan,
++                LegacyIndexScanOverride = this.LegacyIndexScanOverride,
+                 Collation = this.Collation,
+                 Upgrade = this.Upgrade,
+                 AutoRebuild = this.AutoRebuild,
+diff --git a/LiteDB/Client/Structures/ConnectionStringRendering.cs b/LiteDB/Client/Structures/ConnectionStringRendering.cs
+index 7777fe584..ed6d201cf 100644
+--- a/LiteDB/Client/Structures/ConnectionStringRendering.cs
++++ b/LiteDB/Client/Structures/ConnectionStringRendering.cs
+@@ -58,9 +58,9 @@ namespace LiteDB
+                     .Append(';');
+             }
+ 
+-            if (connection.LegacyIndexScan)
++            if (connection.LegacyIndexScanOverride is bool legacyIndexScan)
+             {
+-                bld.Append("legacy index scan=true;");
++                bld.Append(legacyIndexScan ? "legacy index scan=true;" : "legacy index scan=false;");
+             }
+ 
+             if (connection.Collation != null)
+@@ -132,7 +132,8 @@ namespace LiteDB
+             {
+                 bld.Append("Cache Size=")
+                     .AppendFormat(CultureInfo.InvariantCulture, "{0:D}", connection.CacheSize)
+-                    .Append(';');
++                    // Without a unit, a value below 1 MB is parsed as a v4 page count and ignored.
++                    .Append(connection.CacheSize < 1024L * 1024 ? "B;" : ";");
+             }
+ 
+             if (explicitTransactionPages)
+diff --git a/LiteDB/Engine/Disk/DiskService.cs b/LiteDB/Engine/Disk/DiskService.cs
+index 5f00aa7ab..5ed7e76ba 100644
+--- a/LiteDB/Engine/Disk/DiskService.cs
++++ b/LiteDB/Engine/Disk/DiskService.cs
+@@ -22,6 +22,9 @@ namespace LiteDB.Engine
+         private readonly Action<int> _durableCommitPublication;
+         internal bool CompactStorage { get; }
+ 
++        /// <summary>The connection asked for read-only access; its files are open for reading only.</summary>
++        internal bool IsReadOnly => _readOnly;
++
+         private IStreamFactory _dataFactory;
+         private readonly IStreamFactory _logFactory;
+ 
+diff --git a/LiteDB/Engine/Engine/DirectHost.cs b/LiteDB/Engine/Engine/DirectHost.cs
+index 18a02abfc..be96b7f43 100644
+--- a/LiteDB/Engine/Engine/DirectHost.cs
++++ b/LiteDB/Engine/Engine/DirectHost.cs
+@@ -6,6 +6,7 @@ namespace LiteDB.Engine
+     {
+         internal void ValidateHost() => _state.Validate();
+         internal void StopHost(Exception error) => _state.Stop(error);
++        internal bool IndexesOrdered => _header.Pragmas.IndexesOrdered;
+ 
+         private void CopyHostServices()
+         {
+diff --git a/LiteDB/Engine/Engine/IndexMigration.cs b/LiteDB/Engine/Engine/IndexMigration.cs
+index 729bac576..6dc95839c 100644
+--- a/LiteDB/Engine/Engine/IndexMigration.cs
++++ b/LiteDB/Engine/Engine/IndexMigration.cs
+@@ -9,43 +9,27 @@ namespace LiteDB.Engine
+ {
+     public partial class LiteEngine
+     {
+-        private void MigrateIndexOrdering()
++        /// <summary>
++        /// Validate everything a migration depends on and empty the WAL of a legacy file, before
++        /// anything persistent changes. In two-file Shared a cached snapshot starts reads without the
++        /// main mutex. The structural fence sends them back to it, so the readers of the WAL can only
++        /// become fewer from here until it is empty: a read that starts during the validation cannot
++        /// refuse the conversion, and short reads that follow each other without a gap cannot keep the
++        /// file busy. A mapped table admits no such read before the open that converts has completed.
++        /// A Shared call gives this open only a part of its wait and opens again after a pause without
++        /// any lock (<see cref="ConversionWait"/>). Nothing found here outlives the open.
++        /// </summary>
++        private void PrepareMigration(bool sole)
+         {
+-            if (_header.Pragmas.IndexOrderVersion == EnginePragmas.INDEX_ORDER_VERSION)
+-            {
+-                this.ValidateLegacyCollation();
+-                return;
+-            }
+-
+-            if (_settings.ReadOnlyStorage && !_settings.ReadOnly) throw new ReadOnlyOpenRequiredException();
+-            if (_settings.ReadOnly)
+-            {
+-                // The stale ordering stays visible through EnginePragmas.IndexesOrdered;
+-                // queries then use full scans instead of seeking these indexes.
+-                if (_settings.LegacyIndexScan) return;
+-                Reachability.Sometimes("refusal:readonly-open-needs-index-migration");
+-                throw new LiteException(0, "Database index ordering/collation requires migration. " +
+-                    "Open the database writable once to automatically rebuild its indexes, or add " +
+-                    "`legacy index scan=true` (LegacyIndexScan) to this read-only connection to query " +
+-                    "it with full scans instead of its indexes.");
+-            }
+-
+-            // Hold sole DMS across the complete legacy-WAL conversion, including
+-            // an initially empty WAL. A successful drain alone cannot protect the
+-            // subsequent Clear/EnableChecksums from a newly attaching process.
+-            using var conversion = !_disk.ChecksumsEnabled && _settings.CoordinationSignals is IWriteAdmissionSignals mapped
+-                ? mapped.TryEnterTruncate() : null;
+-            if (!_disk.ChecksumsEnabled && _settings.CoordinationSignals is IWriteAdmissionSignals && conversion == null)
+-                throw ConversionBlocked();
+-            // The lease proves this is the only participant: no other process is attached or can
+-            // attach until it ends, and this (bootstrap) core has no published registry, so none
+-            // that could be inspected. Its reader set is empty, not unknown.
+-            var sole = conversion != null;
++            var signals = _settings.CoordinationSignals;
++            using var fence = new StructuralScope(_disk.ChecksumsEnabled || signals is IWriteAdmissionSignals ? null : signals);
+ 
+             // A drain that cannot run refuses the conversion below, after every document and unique
+             // key was validated; in shared mode each operation retries while a lease lasts. Refuse
+-            // before validating when it is already known that the drain cannot run.
+-            if (!_disk.ChecksumsEnabled && _walIndex.DrainBlocked(sole)) throw ConversionBlocked();
++            // before validating when it is already known that the drain cannot run. Short reads
++            // get a bounded time to finish.
++            var wait = _settings.ConversionWait;
++            if (!_disk.ChecksumsEnabled && _walIndex.DrainBlocked(sole, wait)) throw ReaderOpen();
+ 
+             // Traverse links, never seek using the new comparer in an old skip list.
+             // Inspect all structures and unique keys before any persistent mutation.
+@@ -111,7 +95,46 @@ namespace LiteDB.Engine
+             // A lease-aware checkpoint skips or limits its work while other connections may
+             // read the WAL; discarding what it left would lose committed transactions. A
+             // refused conversion changes neither file; a drain trims partial pages first.
+-            if (!_disk.ChecksumsEnabled && !_walIndex.TryDrain(sole)) throw ConversionBlocked();
++            if (!_disk.ChecksumsEnabled && !_walIndex.TryDrain(sole)) throw ReaderOpen();
++
++            LiteException ReaderOpen()
++            {
++                if (wait != null) wait.ReaderOpen = true;
++                return ConversionBlocked();
++            }
++        }
++
++        private void MigrateIndexOrdering()
++        {
++            if (_header.Pragmas.IndexOrderVersion == EnginePragmas.INDEX_ORDER_VERSION)
++            {
++                this.ValidateLegacyCollation();
++                return;
++            }
++
++            if (_settings.ReadOnlyStorage && !_settings.ReadOnly) throw new ReadOnlyOpenRequiredException();
++            if (_settings.ReadOnly)
++            {
++                // The stale ordering stays visible through EnginePragmas.IndexesOrdered;
++                // queries then use full scans instead of seeking these indexes.
++                if (_settings.LegacyIndexScan) return;
++                Reachability.Sometimes("refusal:readonly-open-needs-index-migration");
++                throw IndexMigrationRequired();
++            }
++
++            // Hold sole DMS across the complete legacy-WAL conversion, including
++            // an initially empty WAL. A successful drain alone cannot protect the
++            // subsequent Clear/EnableChecksums from a newly attaching process.
++            using var conversion = !_disk.ChecksumsEnabled && _settings.CoordinationSignals is IWriteAdmissionSignals mapped
++                ? mapped.TryEnterTruncate() : null;
++            if (!_disk.ChecksumsEnabled && _settings.CoordinationSignals is IWriteAdmissionSignals && conversion == null)
++                throw ConversionBlocked();
++            // The lease proves this is the only process: no other one is attached or can attach
++            // until it ends. This (bootstrap) core has no published registry, so the drain asks
++            // for the readers of this process instead; one that stays open refuses the conversion.
++            var sole = conversion != null;
++
++            this.PrepareMigration(sole);
+             _disk.TrimTrailingPages();
+             if (!_disk.ChecksumsEnabled)
+             {
+@@ -211,10 +234,19 @@ namespace LiteDB.Engine
+             snapshot.CollectionPage.IsDirty = true;
+         }
+ 
++        internal static LiteException IndexMigrationRequired() => new LiteException(0,
++            "Database index ordering/collation requires migration. " +
++            "Open the database writable once to automatically rebuild its indexes, or set " +
++            "`legacy index scan=true` (LegacyIndexScan), the default, on this read-only connection " +
++            "to query it with full scans instead of its indexes.");
++
+         private static LiteException ConversionBlocked() => new LiteException(LiteException.LOCK_TIMEOUT,
+-            "Cannot convert this legacy database while another connection may still read its log " +
+-            "file (a shared reader holds a snapshot, another mapped process is attached, or the reader registry cannot be inspected). " +
+-            "Close the other connections, or make the registry readable, and open it again.");
++            "Cannot convert this legacy database while another connection may still read its log file. " +
++            "LiteDB 5.x wrote it last, and the first writable open converts it, which needs the file alone. " +
++            "Another process has it open in Shared mode (a read-only connection counts), a query result or snapshot of this " +
++            "process is still open, or the reader registry cannot be inspected. Dispose the open results of this process. " +
++            "Close the other connections in every process, or make the registry readable, and open it writable again. " +
++            "Read-only connections can be opened again after that.");
+ 
+         private void ValidateVectorMigration(Snapshot snapshot, IndexService indexer, CollectionIndex index, IndexMigrationCapacity capacity)
+         {
+diff --git a/LiteDB/Engine/Engine/Transaction.cs b/LiteDB/Engine/Engine/Transaction.cs
+index 5e24e0828..d7518e094 100644
+--- a/LiteDB/Engine/Engine/Transaction.cs
++++ b/LiteDB/Engine/Engine/Transaction.cs
+@@ -21,11 +21,8 @@ namespace LiteDB.Engine
+             this.RefuseHandleMaintenance();
+             _state.Validate();
+ 
+-            // Storage opened read-only because it cannot be written accepts explicit transactions,
+-            // as released versions did; writes are still rejected.
+-            if (_settings.ReadOnly && !_settings.ReadOnlyStorage)
+-                throw new IOException("Cannot start a transaction in a read-only database.");
+-
++            // A read-only engine accepts explicit transactions, as 5.0.21 did, so that code which
++            // reads in one works on it. Every write is still rejected, when it is made.
+             var transacion = _monitor.GetTransaction(true, false, out var isNew);
+ 
+             if (transacion.OpenCursorCount > 0) throw new LiteException(0, "This thread contains an open cursors/query. Close cursors before Begin()");
+diff --git a/LiteDB/Engine/EngineSettings.Fingerprint.cs b/LiteDB/Engine/EngineSettings.Fingerprint.cs
+index cea7ba7db..e4f87d48e 100644
+--- a/LiteDB/Engine/EngineSettings.Fingerprint.cs
++++ b/LiteDB/Engine/EngineSettings.Fingerprint.cs
+@@ -24,7 +24,8 @@ namespace LiteDB.Engine
+                 this.SharedReaderVersions != null || this.AutoRebuildAllowed != null || this.SharedMaintenance != null ||
+                 this.CheckpointBackoff != null || this.SharedReaderFiles != null || this.SharedDurability != null ||
+                 this.SharedFileHandles != null || this.CoordinationSignals != null || this.DurableCommitPublication != null ||
+-                this.TransactionOwner != null || this.OpenValidated != null || this.SharedAdmission != null) return null;
++                this.TransactionOwner != null || this.OpenValidated != null || this.SharedAdmission != null ||
++                this.ConversionWait != null) return null;
+ #if DEBUG || TESTING
+             if (this.CheckpointStage != null || this.CheckpointOutcome != null || this.BeforeLogValidationOpen != null) return null;
+ #endif
+@@ -128,7 +129,7 @@ namespace LiteDB.Engine
+             nameof(ReadTransform), nameof(DataStream), nameof(LogStream), nameof(TempStream), nameof(SharedReaderVersions),
+             nameof(AutoRebuildAllowed), nameof(SharedMaintenance), nameof(CheckpointBackoff), nameof(SharedReaderFiles),
+             nameof(SharedDurability), nameof(SharedFileHandles), nameof(CoordinationSignals), nameof(DurableCommitPublication),
+-            nameof(TransactionOwner), nameof(OpenValidated), nameof(SharedAdmission),
++            nameof(TransactionOwner), nameof(OpenValidated), nameof(SharedAdmission), nameof(ConversionWait),
+ #if DEBUG || TESTING
+             nameof(CheckpointStage), nameof(CheckpointOutcome), nameof(BeforeLogValidationOpen),
+ #endif
+@@ -137,6 +138,8 @@ namespace LiteDB.Engine
+         /// <summary>Properties that only expose another compared property.</summary>
+         internal static readonly string[] FingerprintDerived =
+         {
++            // What LegacyIndexScan was set to; the compared property is the effective value.
++            nameof(LegacyIndexScanOverride),
+             // The same field as SharedLinger.
+             nameof(SharedLingerMilliseconds),
+             // The requested admission mode acts only through NativeAdmissionOff: on native storage the opt-in
+diff --git a/LiteDB/Engine/EngineSettings.cs b/LiteDB/Engine/EngineSettings.cs
+index 2e7a94bd1..331531619 100644
+--- a/LiteDB/Engine/EngineSettings.cs
++++ b/LiteDB/Engine/EngineSettings.cs
+@@ -43,6 +43,8 @@ namespace LiteDB.Engine
+         // Consulted only when AutoRebuild is about to rebuild an invalid-state file, while
+         // the caller holds the database exclusively; null allows the rebuild.
+         internal Func<bool> AutoRebuildAllowed { get; set; }
++        // Shared mode: this open's part of the wait for readers of a 5.x log, and why it was refused.
++        internal ConversionWait ConversionWait { get; set; }
+         // Mapped replacements hold sole-participant authority through installation and rekey.
+         internal Func<IDisposable> SharedMaintenance { get; set; }
+         // Shared mode: outlives each short-lived engine; rations close checkpoints too.
+@@ -230,8 +232,17 @@ namespace LiteDB.Engine
+         /// With <see cref="ReadOnly"/>, open a file whose indexes still need the v11 ordering
+         /// migration without changing it. Queries ignore those indexes and use full scans,
+         /// so results stay correct but lookups become linear. Writable opens always migrate.
++        /// Defaults to <see cref="ReadOnly"/>, so a 5.0.21 file opens read-only as before; an explicit
++        /// false refuses such a file instead.
+         /// </summary>
+-        public bool LegacyIndexScan { get; set; } = false;
++        public bool LegacyIndexScan
++        {
++            get => this.LegacyIndexScanOverride ?? this.ReadOnly;
++            set => this.LegacyIndexScanOverride = value;
++        }
++
++        /// <summary>Null until <see cref="LegacyIndexScan"/> is set; it then follows <see cref="ReadOnly"/>.</summary>
++        internal bool? LegacyIndexScanOverride { get; set; }
+ 
+         /// <summary>
+         /// After a Close with exception do a database rebuild on next open
+@@ -404,7 +415,7 @@ namespace LiteDB.Engine
+         /// Create new IStreamFactory for logfile
+         /// </summary>
+         /// <summary>
+-        /// The one definition of an empty WAL file for one-file Shared: its logical length is 0.
++        /// The one definition of an empty WAL file for Shared mode: its logical length is 0.
+         /// The file is absent, zero bytes long, or encrypted and no longer than its preamble
+         /// (an emptied encrypted log keeps that page). Reads the directory entry only, except
+         /// for a short encrypted file.
+diff --git a/LiteDB/Engine/LiteEngine.cs b/LiteDB/Engine/LiteEngine.cs
+index 5d4e3d8aa..4f2631a2d 100644
+--- a/LiteDB/Engine/LiteEngine.cs
++++ b/LiteDB/Engine/LiteEngine.cs
+@@ -240,6 +240,8 @@ namespace LiteDB.Engine
+                 _walIndex = new WalIndexService(_disk, _locker, _settings.SharedReaderVersions, () => _header,
+                     _settings.CheckpointBackoff, _settings.CoordinationSignals);
+ 
++                this.ReadsLegacyLog = !_disk.ChecksumsEnabled && !_settings.SharedLogIsEmpty();
++
+                 // if exists log file, restore wal index references (can update full _header instance)
+                 if (_disk.GetFileLength(FileOrigin.Log) > 0 || _disk.ChecksumsEnabled)
+                 {
+@@ -285,6 +287,9 @@ namespace LiteDB.Engine
+         /// <summary>The opened header marks the data file invalid (a rebuild is due).</summary>
+         internal bool InvalidDatafileState { get; private set; }
+ 
++        /// <summary>Opened on a file with a log that 5.x wrote: it stays so while this read-only engine has a reader.</summary>
++        internal bool ReadsLegacyLog { get; private set; }
++
+         internal bool HasActiveTransaction => _monitor != null && _monitor.HasActiveTransaction(_monitor.Owner);
+ 
+         // repairOptOut: an ordinary close that ends a Shared mapped writer tenure. A publication
+diff --git a/LiteDB/Engine/Query/QueryExecutor.cs b/LiteDB/Engine/Query/QueryExecutor.cs
+index 7ce1a1083..a03015cdc 100644
+--- a/LiteDB/Engine/Query/QueryExecutor.cs
++++ b/LiteDB/Engine/Query/QueryExecutor.cs
+@@ -88,11 +88,14 @@ namespace LiteDB.Engine
+ 
+             IEnumerable<BsonDocument> RunQuery()
+             {
+-                var snapshot = transaction.CreateSnapshot(_query.ForUpdate ? LockMode.Write : LockMode.Read, _collection, false);
++                // Nothing can be written here, so there is no writer to keep out either. A write snapshot would
++                // make Commit write a commit record to the log of a file that is open for reading only.
++                var forUpdate = _query.ForUpdate && !_disk.IsReadOnly;
++                var snapshot = transaction.CreateSnapshot(forUpdate ? LockMode.Write : LockMode.Read, _collection, false);
+ 
+                 // Standalone FOR UPDATE queries release rather than commit their
+                 // transaction. Cover its pending view before exposing any result.
+-                if (_query.ForUpdate && transaction.QueryOnly)
++                if (forUpdate && transaction.QueryOnly)
+                     _disk.CompleteCommitTicket(transaction.Pages.CommitTicket);
+ 
+                 // no collection, no documents
+diff --git a/LiteDB/Engine/Services/ConversionWait.cs b/LiteDB/Engine/Services/ConversionWait.cs
+new file mode 100644
+index 000000000..519c85e53
+--- /dev/null
++++ b/LiteDB/Engine/Services/ConversionWait.cs
+@@ -0,0 +1,105 @@
++using System;
++using System.Diagnostics;
++using System.Threading;
++
++namespace LiteDB.Engine
++{
++    /// <summary>
++    /// How a writable open waits for the open readers of a 5.x log. A conversion replaces the log, so it
++    /// cannot run beside a reader. Most readers are short: refusing at the first one seen would fail a
++    /// write that a moment later succeeds. But the open holds the main mutex, and a reader can need it
++    /// once more before it ends (a loop that reads a second result for each row of the first). So a Shared
++    /// call does not wait in one piece: each open holds the mutex for a turn, is refused, gives everything
++    /// back and, after a pause, starts again from the file as it is then. An open outside such a call
++    /// (no <see cref="ConversionWait"/> in its settings) waits once, for the whole time.
++    /// </summary>
++    internal sealed class ConversionWait
++    {
++        /// <summary>From the first refusal of a call to its last, turns and pauses together.</summary>
++        internal const int TOTAL_MILLISECONDS = 1000;
++
++        /// <summary>How long this open may wait for readers, in milliseconds. 0 looks once.</summary>
++        internal int Hold;
++
++        /// <summary>This open was refused because of a reader, which may end; not because of another process.</summary>
++        internal bool ReaderOpen;
++
++        /// <summary>The TIMEOUT of the call is used up: do not open again.</summary>
++        internal bool Exhausted;
++
++        internal void Exhaust() => Exhausted = true;
++
++        internal void Begin(int hold)
++        {
++            Hold = hold;
++            ReaderOpen = Exhausted = false;
++        }
++    }
++
++    /// <summary>
++    /// The turns of one call. Most are short, because a loop with a read inside goes on only between them, and
++    /// ends in one only if the turn comes after its last inner read. A longer one now and then, and the rest of
++    /// the time at the end, are for longer reads on several threads, which overlap without a gap.
++    /// </summary>
++    internal struct ConversionTurns
++    {
++        internal const int SHORT_HOLD = 5;
++        private const int LONG_HOLD = 50;
++        private const int LONG_EVERY = 8;
++        // What is left when the last turn starts, at most.
++        private const int LAST_HOLD = 300;
++        private const int MIN_PAUSE = 5;
++        // Granted also when the time is up: one slow step of a reader between two turns (the first repeated
++        // read of a two-file connection creates and syncs its coordination files) can use all of it.
++        private const int MIN_TURNS = 4;
++        private const int MAX_PAUSE = 50;
++
++        // The next open of this thread belongs to its call. A leftover of a call that failed before
++        // it opened again is a turn like any other.
++        [ThreadStatic] private static int _next;
++        [ThreadStatic] private static long _until;
++        [ThreadStatic] private static long _began;
++
++        private int _count;
++        private int _pause;
++        private long _deadline;
++
++        /// <summary>How long the open that this thread starts now may wait.</summary>
++        internal static int Take()
++        {
++            var hold = _next;
++            _next = 0;
++            _began = Stopwatch.GetTimestamp();
++            // The call may have queued for the mutex since: many writers must not each add a long last turn.
++            return (int)Math.Max(SHORT_HOLD, Math.Min(hold, -Since(_until)));
++        }
++
++        /// <summary>After a refusal: whether the call opens once more, after <see cref="Pause"/>.</summary>
++        internal bool Next()
++        {
++            if (_count++ == 0)
++                _deadline = Stopwatch.GetTimestamp() + (ConversionWait.TOTAL_MILLISECONDS - SHORT_HOLD) * Stopwatch.Frequency / 1000;
++            // Opening a file with a long log takes time as well, and the readers wait for all of it.
++            _pause = (int)Math.Max(MIN_PAUSE, Math.Min(MAX_PAUSE, Since(_began) / 2));
++            if (TransactionWaitBudget.Remaining(TimeSpan.MaxValue).TotalMilliseconds <= _pause) return false;
++            var left = -Since(_deadline) - _pause;
++            if (left <= 0)
++            {
++                if (_count >= MIN_TURNS) return false;
++                left = SHORT_HOLD;
++            }
++            _next = left <= LAST_HOLD ? (int)left : _count % LONG_EVERY == 0 ? LONG_HOLD : SHORT_HOLD;
++            _until = _deadline;
++            return true;
++        }
++
++        /// <summary>The caller holds no lock of the database.</summary>
++        internal void Pause()
++        {
++            var pause = _pause;
++            TransactionWaitBudget.Block(() => Thread.Sleep(pause));
++        }
++
++        private static long Since(long timestamp) => (Stopwatch.GetTimestamp() - timestamp) * 1000 / Stopwatch.Frequency;
++    }
++}
+diff --git a/LiteDB/Engine/Services/TransactionWaitBudget.cs b/LiteDB/Engine/Services/TransactionWaitBudget.cs
+index ae7a07263..111310657 100644
+--- a/LiteDB/Engine/Services/TransactionWaitBudget.cs
++++ b/LiteDB/Engine/Services/TransactionWaitBudget.cs
+@@ -51,6 +51,20 @@ namespace LiteDB.Engine
+             return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+         }
+ 
++        /// <summary>As <see cref="Remaining(TimeSpan)"/>, for a call that learned of a shorter <paramref name="timeout"/>.</summary>
++        internal static TimeSpan Remaining(TimeSpan fallback, TimeSpan timeout)
++        {
++            var budget = _current?._budget;
++            if (budget == null) return fallback < timeout ? fallback : timeout;
++            var remaining = (budget._timeout < timeout ? budget._timeout : timeout) - budget._spent;
++            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
++        }
++
++#if DEBUG || TESTING
++        /// <summary>Tests: time that a call spent waiting.</summary>
++        internal static void Charge(TimeSpan spent) => _current._budget._spent += spent;
++#endif
++
+         internal static void Wait(object gate, TimeSpan remaining)
+         {
+             var budget = _current?._budget;
+diff --git a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+index 494c562b9..d611cbbbc 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+@@ -85,26 +85,18 @@ namespace LiteDB.Engine
+             return _disk.GetFileLength(FileOrigin.Log) == 0;
+         }
+ 
+-        /// <summary>
+-        /// Whether a drain would change nothing now because another connection may read the WAL:
+-        /// it is not empty and a shared reader holds a snapshot, or the registry cannot be inspected.
+-        /// </summary>
+-        public bool DrainBlocked(bool soleParticipant = false)
+-        {
+-            if (_disk.GetFileLength(FileOrigin.Log) == 0) return false;
+-            var shared = this.SharedReaders(soleParticipant);
+-            return shared == null || shared.Length > 0;
+-        }
+-
+         /// <summary>
+         /// Snapshot versions other connections hold, or null when the registry cannot be
+         /// inspected. A caller that proved it is the only participant (a mapped legacy
+         /// conversion holds the bootstrap mutex and exclusive DMS, so no other process can be
+-        /// attached or attach, and admission excludes every other family) has none, also while
+-        /// its own registry is not published yet and so cannot be inspected.
++        /// attached or attach, and admission excludes every other family) asks this process
++        /// alone, also while its own registry is not published yet and so cannot be inspected.
++        /// Being the only process does not mean that nobody reads: another connection of this
++        /// process may hold a snapshot.
+         /// </summary>
+         private int[] SharedReaders(bool soleParticipant) =>
+-            _sharedReaders == null || soleParticipant ? new int[0] : _sharedReaders();
++            soleParticipant && _signals is IWriteAdmissionSignals mapped ? mapped.LocalReaders()
++                : _sharedReaders == null ? new int[0] : _sharedReaders();
+ 
+         public int TryCheckpoint() => this.TryCheckpoint(rationed: false);
+ 
+diff --git a/LiteDB/Engine/Services/WalIndexService.Drain.cs b/LiteDB/Engine/Services/WalIndexService.Drain.cs
+index fb02a0bad..ca5f3d899 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Drain.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Drain.cs
+@@ -51,5 +51,36 @@ namespace LiteDB.Engine
+             }
+             return shared;
+         }
++
++        /// <summary>
++        /// Whether a drain would change nothing because another connection may read the WAL: it is
++        /// not empty and a shared reader holds a snapshot, or the registry cannot be inspected.
++        /// Open readers get as long to finish as <paramref name="wait"/> says (null: one whole wait),
++        /// within what is left of the call's TIMEOUT. The caller holds the main mutex and the
++        /// structural fence, so no new lease is accepted and the readers seen here can only end;
++        /// ending takes no lock the caller holds, but a reader that needs a second read first does.
++        /// A reader that the calling thread itself holds open costs the whole wait: any thread may
++        /// finish a result, so the thread that opened it does not tell who will.
++        /// </summary>
++        public bool DrainBlocked(bool soleParticipant = false, ConversionWait wait = null)
++        {
++            if (_disk.GetFileLength(FileOrigin.Log) == 0) return false;
++            var hold = wait?.Hold ?? ConversionWait.TOTAL_MILLISECONDS;
++            // A connection does not know the TIMEOUT of a database before it has opened it once.
++            var timeout = (_getCommitLock() as HeaderPage)?.Pragmas.Timeout ?? TimeSpan.MaxValue;
++            var waited = Stopwatch.StartNew();
++            while (true)
++            {
++                // Unknown can be a lease that is just being released: look again as well.
++                var shared = this.SharedReaders(soleParticipant);
++                if (shared != null && shared.Length == 0) return false;
++                var elapsed = waited.ElapsedMilliseconds;
++                var budget = TransactionWaitBudget.Remaining(TimeSpan.MaxValue, timeout);
++                if (budget <= TimeSpan.Zero) wait?.Exhaust();
++                if (elapsed >= hold || budget <= TimeSpan.Zero) return true;
++                _disk.CheckpointStage("conversion-wait");
++                TransactionWaitBudget.Block(() => Thread.Sleep((int)Math.Min(hold - elapsed, elapsed < 20 ? 1 : 10)));
++            }
++        }
+     }
+ }
+diff --git a/LiteDB/Engine/Structures/CoordinationSignals.cs b/LiteDB/Engine/Structures/CoordinationSignals.cs
+index e8a1333e9..8177fa6ae 100644
+--- a/LiteDB/Engine/Structures/CoordinationSignals.cs
++++ b/LiteDB/Engine/Structures/CoordinationSignals.cs
+@@ -8,8 +8,15 @@ namespace LiteDB.Engine
+         void Stopped(long tenure);
+         void BindState(EngineState state, long tenure);
+         /// <summary>Try to exclude every process for WAL truncation; null keeps the WAL.</summary>
++        /// <remarks>It says nothing about the readers of this process: see <see cref="LocalReaders"/>.</remarks>
+         System.IDisposable TryEnterTruncate();
+         /// <summary>
++        /// The snapshot versions that open readers of this process hold. With
++        /// <see cref="TryEnterTruncate"/> held these are all the readers there are, also before
++        /// this participant published a registry that could be scanned.
++        /// </summary>
++        int[] LocalReaders();
++        /// <summary>
+         /// A checkpoint may empty the WAL while other processes are attached: no reader lease of
+         /// any process under the structural fence is enough, without <see cref="TryEnterTruncate"/>.
+         /// </summary>
+diff --git a/LiteDB/Engine/SystemCollections/SysDatabase.cs b/LiteDB/Engine/SystemCollections/SysDatabase.cs
+index 43a8b30e3..059414131 100644
+--- a/LiteDB/Engine/SystemCollections/SysDatabase.cs
++++ b/LiteDB/Engine/SystemCollections/SysDatabase.cs
+@@ -11,7 +11,11 @@ namespace LiteDB.Engine
+     {
+         private IEnumerable<BsonDocument> SysDatabase()
+         {
+-            var version = typeof(LiteEngine).GetTypeInfo().Assembly.GetName().Version;
++            // The assembly version names only the major version (GitVersion.yml); the file version is the full one.
++            var assembly = typeof(LiteEngine).GetTypeInfo().Assembly;
++            var version = Version.TryParse(assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version, out var fileVersion)
++                ? fileVersion
++                : assembly.GetName().Version;
+ 
+             var transactions = _monitor.Transactions.Select(x => new BsonDocument
+             {
+diff --git a/LiteDB/Utils/Constants.cs b/LiteDB/Utils/Constants.cs
+index 98e244dd4..779b8c1d1 100644
+--- a/LiteDB/Utils/Constants.cs
++++ b/LiteDB/Utils/Constants.cs
+@@ -5,14 +5,14 @@ using System.Diagnostics;
+ using System.Runtime.CompilerServices;
+ using System.Threading;
+ 
+-[assembly: InternalsVisibleTo("LiteDB.Tests")]
++[assembly: InternalsVisibleTo("LiteDB.Tests, PublicKey=002400000480000094000000060200000024000052534131000400000100010029e66990e22110ce40a7197e37f8f82df3332c399e696df7f27d09e14ee590ac2dda735d4777fe554c427540bde93b14d3d26c04731c963383dcaa18859c8cbcd4a1a9c394d1204f474c2ab6f23a2eaadf81eb8a7a3d3cc73658868b0302163b92a2614ca050ab703be33c3e1d76f55b11f4f87cb73558f3aa69c1ce726d9ee8")]
+ #if DEBUG || TESTING
+-[assembly: InternalsVisibleTo("SharedMutexHarness")]
++[assembly: InternalsVisibleTo("SharedMutexHarness, PublicKey=002400000480000094000000060200000024000052534131000400000100010029e66990e22110ce40a7197e37f8f82df3332c399e696df7f27d09e14ee590ac2dda735d4777fe554c427540bde93b14d3d26c04731c963383dcaa18859c8cbcd4a1a9c394d1204f474c2ab6f23a2eaadf81eb8a7a3d3cc73658868b0302163b92a2614ca050ab703be33c3e1d76f55b11f4f87cb73558f3aa69c1ce726d9ee8")]
+ #endif
+ #if DEBUG || TESTING
+-[assembly: InternalsVisibleTo("LiteDB.Fuzz")]
+-[assembly: InternalsVisibleTo("ConsoleApp1")]
+-[assembly: InternalsVisibleTo("VectorCompatibility.Current")]
++[assembly: InternalsVisibleTo("LiteDB.Fuzz, PublicKey=002400000480000094000000060200000024000052534131000400000100010029e66990e22110ce40a7197e37f8f82df3332c399e696df7f27d09e14ee590ac2dda735d4777fe554c427540bde93b14d3d26c04731c963383dcaa18859c8cbcd4a1a9c394d1204f474c2ab6f23a2eaadf81eb8a7a3d3cc73658868b0302163b92a2614ca050ab703be33c3e1d76f55b11f4f87cb73558f3aa69c1ce726d9ee8")]
++[assembly: InternalsVisibleTo("ConsoleApp1, PublicKey=002400000480000094000000060200000024000052534131000400000100010029e66990e22110ce40a7197e37f8f82df3332c399e696df7f27d09e14ee590ac2dda735d4777fe554c427540bde93b14d3d26c04731c963383dcaa18859c8cbcd4a1a9c394d1204f474c2ab6f23a2eaadf81eb8a7a3d3cc73658868b0302163b92a2614ca050ab703be33c3e1d76f55b11f4f87cb73558f3aa69c1ce726d9ee8")]
++[assembly: InternalsVisibleTo("VectorCompatibility.Current, PublicKey=002400000480000094000000060200000024000052534131000400000100010029e66990e22110ce40a7197e37f8f82df3332c399e696df7f27d09e14ee590ac2dda735d4777fe554c427540bde93b14d3d26c04731c963383dcaa18859c8cbcd4a1a9c394d1204f474c2ab6f23a2eaadf81eb8a7a3d3cc73658868b0302163b92a2614ca050ab703be33c3e1d76f55b11f4f87cb73558f3aa69c1ce726d9ee8")]
+ #endif
+ 
+ namespace LiteDB

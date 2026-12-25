@@ -1,0 +1,132 @@
+    0 Error(s)
+    0 Error(s)
+    0 Error(s)
+OLD
+5.0.21.0
+      insert ok after 5013
+      begin ok after 5014
+      insert-same-db ok after 5012
+timeout-peer-trans                      15185 ms  ok
+      
+threads                                  1665 ms  ok
+      ro insert FileNotFoundException: Could not find file '/tmp/scratchpad/f-old/ro-log.db'.
+readonly-peer-sees                         60 ms  ok
+      wrong pw LiteException: Invalid password.
+      no pw LiteException: This data file is encrypted and needs a password to open
+      n 1
+encrypted                                  48 ms  ok
+      ctor ok
+missing-dir                                 0 ms  EX DirectoryNotFoundException: Could not find a part of the path '/tmp/scratchpad/f-old/nope/x.db'.
+      moved 1
+move-wait                                1519 ms  ok
+      moved 1
+move-dir                                   21 ms  ok
+      n 2
+move-over                                  31 ms  ok
+NEW
+0.0.0.0
+      insert LiteException Database lock timeout when entering in Shared native writer mode after 00:00:02 after 2001
+      begin LiteException Database lock timeout when entering in Shared local transaction mode after 00:00:02 after 2000
+      insert-same-db LiteException Database lock timeout when entering in Shared native writer mode after 00:00:01.9997685 after 2002
+timeout-peer-trans                      15361 ms  ok
+      
+threads                                  3123 ms  ok
+      ro insert IOException: Cannot modify a read-only database.
+readonly-peer-sees                        112 ms  ok
+      wrong pw LiteException: Invalid password.
+      no pw LiteException: This data file is encrypted and needs a password to open
+      n 1
+encrypted                                 155 ms  ok
+missing-dir                                 0 ms  EX DirectoryNotFoundException: Database directory does not exist: /tmp/scratchpad/f-new/nope/x.db
+      moved 1
+move-wait                                1549 ms  ok
+move-dir                                   46 ms  EX IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database alias. <- LocalConflictException: Incompatible local Direct/Shared access or database alias.
+move-over                                  89 ms  EX IOException: Database admission refused: this process still has the database open in another mode or under another path (a connection, an open result, or a Shared close still finishing after Dispose). Incompatible local Direct/Shared access or database alias. <- LocalConflictException: Incompatible local Direct/Shared access or database alias.
+NS
+0.0.0.0
+      IOException: Database admission refused: another process holds incompatible Direct/Shared access. Incompatible Shared coordination ABI family; stop all participants before switching.
+mixed-family                              319 ms  ok
+NEW-with-NS
+0.0.0.0
+      IOException: Database admission refused: another process holds incompatible Direct/Shared access. Incompatible Shared coordination ABI family; stop all participants before switching.
+mixed-family                              345 ms  ok
+NSALL
+0.0.0.0
+      300 updated 300
+loop-update-same                         2731 ms  ok
+      left 257
+loop-delete-same                          646 ms  ok
+      iterated 300 count 600
+loop-insert-same                         2870 ms  ok
+      o 300 via1 300
+loop-other-instance                      8307 ms  ok
+      begin True again False
+      count in 1
+      rb True count 0 commit-none False rollback-none False
+      commit True 1
+trans-basic                                88 ms  ok
+      z 300
+trans-with-reader                          84 ms  ok
+      other done while open: False
+      count 2
+trans-other-thread-write                 1590 ms  ok
+      read on 300
+      n 301
+dispose-open-reader                       131 ms  ok
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+      start count 0
+delete-recreate                           263 ms  ok
+      restored: {"_id":1,"v":"old","n":1}
+copy-restore                               75 ms  ok
+      moved 1
+      old path 0
+move                                       48 ms  ok
+      Upgrade=true: 1
+      Initial Size=10MB: 1
+      Auto-Rebuild=true: 1
+      ReadOnly=true: 1
+      Collation=en-US/IgnoreCase: 1
+      Password=abc: LiteException File is not encrypted. <- 
+settings-differ                            69 ms  ok
+      rebuild -24576
+      1
+rebuild-with-peer                         134 ms  ok
+      opened 0
+      insert at 8044
+      end 8071
+open-during-long-trans                   8316 ms  ok
+      opened 0
+      n 1 at 1
+      insert 7
+      end 53
+peer-paused-idle                         3262 ms  ok
+      n 1
+      insert finished within 8s: True 15
+peer-paused-attached                     2326 ms  ok
+      cpu ms in 10 s idle: 128.494
+idle-cpu                                11567 ms  ok
+      24x ok
+      n 240
+swarm                                    7913 ms  ok
+      insert ok after 5021
+      begin LiteException Database lock timeout when entering in Shared native writer mode after 00:00:01.9999995 after 2000
+      insert-same-db LiteException Database lock timeout when entering in Shared local owner mode after 00:00:02 after 2001
+timeout-peer-trans                      15141 ms  ok
+      
+threads                                  2842 ms  ok
+      ro insert IOException: Cannot modify a read-only database.
+readonly-peer-sees                         91 ms  ok
+      wrong pw LiteException: Invalid password.
+      no pw LiteException: This data file is encrypted and needs a password to open
+      n 1
+encrypted                                 147 ms  ok
+missing-dir                                 0 ms  EX DirectoryNotFoundException: Database directory does not exist: /tmp/scratchpad/f-ns2/nope/x.db
+      moved 1
+move-wait                                1565 ms  ok
+      moved 1
+move-dir                                   59 ms  ok
+      n 2
+move-over                                  88 ms  ok

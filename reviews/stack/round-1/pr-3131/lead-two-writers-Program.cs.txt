@@ -1,0 +1,70 @@
+// Two processes, public API only. Each one closes its last ReadOnly database while another thread opens the file writable.
+using System.Diagnostics; using LiteDB;
+static LiteDatabase Race(string file, int seconds) {
+    if (Environment.GetEnvironmentVariable("CONTROL") == "1") {
+        using (new LiteDatabase($"Filename={file};ReadOnly=true")) { }
+        return new LiteDatabase(file);
+    }
+    var sw = Stopwatch.StartNew();
+    for (var it = 0; sw.Elapsed.TotalSeconds < seconds; it++) {
+        LiteDatabase w = null, ro;
+        try { ro = new LiteDatabase($"Filename={file};ReadOnly=true"); } catch (Exception) { continue; }
+        using var b = new Barrier(2);
+        var t = Task.Run(() => { b.SignalAndWait(); ro.Dispose(); });
+        b.SignalAndWait(); Thread.SpinWait(it % 50 * 200);
+        try { w = new LiteDatabase(file); } catch (Exception) { }
+        t.Wait();
+        if (w != null) return w;
+    }
+    return null;
+}
+static string Write(LiteDatabase db, string who, int from, int n) {
+    int ok = 0; string err = null;
+    for (var i = from; i < from + n; i++)
+        try { db.GetCollection("c").Insert(new BsonDocument { ["_id"] = who + i, ["p"] = new string('x', 2000) }); ok++; }
+        catch (Exception e) { err ??= e.GetType().Name + ": " + e.Message.Split('\n')[0]; }
+    return $"acknowledged={ok} error={err}";
+}
+if (args[0] == "child") {
+    LiteDatabase d = null; string c;
+    while ((c = Console.ReadLine()) != null) {
+        try {
+            if (c == "probe") { using var r = new LiteDatabase($"Filename={args[1]};ReadOnly=true"); Console.WriteLine("OK"); }
+            else if (c == "race") { d = Race(args[1], 30); Console.WriteLine(d != null ? "OK" : "none"); }
+            else if (c.StartsWith("write")) Console.WriteLine(Write(d, "B", int.Parse(c.Split(' ')[1]), 50));
+            else if (c == "close") { d.Dispose(); Console.WriteLine("OK"); }
+        } catch (Exception e) { Console.WriteLine("EX " + e.GetType().Name + ": " + e.Message.Split('\n')[0]); }
+    }
+    return;
+}
+var file = Path.Combine(args[1], "two-" + Guid.NewGuid().ToString("N") + ".db");
+using (var db = new LiteDatabase(file)) { var c = db.GetCollection("c"); for (var i = 0; i < 100; i++) c.Insert(new BsonDocument { ["_id"] = "S" + i, ["p"] = new string('s', 2000) }); }
+var psi = new ProcessStartInfo(Environment.ProcessPath, new[] { "child", file }) { RedirectStandardInput = true, RedirectStandardOutput = true };
+using var child = Process.Start(psi);
+string Ask(string q) { child.StandardInput.WriteLine(q); child.StandardInput.Flush(); return child.StandardOutput.ReadLine(); }
+LiteDatabase w = null; var total = Stopwatch.StartNew(); var n = 0; string first = null;
+var limit = Environment.GetEnvironmentVariable("CONTROL") == "1" ? 50 : int.MaxValue;
+while (total.Elapsed.TotalSeconds < 60 && n < limit) {
+    w = Race(file, 30); n++;
+    if (w == null) break;
+    var p = Ask("probe");
+    if (p == "OK") break;
+    first ??= p; w.Dispose(); w = null;
+}
+Console.WriteLine($"process A: writable open {n} runs without the exclusive lock: {w != null}; earlier refusals of B: {first}");
+if (w != null) {
+    var r = Ask("race");
+    Console.WriteLine("process B holds a writable database at the same time: " + r);
+    if (r == "OK") {
+        for (var round = 0; round < 6; round++) {
+            Console.WriteLine($"A: {Write(w, "A", round * 50, 50)}   B: {Ask("write " + round * 50)}");
+        }
+    }
+    try { w.Dispose(); } catch (Exception e) { Console.WriteLine("A dispose: " + e.Message.Split('\n')[0]); }
+    if (r == "OK") Console.WriteLine("B close: " + Ask("close"));
+}
+child.StandardInput.Close(); child.WaitForExit();
+if (w != null) try {
+    using var db = new LiteDatabase(file); var ids = db.GetCollection("c").FindAll().Select(x => x["_id"].AsString).ToList();
+    Console.WriteLine($"after reopen: S={ids.Count(x => x[0] == 'S')}/100 A={ids.Count(x => x[0] == 'A')} B={ids.Count(x => x[0] == 'B')} distinct={ids.Distinct().Count()}");
+} catch (Exception e) { Console.WriteLine("reopen: " + e.GetType().Name + ": " + e.Message.Split('\n')[0]); }

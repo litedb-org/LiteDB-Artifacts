@@ -1,0 +1,238 @@
+off de => {"_id":1,"M":{"04.03.2020 05:06:07 +02:00":1}} -> {"_id":1,"M":{"03.04.2020 05:06:07 +02:00":1}}
+off de day>12 => {"_id":1,"M":{"24.03.2020 05:06:07 +02:00":1}} -> EX LiteException(221): Error deserializing 'DOff.M' from Document: 24.03.2020 05:06:07 +02:00 is not a valid value for DateTimeOffset.
+off en-GB => {"_id":1,"M":{"04/03/2020 05:06:07 +02:00":1}} -> {"_id":1,"M":{"03/04/2020 05:06:07 +02:00":1}}
+off en-US => {"_id":1,"M":{"3/4/2020 5:06:07 AM +02:00":1}} -> {"_id":1,"M":{"3/4/2020 5:06:07 AM +02:00":1}}
+dt de => {"_id":1,"M":{"2020-03-04T05:06:07.0000000":1}} -> {"_id":1,"M":{"2020-03-04T05:06:07.0000000":1}}
+dt en => {"_id":1,"M":{"2020-03-04T05:06:07.0000000":1}} -> {"_id":1,"M":{"2020-03-04T05:06:07.0000000":1}}
+guid key => {"_id":1,"M":{"00000000-0000-0000-0000-000000000000":1}} -> {"_id":1,"M":{"00000000-0000-0000-0000-000000000000":1}}
+enum key => {"_id":1,"M":{"Mid":1}} -> {"_id":1,"M":{"Mid":1}}
+old dt keys de-DE => 2020-04-03T05:06:07|2020-03-04T05:06:07|2020-03-04T05:06:07
+old dt keys en-GB => 2020-04-03T05:06:07|2020-03-04T05:06:07|2020-03-04T05:06:07
+old dt keys en-US => 2020-03-04T05:06:07|2020-03-04T05:06:07|2020-03-04T05:06:07
+rt P => {"_id":1,"Name":"x","Level":"Low","Price":{"$numberDecimal":"1.10"},"D":null,"When":{"$date":"2020-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"2019-12-31T21:00:00.0000000Z"},"Ts":{"$numberLong":"10000000"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"U":"http://a/b","B":{"$binary":"AQI="},"S":{"X":null,"Y":1},"Any":5,"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":1.100000023841858,"Sh":3} -> {"_id":1,"Name":"x","Level":"Low","Price":{"$numberDecimal":"1.10"},"D":null,"When":{"$date":"2020-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"2019-12-31T21:00:00.0000000Z"},"Ts":{"$numberLong":"10000000"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"U":"http://a/b","B":{"$binary":"AQI="},"S":{"Y":1},"Any":5,"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":1.100000023841858,"Sh":3}
+rt any list => {"_id":1,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Any":[1,2],"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0} -> {"_id":1,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Any":[1,2],"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}
+rt any obj => {"_id":1,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Any":{"_type":"Sub, d","X":"a","Y":0},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0} -> {"_id":1,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Any":{"_type":"Sub, d","X":"a","Y":0},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}
+rt any dict => {"_id":1,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Any":{"a":1},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0} -> {"_id":1,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Any":{"a":1},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}
+poly => {"_id":1,"A":{"_type":"Dog, d","Leg":4,"Nm":"d"},"L":[{"_type":"Dog, d","Leg":0,"Nm":"e"}],"O":{"_type":"Dog, d","Leg":0,"Nm":"z"}} -> {"_id":1,"A":{"_type":"Dog, d","Leg":4,"Nm":"d"},"L":[{"_type":"Dog, d","Leg":0,"Nm":"e"}],"O":{"_type":"Dog, d","Leg":0,"Nm":"z"}}
+rec => {"_id":1,"Name":"n"} -> {"_id":1,"Name":"n"}
+nosetter => {"_id":1,"N":"n"} -> {"_id":1,"N":"n"}
+fields => {} -> {}
+fields incl => {"_id":1,"N":"n"}
+struct => {"_id":1,"V":{"A":2}} -> {"_id":1,"V":{"A":2}}
+anon => {"_id":1,"A":"x"}
+null values => {"X":null,"Y":0}
+trim => {"X":" ","Y":0}
+enumint => 2
+lower => {"_id":1,"v":{"a":0}}
+camel => {"_id":1}
+autoid => True|1|11|True|EX LiteException(214): Data type System.String is not assignable from data type LiteDB.ObjectId
+expr UPPER($.Name) => [{"v":"BOB"},{"v":"ÉLAN"},{"v":"ALICE"},{"v":null}]
+expr $.Tags[*] => [{"v":["a","b"]},{"v":["B"]},{"v":[]},{"v":[]}]
+expr COUNT($.Tags) => [{"v":2},{"v":1},{"v":0},{"v":1}]
+expr COUNT($.Tags[*]) => [{"v":2},{"v":1},{"v":0},{"v":0}]
+expr $.Tags[0] => [{"v":"a"},{"v":"B"},{"v":null},{"v":null}]
+expr $.Tags[-1] => [{"v":"b"},{"v":"B"},{"v":null},{"v":null}]
+expr $.S.Y + 1 => [{"v":4},{"v":null},{"v":null},{"v":null}]
+expr $.N + 1 => [{"v":2},{"v":null},{"v":10},{"v":null}]
+expr $.Name + '!' => [{"v":"bob!"},{"v":"Élan!"},{"v":"alice!"},{"v":"!"}]
+expr $.D / 0 => [{"v":null},{"v":null},{"v":null},{"v":null}]
+expr $.L / 2 => [{"v":2500000000.0},{"v":0.0},{"v":0.0},{"v":0.0}]
+expr 5/2 => [{"v":2.5},{"v":2.5},{"v":2.5},{"v":2.5}]
+expr 5.0/2 => [{"v":2.5},{"v":2.5},{"v":2.5},{"v":2.5}]
+expr $.Price * 2 => [{"v":{"$numberDecimal":"63.2"}},{"v":{"$numberDecimal":"20"}},{"v":{"$numberDecimal":"199.98"}},{"v":{"$numberDecimal":"0"}}]
+expr 1+1.5 => [{"v":2.5},{"v":2.5},{"v":2.5},{"v":2.5}]
+expr DATEADD('day',1,$.When) => [{"v":{"$date":"2020-01-03T03:04:05.0000000Z"}},{"v":{"$date":"2021-06-02T00:00:00.0000000Z"}},{"v":{"$date":"2019-01-02T00:00:00.0000000Z"}},{"v":{"$date":"0001-01-02T00:00:00.0000000Z"}}]
+expr YEAR($.When) => [{"v":2020},{"v":2021},{"v":2019},{"v":1}]
+expr DATEDIFF('day',$.When,$.When) => [{"v":0},{"v":0},{"v":0},{"v":0}]
+expr FORMAT($.Price,'0.0') => [{"v":"31.6"},{"v":"10.0"},{"v":"100.0"},{"v":"0.0"}]
+expr SUBSTRING($.Name,1) => [{"v":"ob"},{"v":"lan"},{"v":"lice"},{"v":null}]
+expr LENGTH($.Name) => [{"v":3},{"v":4},{"v":5},{"v":0}]
+expr SPLIT('a,b',',') => [{"v":["a","b"]},{"v":["a","b"]},{"v":["a","b"]},{"v":["a","b"]}]
+expr JOIN($.Tags[*],'-') => [{"v":"a-b"},{"v":"B"},{"v":""},{"v":""}]
+expr IIF($.N>5,'a','b') => [{"v":"b"},{"v":"b"},{"v":"a"},{"v":"b"}]
+expr COALESCE($.N,0) => [{"v":1},{"v":0},{"v":9},{"v":0}]
+expr IS_NULL($.N) => [{"v":false},{"v":true},{"v":false},{"v":true}]
+expr INT32('5') => [{"v":5},{"v":5},{"v":5},{"v":5}]
+expr INT32('x') => [{"v":null},{"v":null},{"v":null},{"v":null}]
+expr DOUBLE('1.5') => [{"v":1.5},{"v":1.5},{"v":1.5},{"v":1.5}]
+expr DECIMAL('1,5') => [{"v":{"$numberDecimal":"15"}},{"v":{"$numberDecimal":"15"}},{"v":{"$numberDecimal":"15"}},{"v":{"$numberDecimal":"15"}}]
+expr STRING($.D) => [{"v":"1.5"},{"v":"2.0"},{"v":"3.0"},{"v":"0.0"}]
+expr STRING($.When) => [{"v":"{\"$date\":\"2020-01-02T03:04:05.0000000Z\"}"},{"v":"{\"$date\":\"2021-06-01T00:00:00.0000000Z\"}"},{"v":"{\"$date\":\"2019-01-01T00:00:00.0000000Z\"}"},{"v":"{\"$date\":\"0001-01-01T00:00:00.0000000Z\"}"}]
+expr DATETIME('2020-01-02') => [{"v":{"$date":"2020-01-02T00:00:00.0000000Z"}},{"v":{"$date":"2020-01-02T00:00:00.0000000Z"}},{"v":{"$date":"2020-01-02T00:00:00.0000000Z"}},{"v":{"$date":"2020-01-02T00:00:00.0000000Z"}}]
+expr TOP($.Tags,1) => [{"v":["a"]},{"v":["B"]},{"v":[]},{"v":[null]}]
+expr KEYS($) => [{"v":["_id","Name","N","Level","Price","D","When","Tags","Off","Ts","G","S","Di","Ch","Fl","L","F","Sh"]},{"v":["_id","Name","Level","Price","D","When","Tags","Off","Ts","G","Ch","Fl","L","F","Sh"]},{"v":["_id","Name","N","Level","Price","D","When","Tags","Off","Ts","G","Ch","Fl","L","F","Sh"]},{"v":["_id","Level","Price","D","When","Off","Ts","G","Ch","Fl","L","F","Sh"]}]
+expr EXTEND({a:1},{b:2}) => [{"v":{"a":1,"b":2}},{"v":{"a":1,"b":2}},{"v":{"a":1,"b":2}},{"v":{"a":1,"b":2}}]
+expr CONCAT($.Tags[*],['z']) => [{"v":["a","b","z"]},{"v":["B","z"]},{"v":["z"]},{"v":["z"]}]
+expr ARRAY($.Tags[*]) => [{"v":["a","b"]},{"v":["B"]},{"v":[]},{"v":[]}]
+expr ITEMS([1,2]) => [{"v":[1,2]},{"v":[1,2]},{"v":[1,2]},{"v":[1,2]}]
+expr MAX([1,3,2]) => [{"v":3},{"v":3},{"v":3},{"v":3}]
+expr AVG([1,2]) => [{"v":1.5},{"v":1.5},{"v":1.5},{"v":1.5}]
+expr SUM([1,2.5]) => [{"v":3.5},{"v":3.5},{"v":3.5},{"v":3.5}]
+expr FIRST($.Tags[*]) => [{"v":"a"},{"v":"B"},{"v":null},{"v":null}]
+expr DISTINCT([1,1,2]) => [{"v":[1,2]},{"v":[1,2]},{"v":[1,2]},{"v":[1,2]}]
+expr ABS(-5) => [{"v":5},{"v":5},{"v":5},{"v":5}]
+expr ROUND(2.567,1) => [{"v":2.6},{"v":2.6},{"v":2.6},{"v":2.6}]
+expr POW(2,3) => [{"v":8.0},{"v":8.0},{"v":8.0},{"v":8.0}]
+expr $.Name LIKE 'B%' => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr $.Name LIKE '%o_' => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr $.N BETWEEN 0 AND 5 => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr $.Name IN ['bob','x'] => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr $.Tags ANY = 'a' => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr $.Tags[*] ANY LIKE 'B' => [{"v":true},{"v":true},{"v":false},{"v":false}]
+expr $.Tags[*] ALL != 'z' => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr $.N = null => [{"v":false},{"v":true},{"v":false},{"v":true}]
+expr $.N != null => [{"v":true},{"v":false},{"v":true},{"v":false}]
+expr $.N > null => [{"v":true},{"v":false},{"v":true},{"v":false}]
+expr $.Missing = null => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr NOT($.Fl) => EX LiteException(203): Method 'NOT' does not exist or contains invalid parameters
+expr $.Fl = true AND $.N = 1 => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr 'a' = 'A' => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr 'ä' < 'z' => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr RANDOM()>0 => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr INDEXOF($.Name,'B') => [{"v":-1},{"v":-1},{"v":-1},{"v":null}]
+expr REPLACE($.Name,'b','c') => [{"v":"coc"},{"v":"Élan"},{"v":"alice"},{"v":null}]
+expr TRIM(' a ') => [{"v":"a"},{"v":"a"},{"v":"a"},{"v":"a"}]
+expr LPAD('5',3,'0') => [{"v":"005"},{"v":"005"},{"v":"005"},{"v":"005"}]
+expr JSON('{a:1}') => [{"v":{"a":1}},{"v":{"a":1}},{"v":{"a":1}},{"v":{"a":1}}]
+expr IS_DATETIME($.When) => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr $._id => [{"v":1},{"v":2},{"v":3},{"v":4}]
+expr $ => [{"v":{"_id":1,"Name":"bob","N":1,"Level":"Low","Price":{"$numberDecimal":"31.6"},"D":1.5,"When":{"$date":"2020-01-02T03:04:05.0000000Z"},"Tags":["a","b"],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"S":{"X":"q","Y":3},"Di":{"k":1},"Ch":"a","Fl":true,"L":{"$numberLong":"5000000000"},"F":0.0,"Sh":0}},{"v":{"_id":2,"Name":"Élan","Level":"Mid","Price":{"$numberDecimal":"10"},"D":2.0,"When":{"$date":"2021-06-01T00:00:00.0000000Z"},"Tags":["B"],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}},{"v":{"_id":3,"Name":"alice","N":9,"Level":"High","Price":{"$numberDecimal":"99.99"},"D":3.0,"When":{"$date":"2019-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}},{"v":{"_id":4,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}}]
+expr {a:$.N,b:[1]} => [{"v":{"a":1,"b":[1]}},{"v":{"a":null,"b":[1]}},{"v":{"a":9,"b":[1]}},{"v":{"a":null,"b":[1]}}]
+expr [1,2][0] => EX LiteException(203): Unexpected token `[` in position 16.
+expr $.Tags[@='a'] => [{"v":["a"]},{"v":[]},{"v":[]},{"v":[]}]
+expr MAP($.Tags=>UPPER(@)) => [{"v":["A","B"]},{"v":["B"]},{"v":[]},{"v":[null]}]
+expr FILTER($.Tags=>@='a') => [{"v":["a"]},{"v":[]},{"v":[]},{"v":[]}]
+expr SORT($.Tags) => EX ArgumentNullException: Value cannot be null. (Parameter 'method')
+expr REVERSE($.Tags) => EX LiteException(203): Method 'REVERSE' does not exist or contains invalid parameters
+expr HOUR($.When) => [{"v":3},{"v":0},{"v":0},{"v":0}]
+expr DATE()>$.When => EX LiteException(203): Method 'DATE' does not exist or contains invalid parameters
+expr $.When > '2020' => [{"v":true},{"v":true},{"v":true},{"v":true}]
+expr 1 % 0 => EX DivideByZeroException: Attempted to divide by zero.
+expr 5 % 3 => [{"v":2},{"v":2},{"v":2},{"v":2}]
+expr 5.5 % 2 => [{"v":1.5},{"v":1.5},{"v":1.5},{"v":1.5}]
+expr $.L > 4999999999.5 => [{"v":true},{"v":false},{"v":false},{"v":false}]
+expr CONCAT([1],[2]) => [{"v":[1,2]},{"v":[1,2]},{"v":[1,2]},{"v":[1,2]}]
+expr UNION([1],[1,2]) => [{"v":[1,2]},{"v":[1,2]},{"v":[1,2]},{"v":[1,2]}]
+expr EXCEPT([1,2],[1]) => [{"v":[2]},{"v":[2]},{"v":[2]},{"v":[2]}]
+sql SELECT $ FROM p WHERE Name LIKE 'b%' => [{"_id":1,"Name":"bob","N":1,"Level":"Low","Price":{"$numberDecimal":"31.6"},"D":1.5,"When":{"$date":"2020-01-02T03:04:05.0000000Z"},"Tags":["a","b"],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"S":{"X":"q","Y":3},"Di":{"k":1},"Ch":"a","Fl":true,"L":{"$numberLong":"5000000000"},"F":0.0,"Sh":0}]
+sql SELECT _id FROM p ORDER BY Name => [{"_id":4},{"_id":3},{"_id":1},{"_id":2}]
+sql SELECT _id FROM p ORDER BY Name DESC => [{"_id":2},{"_id":1},{"_id":3},{"_id":4}]
+sql SELECT _id FROM p ORDER BY N => [{"_id":2},{"_id":4},{"_id":1},{"_id":3}]
+sql SELECT _id FROM p ORDER BY Price DESC LIMIT 2 => [{"_id":3},{"_id":1}]
+sql SELECT _id FROM p LIMIT 2 OFFSET 1 => [{"_id":2},{"_id":3}]
+sql SELECT {l:@key,c:COUNT(*)} FROM p GROUP BY Level => [{"l":"High","c":1},{"l":"Low","c":2},{"l":"Mid","c":1}]
+sql SELECT {l:@key,c:COUNT(*)} FROM p GROUP BY Level HAVING COUNT(*)>1 => [{"l":"Low","c":2}]
+sql SELECT COUNT(*) FROM p => [{"expr":4}]
+sql SELECT MAX(*.N) FROM p => [{"N":9}]
+sql SELECT SUM(*.Price) FROM p => [{"Price":{"$numberDecimal":"141.59"}}]
+sql SELECT AVG(*.D) FROM p => [{"D":1.625}]
+sql SELECT _id, Name FROM p WHERE N>0 => [{"_id":1,"Name":"bob"},{"_id":3,"Name":"alice"}]
+sql SELECT $ FROM nope => []
+sql SELECT 1 => [{"expr":1}]
+sql SELECT {a:1} => [{"a":1}]
+sql SELECT name FROM $cols => [{"name":"p"},{"name":"$database"},{"name":"$cols"},{"name":"$indexes"},{"name":"$sequences"},{"name":"$transactions"},{"name":"$snapshots"},{"name":"$open_cursors"},{"name":"$file"},{"name":"$dump"},{"name":"$page_list"},{"name":"$query"}]
+sql SELECT name,expression,unique FROM $indexes => [{"name":"_id","expression":"$._id","unique":true}]
+sql EXPLAIN SELECT $ FROM p WHERE _id=1 => [{"collection":"p","snaphost":"read","pipe":"queryPipe","index":{"name":"_id","expr":"$._id","order":1,"mode":"INDEX SEEK(_id = 1)","cost":1},"lookup":{"loader":"document","fields":"$"},"borrowed":{"filter":false,"orderBy":false,"projection":false,"aggregate":false},"select":{"expr":"$","all":false}}]
+sql UPDATE p SET Name='z' WHERE _id=1 => [1]
+sql UPDATE p SET {N:5} => [4]
+sql DELETE p WHERE _id=99 => [0]
+sql DELETE p => [4]
+sql INSERT INTO q VALUES {a:1} => [1]
+sql INSERT INTO q:INT VALUES {a:1} => [1]
+sql CREATE INDEX ix ON p($.Name) => [true]
+sql CREATE UNIQUE INDEX ix ON p($.Name) => [true]
+sql DROP INDEX p.ix => [false]
+sql DROP COLLECTION p => [true]
+sql DROP COLLECTION nope => [false]
+sql RENAME COLLECTION p TO q => [true]
+sql PRAGMA USER_VERSION => [0]
+sql PRAGMA USER_VERSION=3 => [true]
+sql PRAGMA COLLATION => ["en-US/IgnoreCase"]
+sql CHECKPOINT => [4]
+sql BEGIN => [true]
+sql COMMIT => [false]
+sql ROLLBACK => [false]
+sql SELECT * FROM p => [{"expr":[{"_id":1,"Name":"bob","N":1,"Level":"Low","Price":{"$numberDecimal":"31.6"},"D":1.5,"When":{"$date":"2020-01-02T03:04:05.0000000Z"},"Tags":["a","b"],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"S":{"X":"q","Y":3},"Di":{"k":1},"Ch":"a","Fl":true,"L":{"$numberLong":"5000000000"},"F":0.0,"Sh":0},{"_id":2,"Name":"Élan","Level":"Mid","Price":{"$numberDecimal":"10"},"D":2.0,"When":{"$date":"2021-06-01T00:00:00.0000000Z"},"Tags":["B"],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0},{"_id":3,"Name":"alice","N":9,"Level":"High","Price":{"$numberDecimal":"99.99"},"D":3.0,"When":{"$date":"2019-01-01T00:00:00.0000000Z"},"Tags":[],"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0},{"_id":4,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}]}]
+sql SELECT $ FROM p WHERE => EX LiteException(203): Unexpected token `[EOF]` in position 22.
+sql SELECT $ INTO z FROM p => [4]
+sql SELECT $.Tags[*] FROM p => [{"Tags":["a","b"]},{"Tags":["B"]},{"Tags":[]},{"Tags":[]}]
+sql ANALYZE p => EX LiteException(203): Unexpected token `ANALYZE` in position 1.
+sql select _id from p where Tags[*] any = 'b' => [{"_id":1},{"_id":2}]
+sql SELECT _id FROM p WHERE Name = null => [{"_id":4}]
+sql SELECT _id FROM p WHERE N IN [1,9] => [{"_id":1},{"_id":3}]
+sql SELECT _id FROM p WHERE Level='Mid' OR N=1 => [{"_id":1},{"_id":2}]
+sql SELECT DISTINCT(ARRAY(*.Level)) FROM p => [{"Level":["Low","Mid","High"]}]
+sql SELECT _id FROM p INCLUDE S WHERE _id=1 => [{"_id":1}]
+li Contains => [1,3]
+li Tags.Contains => [1,2]
+li Tags.Any => [1,2]
+li Tags.Count => [1]
+li Tags.Count() => [1]
+li When => [1,2]
+li When.Year => [1]
+li When.Date => [1]
+li AddDays => [2]
+li bool => [1]
+li !bool => [2,3,4]
+li null => [4]
+li IsNullOrEmpty => [4]
+li Length => [2,3]
+li sub => [1]
+li dict => [1]
+li ternary => [1,3]
+li coalesce => [2,4]
+li math => [2,3]
+li concat => [bob!,Élan!,alice!,!]
+li ToString => [1]
+li dec* => [1,3]
+li dec>dbl => [3]
+li int/dbl => [1.5]
+li orderby dt => [2,1,3,4]
+li orderby2 => EX ArgumentException: Multiple OrderBy calls are not supported. Use ThenBy for additional sort keys.
+li skip => [2,3]
+li First/Single => EX InvalidOperationException: Sequence contains no elements|EX InvalidOperationException: Sequence contains more than one element|null
+li idx => EX NotSupportedException: Invalid BsonExpression when converted from Linq expression: x => (x.Name.CompareTo("b") > 0) - Member/method CompareTo(string) is not supported when converting x => (x.Name.CompareTo("b") > 0): x.Name.CompareTo("b")
+li Find(expr)idx null => [1][2,4,1][1,3]
+li Equals => [1]
+li char => []
+li long => [1]
+li closure null => [2,4]
+li closure > null => []
+li Convert enum var int => [2]
+li HasFlag => EX NotSupportedException: Invalid BsonExpression when converted from Linq expression: x => x.Level.HasFlag(Convert(Mid, Enum)) - Member/method HasFlag is not supported when converting x => x.Level.HasFlag(Convert(Mid, Enum)): x.Level.HasFlag(Convert(Mid, Enum))
+li guid => [1,2,3,4]
+li OrderBy enum => [3,1,4,2]
+li Max When => 2021-06-01T00:00:00
+li UpdateMany => 2
+li DeleteMany => 1|3
+QueryAny => [1]
+Query.And/Or => [1,3]
+Query.In => [1,3]
+Query.Contains => [1]
+Query.StartsWith => [1]
+Query.EQ quote => []
+GetPlan => {"name":"_id","expr":"$._id","order":1,"mode":"INDEX SEEK(_id = 1)","cost":1}
+ToDocuments => [{"_id":4,"Level":"Low","Price":{"$numberDecimal":"0"},"D":0.0,"When":{"$date":"0001-01-01T00:00:00.0000000Z"},"Off":{"$date":"0001-01-01T00:00:00.0000000Z"},"Ts":{"$numberLong":"0"},"G":{"$guid":"00000000-0000-0000-0000-000000000000"},"Ch":"a","Fl":false,"L":{"$numberLong":"0"},"F":0.0,"Sh":0}]
+json parse => null|null|null|null|EX LiteException(203): Unexpected token `$b` in position 4.|null|null|null|null|null|EX LiteException(203): Unexpected token `tru` in position 1.|null|null|null
+json write => {"s":"a\"b\né\u2028","d":1E+300,"f":0.1,"i":-1,"dt":{"$date":"9999-12-31T23:59:59.9999999Z"},"arr":[1,"a"]}
+bson conv => 5|6|EX InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.String'.|EX InvalidCastException: Unable to cast object of type 'System.Boolean' to type 'System.String'.|null|0|EX InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.Boolean'.|1.5|null|null|EX InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.String'.|EX InvalidCastException: Unable to cast object of type 'System.String' to type 'System.Int32'.|True|1|6.5|null|0001-01-01T00:00:00
+doc eq => True|-1|True|{"b":1,"a":2}
+bsonser => 23-00-00-00-10-5F-69-64-00-01-00-00-00-02-73-00-03-00-00-00-C3-A9-00-09-64-00-00-E8-66-5E-6F-01-00-00-00
+maxkey => EX LiteException(111): Index key must be less than 1023 bytes.
+bigdoc => EX LiteException(0): Document size exceed 16683050 limit
+id null => EX LiteException(204): Invalid BSON data type 'Null' on field '_id'.
+id minvalue => EX LiteException(204): Invalid BSON data type 'MinValue' on field '_id'.
+insert null => EX ArgumentNullException: Value cannot be null. (Parameter 'entity')
+insertbulk => 6000|6004
+GetCollection() => P|Int32
+drop/recreate => null
+index names => [{"name":"_id","expression":"$._id"},{"name":"SX","expression":"$.S.X"},{"name":"Tags","expression":"$.Tags[*]"},{"name":"MAPTags","expression":"MAP($.Tags[*]=>@)"}]
+utcdate => Local|True|Utc|True
+datetime ms => 637134336001230000
+rebuild null pwd removes enc => EX LiteException(217): This data file is encrypted and needs a password to open|enc opens 1
+SQL rebuild null pwd => EX LiteException(217): This data file is encrypted and needs a password to open
+engine direct ctor => 1
+Query ToSQL => SELECT $ FROM x LIMIT 5
+Shared engine ctor => ok
+filestream => a b|null|EX LiteException(101): File 'zz' not found.
+exit 0

@@ -1,0 +1,37 @@
+using System;using System.Collections.Generic;using System.IO;using System.Linq;using LiteDB;
+class P{
+ static Random r; static StreamWriter o;
+ static BsonValue Id(){ switch(r.Next(12)){case 0:return new BsonValue("s"+(char)('A'+r.Next(4))+r.Next(30));case 1:return new BsonValue("s"+(char)('a'+r.Next(4))+r.Next(30));case 2:return new BsonValue((long)r.Next(400));case 3:return new BsonValue(new DateTime(2020,1,1,0,0,0,DateTimeKind.Utc).AddDays(r.Next(100)));case 4:return new BsonArray(new BsonValue[]{r.Next(10),r.Next(10)});case 5:return new BsonDocument{["a"]=r.Next(10),["b"]=r.Next(5)};case 6:return new BsonValue(r.Next(2)==0);default:return new BsonValue(r.Next(400));}}
+ static BsonValue Val(){ switch(r.Next(9)){case 0:return BsonValue.Null;case 1:return new BsonValue("n"+(char)((r.Next(2)==0?'a':'A')+r.Next(5)));case 2:{var a=new BsonArray();var n=r.Next(4);for(int i=0;i<n;i++)a.Add(r.Next(6));return a;}case 3:return new BsonDocument{["x"]=r.Next(5)};default:return new BsonValue(r.Next(40));}}
+ static BsonDocument Doc(){var d=new BsonDocument{["_id"]=Id()}; if(r.Next(5)>0)d["n"]=Val(); if(r.Next(3)>0)d["tags"]=Val(); d["u"]=r.Next(100000); d["pad"]=new string('p',r.Next(30)==0?r.Next(20000):r.Next(300)); return d;}
+ static void T(string n,Func<object> f){ string s; try{ s=Convert.ToString(f()); }catch(Exception e){ s="EX "+e.GetType().Name+" "+((e as LiteException)?.ErrorCode)+" "+e.Message+(e is LiteException q&&q.ErrorCode==999||Environment.GetEnvironmentVariable("ST")!=null?"\n"+e.StackTrace:""); } o.WriteLine(n+" => "+s); }
+ static string J(IEnumerable<BsonDocument> x){ var l=x.Select(d=>{var s=JsonSerializer.Serialize(d); return s.Length>200?s.Substring(0,60)+"#"+s.Length+"#"+H(s):s;}).ToList(); return l.Count+": "+(l.Count>40? H(string.Join("|",l)) : string.Join("|",l)); }
+ static string H(string s){ ulong h=14695981039346656037; foreach(var c in s){h^=c;h*=1099511628211;} return h.ToString("x");}
+ static string Pred(){ string[] op={"<","<=",">",">=","=","!="}; var v=Id(); string lit=JsonSerializer.Serialize(v);
+  switch(r.Next(9)){case 0:case 1:case 2:case 3:return "_id "+op[r.Next(r.Next(3)==0?6:4)]+" "+lit; case 4:return "n "+op[r.Next(6)]+" "+JsonSerializer.Serialize(Val()); case 5:return "tags[*] ANY "+op[r.Next(6)]+" "+r.Next(6); case 6:return "_id ANY "+op[r.Next(4)]+" "+lit; case 7:return "_id BETWEEN "+r.Next(200)+" AND "+(200+r.Next(200)); default: return "n > "+r.Next(20)+" AND u < "+r.Next(100000);} }
+ static void Main(string[] a){ int seed=int.Parse(a[1]); r=new Random(seed); o=new StreamWriter(a[0]){AutoFlush=true}; var extra=a[2]=="none"?"":a[2]; var dir=Directory.CreateTempSubdirectory("dfz").FullName;
+  var cs="filename="+Path.Combine(dir,"t.db")+(seed%3==0?";password=x":"")+(seed%2==0?";collation=en-US/IgnoreCase":"")+(r.Next(2)==0?"":"")+extra;
+  var db=new LiteDatabase(cs); 
+  for(int k=0;k<260;k++){ var c=db.GetCollection("c"+r.Next(2)); int w=r.Next(16); bool tx=r.Next(8)==0; if(tx)T("begin",()=>db.BeginTrans());
+   switch(w){
+    case 0:case 1:{var ds=Enumerable.Range(0,r.Next(60)).Select(_=>Doc()).ToList(); int n=0; T("ups",()=>{foreach(var d in ds) if(c.Upsert(d))n++; return n;});break;}
+    case 2:T("ins",()=>c.Insert(Doc()));break;
+    case 3:case 4:case 5:{var p=Pred(); T("delmany "+p,()=>c.DeleteMany(p));break;}
+    case 6:{var id=Id(); var op=new[]{"<","<=",">",">="}[r.Next(4)]; T("delparam "+op+JsonSerializer.Serialize(id),()=>c.DeleteMany("_id "+op+" @0",id));break;}
+    case 7:{var i=r.Next(4); T("ens"+i,()=> i==0?c.EnsureIndex("n","$.n"):i==1?c.EnsureIndex("tags","$.tags[*]"):i==2?c.EnsureIndex("un","$.u",true):c.EnsureIndex("low","LOWER($.n)"));break;}
+    case 8:{var i=new[]{"n","tags","un","low"}[r.Next(4)];T("drop"+i,()=>r.Next(3)==0?c.DropIndex(i):false);break;}
+    case 9:{var p=Pred(); var x=r.Next(3); var t=new[]{"{n:"+r.Next(40)+"}","{tags:[1,2,"+r.Next(9)+"]}","{n:null,q:UPPER(STRING(n))}"}[x]; T("updmany "+t+p,()=>c.UpdateMany(t,p));break;}
+    case 10:{var d=Doc(); T("upd",()=>c.Update(d));break;}
+    case 11:{var p=Pred(); int l=r.Next(1,50),s=r.Next(2)==0?0:r.Next(20); T("find "+p+" skip "+s+" lim "+l,()=>J(c.Query().Where(p).OrderBy("_id").Skip(s).Limit(l).ToEnumerable()));break;}
+    case 12:{var p="u < "+r.Next(110000)+(r.Next(2)==0?"":" AND n != null"); int l=r.Next(1,400); T("scan "+p+l,()=>J(c.Query().Where(p).Limit(l).ToEnumerable()));break;}
+    case 13:{var p=Pred(); T("cnt "+p,()=>c.Count(p)+"/"+c.Exists(p));break;}
+    case 14:{var p=Pred(); T("sel "+p,()=>J(c.Query().Where(p).OrderBy("_id").Select("{a:_id,n,t:tags}").ToEnumerable()));break;}
+    default:{T("agg",()=>J(c.Query().Where("n != null").GroupBy("n").Select("{k:@key,c:COUNT(*)}").ToEnumerable()));break;}
+   }
+   if(tx){ var cm=r.Next(2)==0; T(cm?"commit":"rollback",()=>cm?db.Commit():db.Rollback()); }
+   if(k%20==19){ foreach(var n in new[]{"c0","c1"}){var q=db.GetCollection(n); T("all",()=>J(q.Query().OrderBy("_id").ToEnumerable())); } }
+   if(k%60==59){ if(r.Next(2)==0)T("ckpt",()=>{db.Checkpoint();return 1;}); db.Dispose(); db=new LiteDatabase(cs);} 
+   if(k==130) T("rebuild",()=>{db.Rebuild();return 1;});
+  }
+  db.Dispose(); o.Dispose(); Directory.Delete(dir,true);
+ }}

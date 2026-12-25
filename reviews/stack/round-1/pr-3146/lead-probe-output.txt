@@ -1,0 +1,36 @@
+== v5 case a
+   186 ms [long] transaction open
+    43 ms [open] opened
+  8205 ms [long] committed
+  6234 ms [open] count 2
+== v6 case a
+    45 Warning(s)
+    0 Error(s)
+
+Time Elapsed 00:00:07.25
+== v6 case a
+   212 ms [long] transaction open
+  5071 ms [open] IOException: Protected Shared storage validation timed out.
+  8232 ms [long] committed
+== late2 linger 0
+   459 ms [late2] db disposed forupdate
+   470 ms [late2] reader.Dispose forupdate: System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'SharedMemoryMap'.
+   at LiteDB.Client.Shared.SharedMemoryMap.Require(Int64 offset, Int64 count) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedMemoryMap.cs:line 183
+   at LiteDB.Client.Shared.SharedMemoryMap.Load(Int64 offset) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedMemoryMap.cs:line 45
+   at LiteDB.Client.Shared.SharedWriterRequests.HasPressure(Int64 now) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedWriterRequests.cs:line 169
+   at LiteDB.Client.Shared.SharedWriterTenure.ShouldEnd(Boolean boundary, TimeSpan idle) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedWriterTenure.cs:line 67
+   at LiteDB.Client.Shared.SharedMutexPin.Exit(Boolean hold) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedMutexPin.cs:line 271
+   at LiteDB.SharedEngine.CloseDatabase(SharedMutexPin use, Boolean hold, Int32 generation, Boolean waitForStopped) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedEngine.cs:line 241
+   at LiteDB.SharedEngine.<>c__DisplayClass186_0.<QueryUnderMutex>b__0() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedEngine.Query.cs:line 192
+   at LiteDB.SharedEngine.<>c__DisplayClass16_0.<RetainingReader>b__2() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedEngine.Calls.cs:line 146
+   at LiteDB.Client.Shared.SharedReaderCleanup.Close() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedReaderCleanup.cs:line 131
+   at LiteDB.Client.Shared.SharedReaderCleanup.Dispose() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedReaderCleanup.cs:line 123
+   at LiteDB.SharedDataReader.Close() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedDataReader.cs:line 94
+   at LiteDB.SharedDataReader.Dispose(Boolean disposing) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedDataReader.cs:line 87
+   at LiteDB.SharedDataReader.Dispose() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedDataReader.cs:line 67
+   at LiteDB.UnboundEngine.Reader.Dispose() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Engine/UnboundEngine.cs:line 71
+   at Program.<Main>$(String[] args) in /tmp/scratchpad/probe-v6/Program.cs:line 34
+Unhandled exception. LiteDB.LiteException: Current transaction contains open cursors. Close cursors before run Commit()
+   at LiteDB.Engine.LiteEngine.Commit() in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Engine/Engine/Transaction.cs:line 52
+   at LiteDB.SharedEngine.CompleteTransaction(Boolean commit) in ~/.t3/worktrees/LiteDB/t3-60b39b25-1629f5f150c50b37/LiteDB/Client/Shared/SharedEngine.Transactions.cs:line 148
