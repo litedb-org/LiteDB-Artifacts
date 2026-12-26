@@ -1,0 +1,62 @@
+using System;using System.Collections.Generic;using System.IO;using System.Linq;using System.Threading;using System.Threading.Tasks;
+using LiteDB.Engine;using LiteDB.Tests;using Xunit;using Xunit.Abstractions;
+namespace LiteDB.Internals{
+public class ZR17_Tests{
+ readonly ITestOutputHelper _o; public ZR17_Tests(ITestOutputHelper o)=>_o=o;
+ const int B=4096;
+ class Dev{ public string Path; public byte[] Durable=new byte[0]; public Dictionary<int,byte[]> Lost=new(); public bool Err;
+  public int Losses,Reports,Syncs,Beside,Running;
+  public byte[] Read(){ if(!File.Exists(Path))return null; using var f=new FileStream(Path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete); var m=new MemoryStream(); f.CopyTo(m); return m.ToArray(); }
+  static byte[] Blk(byte[] a,int i){var b=new byte[B]; if(i*B<a.Length)Buffer.BlockCopy(a,i*B,b,0,Math.Min(B,a.Length-i*B)); return b;}
+  public void Lose(Random r){ lock(this){ var s=Read(); if(s==null)return; int n=0; for(int i=0;i*B<s.Length;i++){var b=Blk(s,i); if(!b.AsSpan().SequenceEqual(Blk(Durable,i))&&!Lost.ContainsKey(i)){Lost[i]=b;n++;}} if(n>0){Err=true;Losses++;} } }
+  public int Sync(Func<int> delay){ 
+    lock(this){Syncs++; if(++Running>1)Beside++;}
+    var s=Read(); Thread.Sleep(delay());
+    lock(this){ Running--; if(s==null)return 0; var img=new byte[s.Length];
+      for(int i=0;i*B<s.Length;i++){ var b=Blk(s,i); if(Lost.TryGetValue(i,out var l)){ if(b.AsSpan().SequenceEqual(l)) b=Blk(Durable,i); else Lost.Remove(i);} Buffer.BlockCopy(b,0,img,i*B,Math.Min(B,s.Length-i*B)); }
+      if(Err){Err=false;Reports++; Durable=img; return 5;}
+      Durable=img; return 0; } }
+  public void Again(long p,int c){ lock(this) for(var i=(int)(p/B);i<=(p+c-1)/B;i++)Lost.Remove(i); }
+ }
+ [Theory][InlineData(4)][InlineData(2)][InlineData(1)]
+ public void Stress(int syncs){
+  int seed0=int.Parse(Environment.GetEnvironmentVariable("ZSEED")??"1"); var problems=new List<string>(); int acks=0,fails=0,loss=0,rep=0,beside=0,rounds=0,stage=0;
+  var until=DateTime.UtcNow.AddSeconds(50);
+  for(int seed=seed0;DateTime.UtcNow<until&&problems.Count<5;seed++){
+   using var tf=new TempFile(); using var c1=new TempFile(); 
+   var log=new Dev{Path=FileHelper.GetLogFile(tf.Filename)}; var data=new Dev{Path=tf.Filename};
+   var acked=new HashSet<int>(); var next=0; var rnd=new Random(seed);
+   NativeFileSync.SimulateErrno=p=>{ int d; lock(rnd)d=rnd.Next(4); return p==log.Path?log.Sync(()=>d):p==data.Path?data.Sync(()=>0):0; };
+   DiskService.WrittenAgain=(p,a,c)=>{ if(p==log.Path)log.Again(a,c); else if(p==data.Path)data.Again(a,c); };
+   try{
+    for(int round=0;round<5;round++){ rounds++;
+     LiteEngine e; try{ e=new LiteEngine(new EngineSettings{Filename=tf.Filename,CheckpointSyncs=syncs,CheckpointSyncsExperimental=syncs!=4}); }catch(Exception x) when(x is IOException){ continue; }
+     var db=new LiteDatabase(e,disposeOnClose:false); try{db.CheckpointSize=rnd.Next(5,40);}catch(IOException){ try{e.Dispose();}catch{} continue;}
+     var stop=false; int doom; lock(rnd)doom=rnd.Next(3);
+     if(doom==1) e.CheckpointStage=s=>{ bool f; lock(rnd)f=rnd.Next(60)==0; if(f){Interlocked.Increment(ref stage);throw new IOException("stage "+s);} };
+     var ts=Enumerable.Range(0,6).Select(t=>{var r=new Random(seed*100+round*10+t);return Task.Factory.StartNew(()=>{
+       for(int k=0;k<40&&!Volatile.Read(ref stop);k++){ var id=Interlocked.Increment(ref next);
+        try{ if(t==5&&r.Next(3)==0){ using var rd=db.GetCollection("r0").Query().ToEnumerable().GetEnumerator(); rd.MoveNext(); Thread.Sleep(r.Next(3)); continue; }
+          if(r.Next(25)==0)db.Checkpoint();
+          db.GetCollection("r"+r.Next(3)).Insert(new BsonDocument{["_id"]=id,["x"]=new string('x',r.Next(100,9000))}); lock(acked)acked.Add(id); }
+        catch(Exception){ Interlocked.Increment(ref fails); if(Volatile.Read(ref stop))break; if(r.Next(4)==0)break; } } },TaskCreationOptions.LongRunning);}).ToArray();
+     int w; lock(rnd)w=rnd.Next(2,60); Thread.Sleep(w);
+     if(doom==0) log.Lose(rnd);
+     if(rnd.Next(2)==0){Thread.Sleep(rnd.Next(4)); try{e.Dispose();}catch{} }
+     if(!Task.WaitAll(ts,60000)){problems.Add($"seed {seed} HANG");return_:;break;}
+     stop=true; 
+     void Verify(string at){ byte[] d,l; lock(log)l=log.Durable; lock(data)d=data.Durable; HashSet<int> a; lock(acked)a=new(acked);
+       File.WriteAllBytes(c1.Filename,d); var lf=FileHelper.GetLogFile(c1.Filename); if(l.Length>0)File.WriteAllBytes(lf,l); else File.Delete(lf);
+       var h=NativeFileSync.SimulateErrno; 
+       try{ using var v=new LiteDatabase(c1.Filename); var f=new HashSet<int>(); foreach(var n in new[]{"r0","r1","r2"})foreach(var x in v.GetCollection(n).FindAll())f.Add(x["_id"].AsInt32);
+         var miss=a.Where(x=>!f.Contains(x)).ToList(); if(miss.Count>0)problems.Add($"seed {seed} round {round} doom {doom} {at}: missing {miss.Count}/{a.Count}"); }
+       catch(Exception x){ if(a.Count>0)problems.Add($"seed {seed} round {round} doom {doom} {at}: {x.GetType().Name} {x.Message}"); } }
+     Verify("before close"); try{e.Dispose();}catch{} Verify("after close");
+     if(!File.Exists(log.Path)) lock(log){log.Lost.Clear();log.Err=false;}
+    }
+    acks+=acked.Count; loss+=log.Losses;rep+=log.Reports;beside+=log.Beside;
+   } finally{NativeFileSync.SimulateErrno=null;DiskService.WrittenAgain=null;}
+  }
+  var sum=$"rounds {rounds} acks {acks} fails {fails} losses {loss} reports {rep} beside {beside} stage {stage}\n"+string.Join("\n",problems);
+  File.AppendAllText("/tmp/review-out/r17-1.stress.txt",$"syncs {syncs}: {sum}\n"); _o.WriteLine(sum); Assert.Empty(problems);
+ }}}

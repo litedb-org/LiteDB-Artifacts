@@ -1,0 +1,50 @@
+#if DEBUG || TESTING
+using System;
+using System.IO;
+using LiteDB.Engine;
+using LiteDB.Tests.Internals;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    /// Real ext4 (errors=remount-ro) at ZDIR; ZTRIG is its trigger_fs_error file.
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZReal_Tests
+    {
+        readonly ITestOutputHelper _o; public ZReal_Tests(ITestOutputHelper o) => _o = o;
+        static void Trigger() => File.WriteAllText(Environment.GetEnvironmentVariable("ZTRIG"), "1");
+        [Fact]
+        public void Run()
+        {
+            var mode = Environment.GetEnvironmentVariable("ZMODE");
+            var file = Path.Combine(Environment.GetEnvironmentVariable("ZDIR"), "z.db");
+            var log = FileHelper.GetLogFile(file);
+            if (mode == "verify")
+            {
+                using var v = new LiteDatabase(new ConnectionString { Filename = file });
+                _o.WriteLine("RESULT after remount: rows=" + v.GetCollection("rows").Count());
+                return;
+            }
+            var direct = mode.StartsWith("direct");
+            var optout = mode.EndsWith("optout");
+            var cs = new ConnectionString { Filename = file, Connection = direct ? ConnectionType.Direct : ConnectionType.Shared, SharedOneFile = mode.StartsWith("one"), DurableCommits = !optout };
+            using (var seed = new LiteDatabase(new ConnectionString { Filename = file })) { seed.CheckpointSize = 0; seed.GetCollection("rows").Insert(Row(1)); seed.Checkpoint(); seed.CheckpointSize = optout ? 1 : 0; }
+            LiteEngine engine = null;
+            LiteDatabase db;
+            if (direct) { engine = new LiteEngine(new EngineSettings { Filename = file, DurableCommits = !optout }); db = new LiteDatabase(engine); }
+            else db = new LiteDatabase(cs);
+            if (!optout && !mode.Contains("fresh")) db.GetCollection("rows").Insert(Row(2)); // synced by this connection
+            var fired = false; var syncs = 0;
+            if (optout && direct) engine.CheckpointStage = s => { if (!fired) { fired = true; Trigger(); } };
+            else NativeFileSync.SimulateInterrupt = p => { if (p == log) { syncs++; if (!fired) { fired = true; Trigger(); } } return false; };
+            var e = Record.Exception(() => db.GetCollection("rows").Insert(Row(3)));
+            NativeFileSync.SimulateInterrupt = null;
+            _o.WriteLine($"RESULT {mode}: fired={fired} insert={(e == null ? "SUCCESS" : e.GetType().Name + ": " + e.Message)}");
+            var n = Record.Exception(() => db.GetCollection("rows").Count());
+            _o.WriteLine($"RESULT next call: {n?.Message} / {n?.InnerException?.Message} hr={n?.InnerException?.HResult}");
+            Record.Exception(() => db.Dispose());
+        }
+    }
+}
+#endif

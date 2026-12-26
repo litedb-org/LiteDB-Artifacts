@@ -1,0 +1,65 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using FluentAssertions;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZR184_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public ZR184_Tests(ITestOutputHelper o) => _o = o;
+        [Theory]
+        [InlineData("bare")]
+        [InlineData("unix-shape")]
+        [InlineData("real-dotnet")]
+        public void Denied(string how)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            Exception real = null;
+            using (var tmp = new TempFile())
+            {
+                File.WriteAllText(tmp.Filename, "x");
+                using var h = new FileStream(tmp.Filename, FileMode.Open, FileAccess.Read);
+                using var sf = new Microsoft.Win32.SafeHandles.SafeFileHandle(h.SafeFileHandle.DangerousGetHandle(), false);
+                // write on a read-only descriptor: EBADF, as .NET maps it
+                real = Record.Exception(() => RandomAccess.Write(sf, new byte[1], 0));
+            }
+            _o.WriteLine($"{real?.GetType()} inner {real?.InnerException?.GetType()} {real?.InnerException?.HResult}");
+            Exception f = how == "bare" ? new UnauthorizedAccessException("denied")
+                : how == "unix-shape" ? new UnauthorizedAccessException("denied", new IOException("Permission denied", 13)) : real;
+            using var engine = new LiteEngine(file.Settings(durable: false));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            engine.CheckpointStage = stage => { if (stage == "before-index-lock") throw f; };
+            var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            _o.WriteLine($"{how}: insert -> {insert?.GetType().Name ?? "saved"}");
+        }
+        [Theory]
+        [InlineData(4)]
+        [InlineData(2)]
+        [InlineData(1)]
+        public void VolatileSyncs(int mode)
+        {
+            for (var failing = 0; failing <= 3; failing++)
+            {
+                using var file = new SeededFile(null);
+                using var data = new FileStream(file.Filename, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
+                using var engine = new LiteEngine(new EngineSettings { DataStream = data, CheckpointSyncs = mode, CheckpointSyncsExperimental = true });
+                using var db = new LiteDatabase(engine, disposeOnClose: false);
+                db.CheckpointSize = 1;
+                db.GetCollection("rows").Insert(Row(1));
+                var syncs = 0;
+                using (new SyncErrno(path => ++syncs == failing ? 5 : 0))
+                {
+                    var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(2)));
+                    _o.WriteLine($"mode {mode} failing {failing}: syncs {syncs}, insert -> {insert?.GetType().Name ?? "saved"}");
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,98 @@
+#if DEBUG || TESTING
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using FluentAssertions;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZReview_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public ZReview_Tests(ITestOutputHelper o) => _o = o;
+        static readonly DateTime Old = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        static SeededFile Killed(string password, bool checkpointed = true)
+        {
+            using var source = new SeededFile(password);
+            using var db = source.Open(ConnectionType.Direct);
+            db.CheckpointSize = 0;
+            db.GetCollection("rows").Insert(Row(0));
+            if (checkpointed) db.Checkpoint();
+            db.GetCollection("rows").Insert(Row(1));
+            var file = new SeededFile(password);
+            File.WriteAllBytes(file.Filename, TempFile.ReadAllBytesShared(source.Filename));
+            File.WriteAllBytes(file.Log, TempFile.ReadAllBytesShared(source.Log));
+            return file;
+        }
+
+        // A killed process left unsynced frames. The first device sync of the log fails once (it alone gets the report).
+        // By the next successful sync the frames must have been written again.
+        [Theory]
+        [InlineData(null, true, true)] [InlineData(null, false, true)] [InlineData("secret", true, true)] [InlineData("secret", false, true)]
+        [InlineData(null, true, false)] [InlineData(null, false, false)] [InlineData("secret", true, false)] [InlineData("secret", false, false)]
+        public void Recovery(string password, bool oneFile, bool readFirst)
+        {
+            using var file = Killed(password);
+            File.SetLastWriteTimeUtc(file.Log, Old);
+            var log = new List<string>(); var failed = 0; var bad = false;
+            using (new SyncErrno(p =>
+            {
+                if (p != file.Log) return 0;
+                var rewritten = File.GetLastWriteTimeUtc(file.Log).Year != 2020;
+                if (failed++ == 0) { log.Add("EIO"); File.SetLastWriteTimeUtc(file.Log, Old); return 5; }
+                log.Add("ok rewritten=" + rewritten); if (!rewritten) bad = true;
+                return 0;
+            }))
+            {
+            if (oneFile) log.Add("open: " + Record.Exception(() => { using var x = file.Open(ConnectionType.Shared, true, true); })?.Message);
+            using (var a = file.Open(ConnectionType.Shared, true, oneFile))
+            using (var b = file.Open(ConnectionType.Shared, true, oneFile))
+            {
+                void Try(string n, Action x) => log.Add(n + ": " + (Record.Exception(x)?.Message ?? "done"));
+                if (readFirst) { Try("read a", () => log.Add("n=" + a.GetCollection("rows").Count())); Try("read b", () => log.Add("n=" + b.GetCollection("rows").Count())); }
+                Try("insert a", () => a.GetCollection("rows").Insert(Row(2)));
+                Try("insert b", () => b.GetCollection("rows").Insert(Row(3)));
+                Try("read b", () => log.Add("n=" + b.GetCollection("rows").Count()));
+            }
+            }
+            _o.WriteLine(string.Join("\n", log));
+            bad.Should().BeFalse(); failed.Should().BeGreaterThan(1);
+        }
+
+        // The creation's sync of the data file fails, and so does the first one of the next open. Then the device is well.
+        [Theory] [InlineData(null)] [InlineData("secret")]
+        public void Header(string password)
+        {
+            using var file = new SeededFile(password);
+            var log = new List<string>(); var syncs = 0; var lost = false;
+            using (new SyncErrno(p =>
+            {
+                if (p != file.Filename) return 0;
+                var ctor = Environment.StackTrace.Contains("AesStream..ctor");
+                if (syncs == 0 && ctor) return 0; // the hidden page is created
+                if (++syncs <= 2) { log.Add("EIO " + (Environment.StackTrace.Contains("AesStream..ctor") ? "at AesStream..ctor" : "at SyncCreation")); File.SetLastWriteTimeUtc(p, Old); return 5; }
+                log.Add("ok, written again since the last failure=" + (File.GetLastWriteTimeUtc(p).Year != 2020));
+                return 0;
+            }))
+                for (var i = 1; i < 5; i++)
+                    log.Add("insert: " + (Record.Exception(() => { using var db = file.Open(ConnectionType.Direct); db.CheckpointSize = 0; db.GetCollection("rows").Insert(Row(i)); lost = File.GetLastWriteTimeUtc(file.Filename).Year == 2020; File.Copy(file.Log, file.Filename + ".l", true); File.Copy(file.Filename, file.Filename + ".d", true); })?.Message ?? "acknowledged"));
+            using (var image = new SeededFile(password))
+            {
+                var data = File.ReadAllBytes(file.Filename + ".d");
+                if (lost) Array.Clear(data, 0, data.Length);
+                File.WriteAllBytes(image.Filename, data); File.Copy(file.Filename + ".l", image.Log);
+                log.Add("power loss: " + (Record.Exception(() => { using var db = image.Open(ConnectionType.Direct); log.Add("rows " + db.GetCollection("rows").Count()); })?.Message ?? "opened"));
+            }
+            File.Delete(file.Filename + ".l"); File.Delete(file.Filename + ".d");
+            _o.WriteLine(string.Join("\n", log));
+            lost.Should().BeFalse();
+        }
+    }
+}
+#endif

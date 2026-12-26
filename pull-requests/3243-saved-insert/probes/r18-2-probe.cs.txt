@@ -1,0 +1,143 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Internals;
+using Xunit;
+
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZR18Stress_Tests
+    {
+        class SyncRec { public long Begin, End; public bool Failed; public HashSet<int> Ids; }
+
+        static void Nap(int ms) { var w = System.Diagnostics.Stopwatch.StartNew(); while (w.ElapsedMilliseconds < ms) Thread.Yield(); }
+        [Fact]
+        public void Stress()
+        {
+            var seconds = int.Parse(Environment.GetEnvironmentVariable("ZSEC") ?? "60");
+            var seed0 = int.Parse(Environment.GetEnvironmentVariable("ZSEED") ?? "1");
+            var end = DateTime.UtcNow.AddSeconds(seconds);
+            var bad = new List<string>(); var stats = new Dictionary<string, int>();
+            void Stat(string k) { stats.TryGetValue(k, out var v); stats[k] = v + 1; }
+            for (var seed = seed0; DateTime.UtcNow < end && bad.Count < 40; seed++)
+            {
+                var rnd = new Random(seed);
+                var password = rnd.Next(5) == 0 ? "pw" : null;
+                using var file = new TempFile();
+                using (var db = new LiteDatabase(new ConnectionString { Filename = file.Filename, Password = password }))
+                {
+                    foreach (var c in new[] { "a", "b", "c" }) db.GetCollection(c).Insert(new BsonDocument { ["_id"] = 0, ["p"] = "seed" });
+                    db.CheckpointSize = new[] { 1, 1, 5, 30 }[rnd.Next(4)];
+                }
+                var log = NativeFileSyncCollection.LogPath(file.Filename);
+                var kind = new[] { "none", "log-sync", "log-sync", "data-sync", "data-full", "data-eio", "wal-full", "damage", "refused", "refused-eio" }[rnd.Next(10)];
+                var at = rnd.Next(1, 40); var dispose = rnd.Next(3) != 0; var disposeAfter = rnd.Next(0, 40);
+                var interrupt = rnd.Next(4) == 0; var delay = rnd.Next(0, 4); var jitter = rnd.Next(2) == 0;
+                long clock = 0; int hits = 0, fired = 0, logFails = 0;
+                var recs = new ConcurrentQueue<SyncRec>();
+                var results = new ConcurrentDictionary<int, (long At, Exception Ex)>();
+                bool Hit() { if (Interlocked.Increment(ref hits) < at) return false; Interlocked.Increment(ref fired); return true; }
+                bool Once() => Interlocked.Increment(ref hits) == at && Interlocked.Increment(ref fired) > 0;
+                HashSet<int> Scan()
+                {
+                    using var f = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var b = new byte[f.Length]; var n = f.Read(b, 0, b.Length); var t = Encoding.Latin1.GetString(b, 0, n);
+                    var set = new HashSet<int>();
+                    for (var i = t.IndexOf("ID=", StringComparison.Ordinal); i >= 0; i = t.IndexOf("ID=", i + 3, StringComparison.Ordinal))
+                    { if (i + 11 <= t.Length && int.TryParse(t.Substring(i + 3, 8), out var id)) set.Add(id); }
+                    return set;
+                }
+                var engine = new LiteEngine(new EngineSettings { Filename = file.Filename, Password = password });
+                var dbx = new LiteDatabase(engine, disposeOnClose: false);
+                var cap = new ThreadLocal<HashSet<int>>(); engine.SimulateCrashPoint = p => { if (p == "wal-before-batch-flush" && password == null) cap.Value = Scan();  if (jitter && Random.Shared.Next(6) == 0) Nap(Random.Shared.Next(3)); };
+                dbx.GetCollection("a").Insert(new BsonDocument { ["_id"] = -1 }); engine.SimulateDataWriteFail = p => {
+                    if (kind == "data-full" && Once()) throw new IOException("full", 28);
+                    if (kind == "data-eio" && Once()) throw new IOException("eio", 5);
+                    if (kind == "damage" && Once()) throw new LiteException(LiteException.CHECKSUM_MISMATCH, "dmg"); };
+                engine.SimulateDiskWriteFail = p => { if (kind == "wal-full" && Once()) throw new IOException("full", 28); };
+                NativeFileSync.SimulateErrno = path =>
+                {
+                    if (path == log)
+                    {
+                        var r = new SyncRec { Begin = Interlocked.Increment(ref clock) };
+                        var now = password == null ? Scan() : null; r.Ids = cap.Value ?? now; cap.Value = null;
+                        if (delay > 0) Nap(Random.Shared.Next(delay));
+                        // error is given once (Once) : later syncs succeed
+                        r.Failed = kind == "log-sync" && Once();
+                        if (r.Failed) Interlocked.Increment(ref logFails);
+                        if (delay > 0) Nap(Random.Shared.Next(delay));
+                        r.End = Interlocked.Increment(ref clock); for (;;) try { recs.Enqueue(r); break; } catch (ThreadInterruptedException) { }
+                        if (kind == "refused" && Hit()) { r.Failed = false; r.Ids = new HashSet<int>(); return 22; } return r.Failed ? 5 : 0;
+                    }
+                    if (path == file.Filename && kind == "data-sync" && Once()) return 5;
+                    return 0;
+                };
+                var go = new ManualResetEventSlim();
+                var threads = Enumerable.Range(0, 4).Select(t => new Thread(() =>
+                {
+                    var r = new Random(seed * 10 + t); try { go.Wait(); } catch (ThreadInterruptedException) { }
+                    for (var i = 1; i <= 12; i++)
+                    {
+                        var id = (t + 1) * 1000 + i; Exception ex = null;
+                        var col = new[] { "a", "b", "c" }[r.Next(3)];
+                        var doc = new BsonDocument { ["_id"] = id, ["p"] = "ID=" + id.ToString("D8") };
+                        try
+                        {
+                            if (r.Next(3) == 0) { dbx.BeginTrans(); dbx.GetCollection(col).Insert(doc); if (!dbx.Commit()) throw new Exception("commit=false"); }
+                            else dbx.GetCollection(col).Insert(doc);
+                        }
+                        catch (Exception e) { ex = e; }
+                        var stamp = Interlocked.Increment(ref clock); for (;;) try { results[id] = (stamp, ex); break; } catch (ThreadInterruptedException) { }
+                        if (ex != null && engine.StorageUncertain) break;
+                        if (ex != null) { try { dbx.Rollback(); } catch { } }
+                    }
+                }) { IsBackground = true }).ToArray();
+                foreach (var t in threads) t.Start();
+                go.Set();
+                if (interrupt) { Thread.Sleep(rnd.Next(10)); threads[rnd.Next(4)].Interrupt(); }
+                Thread disposer = null;
+                if (dispose) { disposer = new Thread(() => { Thread.Sleep(disposeAfter); try { engine.Dispose(); } catch { } }) { IsBackground = true }; disposer.Start(); }
+                var tag = $"seed={seed} kind={kind} at={at} disp={dispose}/{disposeAfter} pw={password} intr={interrupt} delay={delay} jit={jitter}";
+                foreach (var t in threads.Concat(disposer == null ? Array.Empty<Thread>() : new[] { disposer }))
+                    if (!t.Join(30000)) { NativeFileSync.SimulateErrno = null; var more = ""; foreach (var q in threads) more += q.ThreadState + (q.Join(60000) ? " ended;" : " STUCK;"); throw new Exception("DEADLOCK " + tag + " " + more + " res=" + string.Join(",", results.Where(x => x.Value.Ex != null).Select(x => x.Key + ":" + x.Value.Ex.Message))); }
+                try { engine.Dispose(); } catch { }
+                NativeFileSync.SimulateErrno = null;
+                Stat(kind + (fired > 0 ? "+" : "-") + (dispose ? "D" : ""));
+                HashSet<int> found;
+                using (var db = new LiteDatabase(new ConnectionString { Filename = file.Filename, Password = password }))
+                    found = new[] { "a", "b", "c" }.SelectMany(c => db.GetCollection(c).FindAll()).Select(d => d["_id"].AsInt32).ToHashSet();
+                foreach (var r in results)
+                {
+                    if (r.Value.Ex == null && !found.Contains(r.Key)) bad.Add("LOST " + r.Key + " " + tag);
+                    if (r.Value.Ex == null) Stat("ok"); else Stat("err");
+                    if (r.Value.Ex != null && r.Value.Ex.Message == "commit=false") bad.Add("COMMITFALSE " + tag);
+                    if (password != null) continue;
+                    var all = recs.ToArray(); var fail = all.Where(x => x.Failed).OrderBy(x => x.End).FirstOrDefault();
+                    bool Proves(SyncRec x) => !x.Failed && x.Ids.Contains(r.Key) && (fail == null || x.End < fail.Begin);
+                    // wide model: a sync that ended before the failed one ended took no error
+                    var strict = all.Any(x => Proves(x) && x.End < r.Value.At);
+                    var weak = all.Any(x => !x.Failed && x.Ids.Contains(r.Key) && x.End < r.Value.At && (fail == null || x.End < fail.End));
+                    if (r.Value.Ex == null && !weak && !kind.StartsWith("refused")) bad.Add("UNPROVEN " + r.Key + " " + tag);
+                    if (r.Value.Ex != null && strict && !(r.Value.Ex.StackTrace.Contains("PersistAndConfirm") && r.Value.Ex.InnerException == null))
+                    {
+                        var ty = r.Value.Ex.StackTrace.Contains("EnsureDurable") ? "ED " : ""; var m = ty + r.Value.Ex.GetType().Name + ":" + r.Value.Ex.Message.Split('\n')[0].Split("/tmp/")[0];
+                        if (kind == "damage") { Stat("durable-err damage"); continue; }
+                        Stat("DURABLE-BUT-FAILED " + kind + (dispose ? "D " : " ") + m.Substring(0, Math.Min(110, m.Length)));
+                        if (bad.Count < 25) bad.Add("DURFAIL " + r.Key + " " + tag + "\n   " + r.Value.Ex);
+                    }
+                }
+            }
+            File.WriteAllText("/tmp/r2-2-stress-" + seed0 + ".txt", string.Join("\n", stats.Select(x => x.Key + " = " + x.Value)) + "\n\n" + string.Join("\n", bad));
+            bad.Should().BeEmpty();
+        }
+    }
+}
+#endif

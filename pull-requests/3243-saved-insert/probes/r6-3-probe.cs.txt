@@ -1,0 +1,64 @@
+using System; using System.IO; using System.Linq; using System.Collections.Generic; using System.Threading; using LiteDB; using System.Diagnostics.Tracing;
+class Ev:EventListener{ public int N; public string Last; protected override void OnEventSourceCreated(EventSource s){ if(s.Name=="LiteDB.Shared") EnableEvents(s,EventLevel.Warning);} protected override void OnEventWritten(EventWrittenEventArgs e){ if(e.EventId==6){Interlocked.Increment(ref N); Last=string.Join("|",e.Payload.Select(x=>x?.ToString()));} } }
+static class P {
+  static string Dir="/tmp/r2-3/_aot2";
+  static int bad=0;
+  static BsonDocument Row(int id,int size)=>new BsonDocument{["_id"]=id,["t"]=new string('x',size)};
+  static void Sweep(string conn){
+    foreach(var durable in new[]{true,false}) foreach(var pw in new[]{null,"pw"}) foreach(var cp in new[]{1,5,20}) { int ghosts=0,cases=0,lost=0; string msg="";
+     for(int kb=0;kb<=160;kb+=4){
+      foreach(var f in Directory.GetFiles(Dir)) File.Delete(f);
+      var fn=Path.Combine(Dir,"d.db");
+      ConnectionString cs(){ var c=new ConnectionString{Filename=fn,Password=pw,DurableCommits=durable,Connection=conn=="direct"?ConnectionType.Direct:ConnectionType.Shared}; if(conn=="two") c.SharedOneFile=false; return c; }
+      using(var d=new LiteDatabase(cs())){ d.GetCollection("c").Insert(Row(0,6000)); d.CheckpointSize=cp; }
+      var db=new LiteDatabase(cs()); db.GetCollection("c").Count(); int id=1; 
+      long free=new DriveInfo(Dir).AvailableFreeSpace;
+      using(var b=new FileStream(Path.Combine(Dir,"ballast"),FileMode.Create)){ var buf=new byte[4096]; for(long i=0;i<free-kb*1024L;i+=4096) b.Write(buf); }
+      Exception e=null; for(;id<100;id++){ try{ db.GetCollection("c").Insert(Row(id,3000)); }catch(Exception x){ e=x; break; } }
+      try{db.Dispose();}catch{} File.Delete(Path.Combine(Dir,"ballast"));
+      using(var d=new LiteDatabase(cs())){ cases++; int n=d.GetCollection("c").Count(); if(n>id){ ghosts++; msg=e.Message; } if(n<id) lost++; }
+     }
+     Console.WriteLine($"{conn} durable={durable} pw={pw!=null} checkpoint={cp}: cases={cases} insert-threw-but-row-is-there={ghosts} lost={lost} {msg}");
+    }
+  }
+  static void Main(string[] a){
+    var ev=new Ev(); var rnd=new Random(a.Length>2?int.Parse(a[2]):5);
+    if(a[0]=="sweep"){ Sweep(a[1]); return; }
+    int rounds=int.Parse(a[0]);
+    for(int r=0;r<rounds;r++)
+    foreach(var conn in a[1].Split(",")) foreach(var pw in new[]{null,"pw"}) foreach(var durable in new[]{true,false}) foreach(var threads in new[]{1,4}) foreach(var kind in new[]{"auto","tx","handle"}) {
+      foreach(var f in Directory.GetFiles(Dir)) File.Delete(f);
+      var fn=Path.Combine(Dir,"d.db");
+      ConnectionString cs(){ var c=new ConnectionString{Filename=fn,Password=pw,DurableCommits=durable,Connection=conn=="direct"?ConnectionType.Direct:ConnectionType.Shared}; if(conn=="two") c.SharedOneFile=false; return c; }
+      using(var d=new LiteDatabase(cs())){ d.GetCollection("c").Insert(Row(0,6000)); d.CheckpointSize=rnd.Next(1,30); }
+      ev.N=0;
+      var saved=new HashSet<int>(); var failed=new Dictionary<int,Exception>(); int next=0;
+      var db=new LiteDatabase(cs()); db.GetCollection("c").Count();
+      // leave limited space
+      long free=new DriveInfo(Dir).AvailableFreeSpace; long leave=rnd.Next(20,120)*4096L;
+      using(var b=new FileStream(Path.Combine(Dir,"ballast"),FileMode.Create)){ var buf=new byte[4096]; for(long i=0;i<free-leave;i+=4096) b.Write(buf); }
+      var ts=Enumerable.Range(0,threads).Select(_=>new Thread(()=>{
+        int fails=0; for(int i=0;i<60&&fails<3;i++){ int id=Interlocked.Increment(ref next); int size=1000+id*37%9000;
+          LiteTransactionState st=LiteTransactionState.Active; ILiteTransaction h=null;
+          try{
+            if(kind=="auto") db.GetCollection("c").Insert(Row(id,size));
+            else if(kind=="tx"){ bool began=false; try{ began=db.BeginTrans(); db.GetCollection("c").Insert(Row(id,size)); if(!db.Commit()) throw new Exception("commit false"); }catch{ if(began) try{db.Rollback();}catch{} throw; } }
+            else { h=db.BeginTransaction(); h.GetCollection("c").Insert(Row(id,size)); h.Commit(); st=h.State; if(st!=LiteTransactionState.Committed) lock(saved){bad++;Console.WriteLine("STATE "+st);} }
+            lock(saved) saved.Add(id);
+          }catch(Exception e){ lock(saved) failed[id]=e; fails++; if(h!=null){ if(h.State==LiteTransactionState.Committed){bad++;Console.WriteLine("Threw but Committed: "+e);} } }
+          finally{ try{h?.Dispose();}catch{} }
+        }})).ToArray();
+      foreach(var t in ts)t.Start(); foreach(var t in ts) if(!t.Join(120000)){Console.WriteLine("HANG "+conn+kind+threads);Environment.Exit(3);}
+      try{db.Dispose();}catch(Exception e){Console.WriteLine("dispose:"+e.Message);}
+      File.Delete(Path.Combine(Dir,"ballast"));
+      string tag=$"{conn} pw={pw!=null} dur={durable} thr={threads} {kind}";
+      try{ using(var d=new LiteDatabase(cs())){ var found=d.GetCollection("c").FindAll().Select(x=>x["_id"].AsInt32).ToHashSet();
+        var lost=saved.Where(x=>!found.Contains(x)).ToList(); var ghosts=failed.Where(x=>found.Contains(x.Key)).ToList();
+        if(lost.Count>0){bad++;Console.WriteLine("LOST "+tag+" "+string.Join(",",lost));}
+        foreach(var g in ghosts.Take(1)) Console.WriteLine($"GHOST {ghosts.Count} {tag}: {g.Value.GetType().Name} {g.Value.Message}\n{g.Value.StackTrace?.Split('\n').Take(6).Aggregate((x,y)=>x+"\n"+y)}");
+        if(r==0) Console.WriteLine($"ok {tag} saved={saved.Count} failed={failed.Count} events={ev.N}"); } }
+      catch(Exception e){bad++;Console.WriteLine("REOPEN "+tag+" "+e);}
+    }
+    Console.WriteLine("last event "+ev.Last+" bad="+bad);
+  }
+}

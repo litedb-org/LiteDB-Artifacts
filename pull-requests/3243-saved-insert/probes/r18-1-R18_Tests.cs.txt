@@ -1,0 +1,47 @@
+#if DEBUG || TESTING
+using System; using System.IO; using System.Linq; using System.Net.Sockets; using System.Collections.Generic;
+using LiteDB.Engine; using LiteDB.Tests.Internals; using Xunit; using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues {
+[Collection(NativeFileSyncCollection.Name)]
+public class R18_Tests {
+  readonly ITestOutputHelper o; public R18_Tests(ITestOutputHelper x)=>o=x;
+  // a caller stream with a write-behind cache; Fail makes the next write lose the cache
+  sealed class Behind : MemoryStream {
+    public List<(long p, byte[] b)> Cache = new(); public MemoryStream Device = new(); public Func<Exception> Fail;
+    public override void Write(byte[] b,int f,int c){ 
+      if (Fail!=null){ Cache.Clear(); throw Fail(); }
+      Cache.Add((Position,b.AsSpan(f,c).ToArray())); base.Write(b,f,c);}
+    public void Sync(){ foreach(var (p,b) in Cache){Device.Position=p;Device.Write(b,0,b.Length);} Cache.Clear(); }
+  }
+  [Theory] [InlineData("plain-eio")] [InlineData("inner-socket")] [InlineData("nospace")] [InlineData("inner-timeout")]
+  public void Lost(string kind){
+    var data=new MemoryStream(); var log=new Behind(); Exception ins;
+    var armed=false;
+    var engine=new LiteEngine(new EngineSettings{DataStream=data,LogStream=log,DurableCommits=false});
+    var db=new LiteDatabase(engine,disposeOnClose:false);
+    db.CheckpointSize=0; db.GetCollection("rows").Insert(Row(1)); db.Checkpoint(); log.Sync(); log.Device.SetLength(log.Length);
+    db.CheckpointSize=1;
+    engine.CheckpointStage=s=>{ if(s=="before-index-lock"&&!armed){armed=true; log.Fail=()=>kind switch{
+      "plain-eio"=>new IOException("gone",5),
+      "inner-socket"=>new IOException("Unable to write data to the transport connection: Connection reset by peer.", new SocketException(104)),
+      "inner-timeout"=>new IOException("write failed", new TimeoutException()),
+      _=>new IOException("No space left on device", 28)};}};
+    ins=Record.Exception(()=>db.GetCollection("rows").Insert(Row(2)));
+    Record.Exception(()=>engine.Dispose());
+    using var re=new LiteDatabase(new LiteEngine(new EngineSettings{DataStream=new MemoryStream(data.ToArray().ToList().ToArray()),LogStream=Copy(log.Device)}));
+    o.WriteLine($"{kind}: armed={armed} insert={(ins==null?"SUCCESS":ins.GetType().Name+": "+ins.Message)}; after reopen: {string.Join(",",re.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32))}");
+  }
+  static MemoryStream Copy(MemoryStream m){var r=new MemoryStream(); m.WriteTo(r); r.Position=0; return r;}
+  [Theory][InlineData(0)][InlineData(22)]
+  public void Dir(int dir){
+    using var file=new SeededFile(null);
+    try{ NativeFileSync.SimulateDirectoryErrno=_=>dir;
+      using var engine=new LiteEngine(file.Settings(durable:true)); using var db=new LiteDatabase(engine,disposeOnClose:false); db.CheckpointSize=1;
+      engine.CheckpointStage=s=>{ if(s=="before-index-lock") throw new IOException("gone",5);};
+      var ins=Record.Exception(()=>db.GetCollection("rows").Insert(Row(1)));
+      o.WriteLine($"dir errno {dir}: insert={(ins==null?"SUCCESS":ins.Message)}");
+    } finally{NativeFileSync.SimulateDirectoryErrno=null;}
+  }
+}}
+#endif

@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using LiteDB.Engine;
+using Xunit;
+
+namespace LiteDB.Internals
+{
+    public class ZR12_Tests
+    {
+        const int S = 512;
+        sealed class World
+        {
+            internal int Ops, KillAt = int.MaxValue; internal bool FailThenKill, Killed;
+            internal Func<string, bool> Fail = _ => false;
+            internal string At;
+            // true: the operation must not happen
+            internal void Op(string what, Action drop)
+            {
+                if (Killed) throw new IOException("killed");
+                if (++Ops != KillAt) return;
+                Killed = true; At = what;
+                if (FailThenKill && what.EndsWith("sync")) drop();
+                throw new IOException("killed");
+            }
+        }
+        sealed class Dev : MemoryStream, IDurableStream
+        {
+            readonly World _w; internal readonly string Name; HashSet<long> _dirty = new HashSet<long>(); byte[] _durable = new byte[0]; long _cut = long.MaxValue;
+            internal Dev(World w, string name, Dev old = null, byte[] durable = null)
+            {
+                _w = w; Name = name;
+                var b = old?.ToArray() ?? durable ?? new byte[0];
+                base.Write(b, 0, b.Length); this.Position = 0;
+                if (old != null) { _dirty = new HashSet<long>(old._dirty); _durable = old._durable; _cut = old._cut; }
+                else _durable = (byte[])b.Clone();
+            }
+            void Drop() { _durable = Image(_ => false, true); _dirty.Clear(); _cut = long.MaxValue; }
+            public void FlushToDisk()
+            {
+                _w.Op(Name + " sync", Drop);
+                if (_w.Fail(Name)) { Drop(); throw new IOException("The device failed."); }
+                _durable = Image(_ => true, true); _dirty.Clear(); _cut = long.MaxValue;
+            }
+            byte[] Image(Func<long, bool> arrives, bool length)
+            {
+                var image = new byte[length ? Length : _durable.Length];
+                Buffer.BlockCopy(_durable, 0, image, 0, Math.Min(_durable.Length, image.Length));
+                if (length && _cut < image.Length) Array.Clear(image, (int)_cut, image.Length - (int)_cut);
+                foreach (var s in _dirty.OrderBy(x => x))
+                {
+                    var start = s * S; var end = Math.Min(image.Length, Length);
+                    if (start < end && arrives(s)) Buffer.BlockCopy(GetBuffer(), (int)start, image, (int)start, (int)Math.Min(S, end - start));
+                }
+                return image;
+            }
+            internal byte[] Lose(int mode, Random r) => mode == 0 ? (byte[])_durable.Clone() : Image(_ => mode == 1 || r.Next(2) == 0, true);
+            public override void SetLength(long v)
+            {
+                _w.Op(Name + " cut", null);
+                if (v < Length) { _cut = Math.Min(_cut, v); _dirty.RemoveWhere(x => x * S >= v); }
+                base.SetLength(v);
+            }
+            public override void Write(byte[] b, int o, int c)
+            {
+                _w.Op(Name + " write", null);
+                for (var s = Position / S; c > 0 && s <= (Position + c - 1) / S; s++) _dirty.Add(s);
+                base.Write(b, o, c);
+            }
+#if NETCOREAPP
+            public override void Write(ReadOnlySpan<byte> b) => Write(b.ToArray(), 0, b.Length);
+#endif
+            public override void WriteByte(byte v) => Write(new[] { v }, 0, 1);
+        }
+        static LiteEngine Open(Stream d, Stream l, string p, int syncs) => new LiteEngine(new EngineSettings { DataStream = d, LogStream = l, Password = p, CheckpointSyncs = syncs, CheckpointSyncsExperimental = syncs != 4 });
+        static BsonDocument Doc(int id) => new BsonDocument { ["_id"] = id, ["x"] = new string((char)('a' + id % 26), id % 3 == 0 ? 9000 : 200) };
+        static List<int> Ids(LiteDatabase db)
+        {
+            var l = new List<int>();
+            foreach (var name in db.GetCollectionNames().ToList())
+                foreach (var d in db.GetCollection(name).FindAll()) { Assert.Equal(Doc(d["_id"]).ToString(), d.ToString()); l.Add(d["_id"]); }
+            return l;
+        }
+
+        [Theory]
+        [InlineData(null, 2, false)] [InlineData("secret", 2, false)] [InlineData("secret", 1, false)]
+        [InlineData(null, 4, true)] [InlineData("secret", 4, true)] [InlineData(null, 2, true)] [InlineData("secret", 2, true)]
+        public void Kill(string password, int syncs, bool legacy)
+        {
+            var problems = new SortedDictionary<string, List<string>>(); var runs = 0; var refused = 0;
+            // after: 0 nothing, 1 next data sync reports a loss, 2 next log sync, 3 power loss at the kill, durable; 4 random; 5 all bytes
+            byte[] ld = null, ll = null;
+            if (legacy)
+            {
+                var a = new MemoryStream(); var b = new MemoryStream();
+                using (var db = new LiteDatabase(Open(a, b, password, 4))) db.GetCollection("old").Insert(Doc(100));
+                ChecksumTestFiles.MakeLegacy(a, b, password); ld = a.ToArray(); ll = b.ToArray();
+            }
+            foreach (var failThenKill in new[] { false, true })
+            for (var kill = 1; ; kill++)
+            {
+                var ended = false;
+                for (var after = 0; after < 7; after++)
+                {
+                    var r = new Random(kill * 10 + after);
+                    var w = new World { KillAt = kill, FailThenKill = failThenKill };
+                    var data = new Dev(w, "data", durable: ld); var log = new Dev(w, "log", durable: ll);
+                    var ok = new List<int>(); if (legacy) ok.Add(100);
+                    LiteDatabase db = null; IBsonDataReader pin = null;
+                    LiteEngine e = null;
+                    void Start() { e = Open(data, log, password, syncs); db = new LiteDatabase(e); db.CheckpointSize = 0; }
+                    void Close() { try { pin?.Dispose(); } catch { } pin = null; try { db?.Dispose(); } catch { } db = null; }
+                    void Ins(int id) { db.GetCollection("c" + id % 4).Insert(Doc(id)); ok.Add(id); }
+                    try
+                    {
+                        Start(); Ins(1); Ins(2); db.Checkpoint(); Ins(3); Ins(4); Close(); if (w.Killed) throw new IOException();
+                        Start(); Ins(5); db.Checkpoint();
+                        pin = e.Query("c1", new Query()); pin.Read();
+                        MvccCheckpoint_Tests.RunThread(() => { Ins(6); db.Checkpoint(); Ins(7); });
+                        pin.Dispose(); pin = null; Ins(8); db.Checkpoint(); Ins(9);
+                    }
+                    catch (Exception) when (w.Killed) { }
+                    var at = w.At; if (!w.Killed) { ended = true; Close(); break; }
+                    if (failThenKill && !at.EndsWith("sync")) { Close(); break; }
+                    Close();
+                    runs++;
+                    w.KillAt = int.MaxValue; w.Killed = false;
+                    if (after >= 3 && after < 6) { var m = after == 3 ? 0 : after == 4 ? 2 : 1; data = new Dev(w, "data", durable: data.Lose(m, r)); log = new Dev(w, "log", durable: log.Lose(m, r)); }
+                    else { data = new Dev(w, "data", data); log = new Dev(w, "log", log); }
+                    var left = after == 1 || after == 2 || after == 6 ? 1 : 0;
+                    var skip = after == 6 ? 1 : 0;
+                    w.Fail = n => { if (left > 0 && n == (after == 1 ? "data" : "log") && skip-- <= 0) { left = 0; return true; } return false; };
+                    void Bad(string s) { var k = $"{(failThenKill ? "fail+kill" : "kill")} at {at}, after={after}: {s}"; if (!problems.TryGetValue(k, out var l)) problems[k] = l = new List<string>(); l.Add("op " + kill + " ok=" + ok.Count); }
+                    void Check(string when)
+                    {
+                        for (var m = 0; m < 4; m++)
+                        {
+                            try
+                            {
+                                using var x = new LiteDatabase(Open(new MemoryStream().With(data.Lose(Math.Min(m, 2), r)), new MemoryStream().With(log.Lose(Math.Min(m, 2), r)), password, 4));
+                                if (ok.Except(Ids(x)).Any()) { Bad(when + " LOST"); return; }
+                            }
+                            catch (Exception ex) { if (ok.Count > 0) { Bad(when + " REFUSED " + ex.GetType().Name + " " + ex.Message.Split('\n')[0]); return; } }
+                        }
+                    }
+                    var id = 20;
+                    for (var round = 0; round < 6; round++)
+                    {
+                        try
+                        {
+                            if (db == null) { Start(); if (ok.Except(Ids(db)).Any()) { Bad("reopen LOST"); break; } }
+                            if (round == 3) db.Checkpoint(); else if (round == 4) { db.Dispose(); db = null; } else Ins(id++);
+                        }
+                        catch (Exception ex)
+                        {
+                            Close();
+                            if (ex is IOException && ex.ToString().Contains("The device failed")) { }
+                            else { if (ok.Count > 0) { Bad("reopen REFUSED " + ex.GetType().Name + " " + ex.Message.Split('\n')[0]); } else refused++; break; }
+                        }
+                        if (after != 0 && after < 3 || after == 6 || true) Check("then power loss");
+                    }
+                    Close();
+                }
+                if (ended) break;
+            }
+            Assert.Fail($"runs {runs}, refused with nothing saved {refused}\n" + string.Join("\n", problems.Select(p => $"{p.Value.Count}x {p.Key} [{string.Join("; ", p.Value.Take(3))}]")));
+        }
+
+        // Several lives with one fault each: a kill at any operation, a failed sync, or a failed data sync with a kill
+        // (not of the creation). Between lives sometimes a power loss.
+        [Theory] [InlineData(null, 4, false)]
+        public void Lives(string password, int syncs, bool legacy)
+        {
+            var problems = new List<string>(); int seeds = 0, kills = 0, fails = 0, both = 0, power = 0;
+            byte[] ld = null, ll = null;
+            if (legacy)
+            {
+                var a = new MemoryStream(); var b = new MemoryStream();
+                using (var db = new LiteDatabase(Open(a, b, password, 4))) db.GetCollection("old").Insert(Doc(100));
+                ChecksumTestFiles.MakeLegacy(a, b, password); ld = a.ToArray(); ll = b.ToArray();
+            }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            for (var seed = 0; clock.Elapsed.TotalSeconds < 100 && problems.Count < 5; seed++)
+            {
+                seeds++;
+                var r = new Random(seed); var t = new List<string>();
+                var w = new World();
+                var data = new Dev(w, "data", durable: ld); var log = new Dev(w, "log", durable: ll);
+                var ok = new List<int>(); if (legacy) ok.Add(100);
+                var next = 1; var stop = false;
+                for (var life = 0; life < 6 && !stop; life++)
+                {
+                    w.Killed = false; w.Ops = 0; w.KillAt = int.MaxValue; w.FailThenKill = false; w.Fail = _ => false; w.At = null;
+                    var kind = r.Next(4);
+                    if (kind < 2) { w.KillAt = r.Next(1, r.Next(2) == 0 ? 25 : 90); t.Add("kill at " + w.KillAt); }
+                    else if (kind == 2) { var n = r.Next(1, 14); w.Fail = _ => { if (--n != 0) return false; fails++; t.Add("  failed"); return true; }; t.Add("fail " + n); }
+                    else if (ok.Count > 0 && data.Length > 3 * 8192)
+                    {
+                        var n = r.Next(1, 7); t.Add("fail+kill data " + n);
+                        w.Fail = x => { if (x != "data" || --n != 0) return false; both++; w.Killed = true; t.Add("  failed and killed"); return true; };
+                    }
+                    var old = (data, log); data = new Dev(w, "data", data); log = new Dev(w, "log", log);
+                    LiteDatabase db = null; LiteEngine e = null; IBsonDataReader pin = null; var opened = false;
+                    try
+                    {
+                        e = Open(data, log, password, syncs); db = new LiteDatabase(e); db.CheckpointSize = 0;
+                        if (ok.Except(Ids(db)).Any()) { problems.Add("seed " + seed + " reopen LOST: " + string.Join("|", t)); stop = true; }
+                        opened = true;
+                        for (var i = 0; i < 9 && !stop; i++)
+                        {
+                            var op = r.Next(10);
+                            if (op < 6) { var id = next++; while (id % 100 == 0) id = next++; t.Add("ins"); void I() => db.GetCollection("c" + id % 4).Insert(Doc(id)); if (pin != null) MvccCheckpoint_Tests.RunThread(I); else I(); ok.Add(id); }
+                            else if (op < 8) { t.Add("cp"); if (pin != null) MvccCheckpoint_Tests.RunThread(() => db.Checkpoint()); else db.Checkpoint(); }
+                            else if (pin != null) { t.Add("unpin"); pin.Dispose(); pin = null; }
+                            else { t.Add("pin"); pin = e.Query("c1", new Query()); pin.Read(); }
+                        }
+                        t.Add("close");
+                    }
+                    catch (Exception ex)
+                    {
+                        if (w.Killed) kills++;
+                        t.Add("  " + ex.GetType().Name + (w.Killed ? " killed at " + w.At : ""));
+                        if (!w.Killed && !ex.ToString().Contains("The device failed") && ok.Count > 0) { problems.Add("seed " + seed + " " + ex.GetType().Name + " " + ex.Message.Split('\n')[0] + ": " + string.Join("|", t)); stop = true; }
+                        else if (!w.Killed && !ex.ToString().Contains("The device failed")) stop = true;
+                    }
+                    try { pin?.Dispose(); } catch { }
+                    try { db?.Dispose(); } catch { }
+                    if (db == null) try { e?.Dispose(); } catch { }
+                    if (stop) break;
+                    w.Killed = false; w.KillAt = int.MaxValue; w.Fail = _ => false;
+                    for (var m = 0; m < 4 && ok.Count > 0; m++)
+                        try
+                        {
+                            using var x = new LiteDatabase(Open(new MemoryStream().With(data.Lose(Math.Min(m, 2), r)), new MemoryStream().With(log.Lose(Math.Min(m, 2), r)), password, 4));
+                            if (ok.Except(Ids(x)).Any()) { problems.Add("seed " + seed + " power LOST: " + string.Join("|", t)); stop = true; break; }
+                        }
+                        catch (Exception ex) { problems.Add("seed " + seed + " power REFUSED " + ex.GetType().Name + " " + ex.Message.Split('\n')[0] + ": " + string.Join("|", t)); stop = true; break; }
+                    if (r.Next(4) == 0)
+                    {
+                        power++; var m = r.Next(3); t.Add("POWER " + m);
+                        data = new Dev(w, "data", durable: data.Lose(m, r)); log = new Dev(w, "log", durable: log.Lose(m, r));
+                    }
+                }
+            }
+            Assert.Fail($"seeds {seeds} kills {kills} fails {fails} both {both} power {power} problems {problems.Count}\n" + string.Join("\n", problems));
+        }
+    }
+}

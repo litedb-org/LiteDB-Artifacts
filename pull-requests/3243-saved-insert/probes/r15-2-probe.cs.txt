@@ -1,0 +1,132 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Engine;
+using LiteDB.Tests.Internals;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZR15_2_Tests
+    {
+        private readonly ITestOutputHelper _out;
+        public ZR15_2_Tests(ITestOutputHelper o) => _out = o;
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+        private static EngineState State(LiteEngine engine) => (EngineState)typeof(LiteEngine)
+            .GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(engine);
+
+        // The close's checkpoint fails while the commit's own checkpoint waits for the locks it holds.
+        [Theory]
+        [InlineData("optout")]
+        [InlineData("memory")]
+        [InlineData("durable")]
+        [InlineData("durable-damage")]
+        public void Close_checkpoint_fails_while_commits_checkpoint_waits(string mode)
+        {
+            using var file = new SeededFile(null);
+            using var data = new LimitedStream(long.MaxValue);
+            using var engine = new LiteEngine(mode == "memory" ? new EngineSettings { DataStream = data } : file.Settings(durable: mode.StartsWith("durable")));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.CheckpointSize = 1000;
+            db.GetCollection("rows").Insert(Row(1));
+            engine.Checkpoint();
+            db.CheckpointSize = 1;
+            var writer = Thread.CurrentThread;
+            Thread close = null;
+            var failed = 0;
+            using var inClose = new ManualResetEventSlim();
+            void Fail() { Interlocked.Increment(ref failed); inClose.Set(); Thread.Sleep(500); }
+            engine.SimulateDataWriteFail = page =>
+            {
+                if ((mode != "memory" && mode != "durable-damage") || Thread.CurrentThread != close) return;
+                Fail();
+                if (mode == "durable-damage") throw new LiteException(LiteException.CHECKSUM_MISMATCH, "injected damage");
+                throw new IOException("disk full");
+            };
+            engine.CheckpointStage = stage =>
+            {
+                if (stage != "before-commit-lock" || Thread.CurrentThread != writer || close != null) return;
+                close = new Thread(() => Record.Exception(engine.Dispose));
+                close.Start();
+                inClose.Wait(Bound).Should().BeTrue();
+            };
+            using var sync = new SyncErrno(path =>
+            {
+                if (mode == "memory" || mode == "durable-damage" || path != file.Log || Thread.CurrentThread != close) return 0;
+                Fail();
+                return 5;
+            });
+            var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(2)));
+            close.Join(Bound).Should().BeTrue();
+            failed.Should().BeGreaterThan(0);
+            var ids = "";
+            if (mode == "memory") { using var re = new LiteDatabase(new MemoryStream(data.ToArray())); ids = string.Join(",", re.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)); }
+            _out.WriteLine($"{mode}: insert -> {insert?.GetType().Name ?? "SUCCESS"} {insert?.Message}; reopened: {ids}; closeFailure: {State(engine).CloseCheckpointFailure?.Message}");
+            if (mode == "durable") insert.Should().BeNull(); else insert.Should().NotBeNull();
+        }
+
+        // Another thread finds damage while the commit's checkpoint waits for the locks.
+        [Fact]
+        public void Damage_while_commits_checkpoint_waits()
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            using var engine = new LiteEngine(file.Settings(durable: true));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            var damage = new LiteException(LiteException.CHECKSUM_MISMATCH, "damage found by another thread");
+            var writer = Thread.CurrentThread;
+            var done = false;
+            Exception stopFailure = damage; var owned = false;
+            engine.CheckpointStage = stage =>
+            {
+                if (stage != "before-commit-lock" || done) return;
+                done = true;
+                // As BeginCheckpointStop / Stop of another thread: published first, teardown follows.
+                var t = new Thread(() => owned = State(engine).BeginStop(damage));
+                t.Start(); t.Join();
+            };
+            var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            State(engine).CompleteStop(damage, owned);
+            _out.WriteLine("damage: insert -> " + insert);
+            done.Should().BeTrue();
+            insert.Should().NotBeNull();
+        }
+
+        // Storage whose fsync always answers EROFS / EINVAL; an ordinary Dispose begins between commit and checkpoint.
+        [Theory]
+        [InlineData(22)]
+        [InlineData(30)]
+        public void Dispose_beside_commit_on_storage_that_refuses(int errno)
+        {
+            using var file = new SeededFile(null);
+            using (var seed = file.Open(ConnectionType.Direct)) { seed.GetCollection("rows").Insert(Row(0)); seed.CheckpointSize = 1000; }
+            using var refuse = new SyncErrno(path => path == file.Log ? errno : 0);
+            using var engine = new LiteEngine(file.Settings(durable: true));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            var writer = Thread.CurrentThread;
+            Exception insert;
+            {
+                TransactionService.AfterCommitStateSet = t =>
+                {
+                    if (Thread.CurrentThread != writer) return;
+                    TransactionService.AfterCommitStateSet = null;
+                    var thread = new Thread(() => engine.Dispose());
+                    thread.Start();
+                    thread.Join(Bound).Should().BeTrue();
+                };
+                insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            }
+            _out.WriteLine($"{errno}: insert -> {insert?.ToString() ?? "SUCCESS"}; closeFailure {State(engine).CloseCheckpointFailure}");
+            using (var re = file.Open(ConnectionType.Direct)) _out.WriteLine("reopened: " + re.GetCollection("rows").Count());
+            insert.Should().BeNull();
+        }
+    }
+}
+#endif

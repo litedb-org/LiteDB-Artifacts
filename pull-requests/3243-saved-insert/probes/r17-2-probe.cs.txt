@@ -1,0 +1,135 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZProbe_Tests
+    {
+        private readonly ITestOutputHelper _out;
+        public ZProbe_Tests(ITestOutputHelper o) => _out = o;
+
+        // stream database without log, default settings; the n-th data sync of the automatic checkpoint fails
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public void Volatile(int nth)
+        {
+            using var file = new SeededFile(null);
+            Exception insert; int syncs = 0; var on = false;
+            using (var data = new FileStream(file.Filename, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                using (new SyncErrno(p => on && ++syncs == nth ? 5 : 0))
+                using (var db = new LiteDatabase(data))
+                {
+                    db.CheckpointSize = 1;
+                    db.GetCollection("rows").Insert(Row(1));
+                    on = true;
+                    insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(2)));
+                    on = false;
+                }
+            }
+            using var again = new LiteDatabase(new MemoryStream(File.ReadAllBytes(file.Filename)));
+            _out.WriteLine($"nth={nth} syncs={syncs} insert={insert?.GetType().Name}: {insert?.Message} rows={string.Join(",", again.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32))}");
+        }
+
+        [Theory]
+        [InlineData(true, true, false)]
+        [InlineData(true, true, true)]
+        [InlineData(true, false, false)]
+        [InlineData(false, true, false)]
+        public void SharedDispose(bool oneFile, bool durable, bool grow)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            var db = file.Open(ConnectionType.Shared, durable, oneFile);
+            db.GetCollection("rows").Count();
+            var writer = Thread.CurrentThread; Thread close = null; var ms = 0L;
+            Exception insert;
+            LiteDB.Engine.TransactionService.AfterCommitStateSet = null;
+            using (new SyncErrno(p =>
+            {
+                if (Thread.CurrentThread != writer || p != file.Log || close != null) return 0;
+                close = new Thread(() => { var w = System.Diagnostics.Stopwatch.StartNew(); Record.Exception(db.Dispose); ms = w.ElapsedMilliseconds; });
+                close.Start();
+                close.Join(25000);
+                return 0;
+            }))
+                insert = Record.Exception(() => db.GetCollection(grow ? "fresh" : "rows").Insert(Row(1)));
+            close?.Join();
+            Thread.Sleep(500);
+            using var again = file.Open(ConnectionType.Direct);
+            _out.WriteLine($"one={oneFile} durable={durable} dispose={ms}ms insert={insert} there={again.GetCollection(grow ? "fresh" : "rows").Exists("_id = 1")}");
+        }
+    }
+}
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZStress_Tests
+    {
+        private readonly ITestOutputHelper _out;
+        public ZStress_Tests(ITestOutputHelper o) => _out = o;
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void Run(bool durable)
+        {
+            var until = DateTime.UtcNow.AddSeconds(70); int rounds = 0, ok = 0, missing = 0; var falsely = new Dictionary<string, int>();
+            for (var seed = 1; DateTime.UtcNow < until; seed++)
+            {
+                rounds++;
+                using var file = new SeededFile(seed % 5 == 0 ? "secret" : null);
+                file.Seed();
+                var rnd = new Random(seed);
+                int failAt = rnd.Next(1, 60), mode = rnd.Next(4), pages = 0, disposeAt = rnd.Next(0, 25);
+                var good = new ConcurrentBag<int>(); var bad = new ConcurrentDictionary<int, Exception>();
+                var engine = new LiteEngine(file.Settings(durable));
+                var db = new LiteDatabase(engine, disposeOnClose: false);
+                db.CheckpointSize = rnd.Next(1, 12);
+                if (mode < 2) engine.SimulateDataWriteFail = p => { if (Interlocked.Increment(ref pages) >= failAt) throw mode == 0 ? new IOException("full") : new UnauthorizedAccessException("denied"); };
+                if (mode == 2) engine.SimulateDiskReadFail = p => { if (Interlocked.Increment(ref pages) >= failAt * 4) throw new IOException("read"); };
+                var threads = Enumerable.Range(0, 6).Select(t => new Thread(() =>
+                {
+                    for (var i = 0; i < 12; i++)
+                    {
+                        var id = 100 * (t + 1) + i;
+                        try
+                        {
+                            if (i % 4 == 3) { db.BeginTrans(); db.GetCollection("c" + t % 3).Insert(Row(id)); db.Commit(); }
+                            else db.GetCollection("c" + t % 3).Insert(Row(id));
+                            good.Add(id);
+                        }
+                        catch (Exception e) { bad[id] = e; }
+                    }
+                })).ToList();
+                if (mode == 3 || seed % 3 == 0) threads.Add(new Thread(() => { Thread.Sleep(disposeAt); Record.Exception(engine.Dispose); }));
+                threads.ForEach(x => x.Start());
+                foreach (var x in threads) if (!x.Join(60000)) throw new Exception("HANG seed " + seed);
+                engine.Dispose();
+                using var again = file.Open(ConnectionType.Direct);
+                var found = new HashSet<int>(new[] { "c0", "c1", "c2" }.SelectMany(c => again.GetCollection(c).FindAll().Select(x => x["_id"].AsInt32)));
+                ok += good.Count; missing += good.Count(x => !found.Contains(x));
+                foreach (var b in bad) if (found.Contains(b.Key)) { var k = $"mode{mode} {b.Value.GetType().Name}: {b.Value.Message.Split('\n')[0]}\n{string.Join("\n", b.Value.StackTrace.Split('\n').Take(5))}"; falsely[k] = falsely.TryGetValue(k, out var n) ? n + 1 : 1; }
+            }
+            _out.WriteLine($"durable={durable} rounds={rounds} ok={ok} missing={missing} reported failed but there={falsely.Values.Sum()}\n" + string.Join("\n", falsely.Take(8).Select(x => x.Value + "x " + x.Key)));
+        }
+    }
+}

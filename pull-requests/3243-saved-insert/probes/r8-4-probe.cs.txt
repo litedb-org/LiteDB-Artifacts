@@ -1,0 +1,56 @@
+using System; using System.IO; using System.Linq; using System.Collections.Generic; using System.Collections.Concurrent; using System.Runtime.InteropServices; using System.Threading; using System.Reflection;
+using LiteDB.Engine; using LiteDB.Tests.Issues; using Xunit; using Xunit.Abstractions;
+namespace LiteDB.Tests.Internals {
+[Collection(NativeFileSyncCollection.Name)]
+public class R8Probe_Tests {
+  const string S="/tmp/r8-4-shim/shim.so";
+  [DllImport(S)] static extern void shim_reset(string p); [DllImport(S)] static extern int shim_sync(string p,int fail,int us);
+  [DllImport(S)] static extern int shim_power(string a,string ao,string b,string bo,int mode,uint seed); [DllImport(S)] static extern long shim_writes(string p);
+  readonly ITestOutputHelper _o; public R8Probe_Tests(ITestOutputHelper o){_o=o;}
+  static int E(string n,int d)=>int.TryParse(Environment.GetEnvironmentVariable(n),out var v)?v:d;
+  [Fact] public void Power() {
+    var rounds=E("R8_ROUNDS",150); var control=E("R8_CONTROL",0)==1; var conn=Environment.GetEnvironmentVariable("R8_CONN")??""; var seed0=E("R8_SEED",1);
+    int controls=0; int bad=0,failedSyncs=0,reported=0,ambiguous=0,opens=0,saved=0,groupFail=0; var first=E("R8_FIRST",0); var problems=new List<string>(); long tracked=0;
+    for(int round=first;round<rounds;round++) {
+      var seed=seed0*100000+round; var rnd=new Random(seed); var dir=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"r8p-"+Guid.NewGuid().ToString("N"))).FullName;
+      var path=Path.Combine(dir,"t.db"); var log=FileHelper.GetLogFile(path); shim_reset(dir+"/");
+      var confirmed=new ConcurrentDictionary<int,int>(); var tried=new ConcurrentDictionary<int,int>();
+      int syncs=0, failAt=rnd.Next(1,60), failAt2=rnd.Next(2)==0?failAt+rnd.Next(1,40):-1, kind=rnd.Next(2)+1, us=rnd.Next(3)*400; bool dataToo=rnd.Next(2)==0; bool afterFail=false; int postCommits=0;
+      NativeFileSync.SimulateErrno=p=>{ if(!p.StartsWith(dir)||p.Contains("/image")) return 0; var fail=0; if(p==log||dataToo){var n=Interlocked.Increment(ref syncs); if(n==failAt||n==failAt2){fail=kind;Interlocked.Increment(ref failedSyncs);} }
+        var e=shim_sync(p,fail,us); if(e!=0) afterFail=true; return e; };
+      NativeFileSync.SimulateDirectoryErrno=p=>0;
+      LiteDatabase db=null; var gate=new object(); int cp=rnd.Next(3) switch{0=>3,1=>20,_=>0}; int gen=0;
+      LiteDatabase Get(){ lock(gate){ if(db==null){ LiteDatabase n=null; try{ opens++;
+        if(conn==""){ var eng=new LiteEngine(new EngineSettings{Filename=path}); n=new LiteDatabase(eng); if(control){ var disk=(DiskService)typeof(LiteEngine).GetField("_disk",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(eng); if(disk!=null){controls++; disk.LogRewritten=(x,y)=>throw new Exception("control");} } }
+        else n=new LiteDatabase("Filename="+path+conn);
+        n.CheckpointSize=cp; db=n; } catch{ try{n?.Dispose();}catch{} throw; } } return db; } }
+      void Drop(LiteDatabase d){ lock(gate){ if(d==null||db!=d) return; db=null; gen++; try{ d.Dispose(); }catch{} } }
+      var stop=false; var threads=new List<Thread>(); int T=rnd.Next(1,5);
+      for(int t=0;t<T;t++){ var tt=t; var r=new Random(seed*7+t); threads.Add(new Thread(()=>{ int next=tt*1000; 
+        for(int k=0;k<60&&!Volatile.Read(ref stop);k++){ LiteDatabase d=null; try{ d=Get(); var col=d.GetCollection("c"+(tt%2)); 
+          if(r.Next(12)==0){ d.Checkpoint(); continue; }
+          int id; int v; var upd=r.Next(3)==0&&next>tt*1000; if(upd){ id=tt*1000+r.Next(next-tt*1000); } else id=next;
+          tried.TryGetValue(id,out v); v++; tried[id]=v; if(!upd) next++; 
+          var doc=new BsonDocument{["_id"]=id,["v"]=v,["x"]=new string((char)('a'+v%20),r.Next(1,9000))};
+          if(r.Next(4)==0){ var tx=d.BeginTrans(); col.Upsert(doc); if(r.Next(5)==0) col.Count(); d.Commit(); } else col.Upsert(doc);
+          confirmed[id]=v; Interlocked.Increment(ref saved); if(afterFail) Interlocked.Increment(ref postCommits);
+        } catch(Exception ex){ Interlocked.Increment(ref reported); Drop(d); } } })); }
+      foreach(var t in threads) t.Start();
+      // power loss at random moments, also while running
+      void Loss(string when){ var c=confirmed.ToArray(); var mode=rnd.Next(2); var img=Path.Combine(dir,"image"+Guid.NewGuid().ToString("N")+".db"); var il=FileHelper.GetLogFile(img);
+        shim_power(path,img,log,il,mode,(uint)rnd.Next());
+        string H(string f,string live){ if(!File.Exists(f)) return "none"; var b=File.ReadAllBytes(f); string X(int o,int n)=>o+n<=b.Length?Convert.ToHexString(b,o,n):"-"; int zeros=0; for(int i=0;i+4096<=b.Length;i+=4096) if(b.Skip(i).Take(4096).All(q=>q==0)) zeros++; return $"len {b.Length} zeroPages {zeros} head {X(0,20)} p1 {X(8192,16)}"; }
+        var before=H(img,path)+" | LOG "+H(il,log)+" | exist data "+(File.Exists(path)?new FileInfo(path).Length:-1)+" log "+(File.Exists(log)?new FileInfo(log).Length:-1);
+        try{ if(!File.Exists(img)||new FileInfo(img).Length==0){ if(c.Length>0) throw new Exception("no data file"); return; } using var a=new LiteDatabase("Filename="+img+(conn.Contains("Password")?";Password=x":"")); var got=new Dictionary<int,int>(); foreach(var n in new[]{"c0","c1"}) foreach(var x in a.GetCollection(n).FindAll()) got[x["_id"].AsInt32]=x["v"].AsInt32;
+          var miss=c.Where(x=>!got.TryGetValue(x.Key,out var g)||g<x.Value).Select(x=>x.Key+"v"+x.Value).ToList(); if(miss.Count>0) throw new Exception("missing "+miss.Count+" of "+c.Length+": "+string.Join(",",miss.Take(5)));
+        } catch(Exception ex) when(!(c.Length==0)) { bad++; problems.Add($"round {round} seed {seed} T{T} cp{cp} kind{kind} mode{mode} us{us} data{dataToo} {when} failed={afterFail} post={postCommits}: {ex.GetType().Name} {ex.Message} {before} {ex.StackTrace}"); } catch(Exception){}
+        finally{ try{File.Delete(img);File.Delete(il);}catch{} } }
+      for(int q=0;q<4;q++){ Thread.Sleep(rnd.Next(1,25)); Loss("live"+q); }
+      foreach(var t in threads) if(!t.Join(60000)) { problems.Add("hang seed "+seed); bad++; }
+      Loss("end"); tracked+=shim_writes(log)>0?1:0; if(rnd.Next(2)==0){ Drop(db); Loss("closed"); try{Get();}catch{Interlocked.Increment(ref reported);} Loss("reopened"); }
+      Drop(db); if(afterFail&&postCommits>0) ambiguous++;
+      NativeFileSync.SimulateErrno=null; NativeFileSync.SimulateDirectoryErrno=null; try{Directory.Delete(dir,true);}catch{}
+    }
+    var s=$"bad={bad} rounds={rounds} tracked={tracked} failedSyncs={failedSyncs} saved={saved} errors={reported} opens={opens} roundsWithCommitsAfterFailure={ambiguous} controls={controls}\n"+string.Join("\n",problems.Take(12));
+    File.AppendAllText("/tmp/r8-4-shim/out.txt",$"control={control} conn={conn} {s}\n"); Assert.True(bad==0,s);
+  } } }

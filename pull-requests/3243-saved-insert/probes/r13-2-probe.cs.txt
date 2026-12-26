@@ -1,0 +1,109 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Internals;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZR13_Tests
+    {
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+        private readonly ITestOutputHelper _out;
+        public ZR13_Tests(ITestOutputHelper o) => _out = o;
+
+        [Theory]
+        [InlineData("control")]
+        [InlineData("explicit-checkpoint")]
+        [InlineData("dispose")]
+        [InlineData("dispose-handle")]
+        public void Damage(string mode)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            using var events = new CheckpointEvents(file.Filename);
+            Exception insert, other = null, next;
+            var state = "";
+            using (var engine = new LiteEngine(file.Settings(durable: true)))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                var writer = Thread.CurrentThread;
+                TransactionService.AfterCommitStateSet = t =>
+                {
+                    if (Thread.CurrentThread != writer) return;
+                    TransactionService.AfterCommitStateSet = null;
+                    using (var log = new FileStream(file.Log, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        // a byte inside the first frame
+                        log.Position = 200; var b = log.ReadByte(); log.Position = 200; log.WriteByte((byte)(b ^ 0xff));
+                    }
+                    if (mode == "control") return;
+                    var th = new Thread(() => other = Record.Exception(() => { if (mode.StartsWith("dispose")) engine.Dispose(); else engine.Checkpoint(); }));
+                    th.Start(); th.Join(Bound).Should().BeTrue();
+                };
+                try
+                {
+                    if (mode == "dispose-handle")
+                    {
+                        var tr = db.BeginTransaction();
+                        tr.GetCollection("rows").Insert(Row(1));
+                        insert = Record.Exception(() => tr.Commit());
+                        state = tr.State.ToString();
+                    }
+                    else insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+                }
+                finally { TransactionService.AfterCommitStateSet = null; }
+                next = Record.Exception(() => db.GetCollection("rows").Count());
+            }
+            _out.WriteLine($"{mode}: insert={insert?.GetType().Name} {insert?.Message} | state={state} | other={other?.Message} | next={next?.Message} | events={string.Join(";", events.Messages)}");
+            var re = Record.Exception(() => { using var db = file.Open(ConnectionType.Direct); _out.WriteLine("rows after reopen: " + string.Join(",", db.GetCollection("rows").FindAll().Select(x => x["_id"].ToString()))); });
+            _out.WriteLine("reopen: " + re?.Message);
+        }
+
+        /// The checkpoint's sync of the log is refused (EINVAL); the second commit's own sync then fails.
+        [Theory]
+        [InlineData(22)]
+        [InlineData(0)]
+        public async Task Refused(int answer)
+        {
+            using var file = new TempFile();
+            var log = NativeFileSyncCollection.LogPath(file.Filename);
+            using var engine = new LiteEngine(new EngineSettings { Filename = file.Filename });
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            using var held = new ManualResetEventSlim(); using var release = new ManualResetEventSlim(); using var appended = new ManualResetEventSlim();
+            db.CheckpointSize = 0;
+            db.GetCollection("first").Insert(Row(0)); db.GetCollection("second").Insert(Row(0));
+            Thread leader = null, follower = null; int own = 0, covered = 0;
+            NativeFileSync.SimulateErrno = path =>
+            {
+                if (path != log) return 0;
+                if (Thread.CurrentThread == leader) { held.Set(); release.Wait(Bound); return 0; }
+                if (Thread.CurrentThread == follower) { own++; return 5; }
+                covered++; return answer;
+            };
+            engine.SimulateCrashPoint = p => { if (p == "wal-before-ticket-completion" && Thread.CurrentThread == follower) appended.Set(); };
+            try
+            {
+                var first = GroupCommitBarrierGate.Run(() => { leader = Thread.CurrentThread; db.GetCollection("first").Insert(Row(1)); });
+                held.Wait(Bound).Should().BeTrue();
+                var second = GroupCommitBarrierGate.Run(() => { follower = Thread.CurrentThread; db.GetCollection("second").Insert(Row(1)); });
+                appended.Wait(Bound).Should().BeTrue();
+                var cp = GroupCommitBarrierGate.Run(() => engine.Checkpoint());
+                (await Task.WhenAny(cp, Task.Delay(Bound))).Should().BeSameAs(cp);
+                release.Set();
+                _out.WriteLine($"answer={answer} covered={covered} cp={(await cp)?.Message} first={(await first)?.Message} second={(await second)?.Message ?? "SUCCESS"} own={own}");
+                _out.WriteLine("next: " + Record.Exception(() => db.GetCollection("second").Count())?.Message);
+            }
+            finally { release.Set(); NativeFileSync.SimulateErrno = null; }
+        }
+    }
+}
+#endif

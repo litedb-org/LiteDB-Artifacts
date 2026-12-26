@@ -1,0 +1,104 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R51Probe_Tests
+    {
+        readonly ITestOutputHelper _o; public R51Probe_Tests(ITestOutputHelper o) => _o = o;
+        static EngineState St(LiteEngine e) => (EngineState)typeof(LiteEngine).GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(e);
+        static void On(Action a) { var t = new Thread(() => Record.Exception(a)); t.Start(); t.Join(20000); }
+
+        // c1 is copied to the data by another thread's checkpoint; c2 follows; then this thread's own checkpoint fails.
+        [Theory] [InlineData("optout")] [InlineData("memory")]
+        public void Covered_commit(string mode)
+        {
+            using var file = new SeededFile(null); file.Seed();
+            using var data = new MemoryStream();
+            Exception insert; bool failing = false;
+            using (var engine = new LiteEngine(mode == "memory" ? new EngineSettings { DataStream = data } : file.Settings(false)))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                db.CheckpointSize = 0;
+                db.GetCollection("rows").Upsert(Row(0));
+                db.CheckpointSize = 1;
+                engine.Checkpoint();
+                St(engine).CheckpointDrainMilliseconds = 100;
+                var me = Thread.CurrentThread; Exception x1 = null, x2 = null; var n = -1;
+                using var sync = new SyncErrno(p => failing && p == file.Log ? 5 : 0);
+                TransactionService.AfterCommitStateSet = t =>
+                {
+                    if (Thread.CurrentThread != me) return;
+                    TransactionService.AfterCommitStateSet = null;
+                    On(() => { x1 = Record.Exception(() => n = engine.Checkpoint()); });
+                    // a commit of another thread whose own rationed checkpoint does nothing
+                    On(() => { x2 = Record.Exception(() => { for (var i = 2; i < 5; i++) db.GetCollection("rows").Insert(Row(i)); }); });
+                    failing = true;
+                    if (mode == "memory") engine.SimulateDataWriteFail = p => throw new IOException("full");
+                };
+                insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+                _o.WriteLine($"{mode}: checkpoint={n} {x1?.Message} other={x2?.Message}");
+                _o.WriteLine("insert: " + insert);
+            }
+            failing = false;
+            if (mode != "memory") { }
+            using var re = mode == "memory" ? new LiteDatabase(new MemoryStream(data.ToArray())) : file.Open(ConnectionType.Direct);
+            _o.WriteLine("data file alone: " + string.Join(",", re.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)));
+        }
+
+
+        // A real fixed-size stream runs full in the checkpoint while a Dispose begins on another thread.
+        [Theory] [InlineData(true)] [InlineData(false)]
+        public void Last_fixed(bool dispose)
+        {
+            var bytes = new byte[8192 * 12];
+            using var seed = new MemoryStream();
+            using (var d = new LiteDatabase(seed)) { d.GetCollection("rows").Insert(Row(0)); d.CheckpointSize = 1; }
+            Array.Copy(seed.ToArray(), bytes, seed.Length);
+            var data = new MemoryStream(bytes); data.SetLength(seed.Length);
+            Exception insert = null; int id = 0; Thread close = null; Exception closed = null;
+            using (var engine = new LiteEngine(new EngineSettings { DataStream = data }))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                var st = St(engine); using var closing = new ManualResetEventSlim(); st.CloseBegun = closing.Set;
+                for (id = 1; id < 30 && insert == null && !st.Closing; id++)
+                {
+                    var next = id;
+                    engine.CheckpointStage = stage => { if (close != null && Thread.CurrentThread == close) { Thread.Sleep(300); return; }
+                        if (!dispose || next != 9 || close != null || stage != "before-index-lock") return;
+                        close = new Thread(() => closed = Record.Exception(engine.Dispose)); close.Start(); closing.Wait(5000);
+                    };
+                    insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(next)));
+                    _o.WriteLine($"insert {next}: {(insert == null ? "ok" : insert.GetType().Name + " " + insert.Message)} len={data.Length}");
+                }
+                close?.Join(20000);
+                _o.WriteLine("dispose: " + (closed?.Message ?? "no error"));
+            }
+            using var re = new LiteDatabase(new MemoryStream(data.ToArray()));
+            _o.WriteLine("found: " + string.Join(",", re.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)));
+        }
+
+        // One thread: the data is copied and synced, then the step that empties the volatile log fails.
+        [Fact]
+        public void Reclaim_memory()
+        {
+            using var data = new MemoryStream(); Exception insert;
+            using (var engine = new LiteEngine(new EngineSettings { DataStream = data }))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                db.CheckpointSize = 1; db.GetCollection("rows").Insert(Row(0));
+                engine.CheckpointStage = st => { if (st == "before-reclaim") throw new IOException("io"); };
+                insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            }
+            using var re = new LiteDatabase(new MemoryStream(data.ToArray()));
+            _o.WriteLine($"insert={insert?.Message} found=" + string.Join(",", re.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)));
+        }
+    }
+}

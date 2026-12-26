@@ -1,0 +1,16 @@
+set -u
+export PATH=/root/.dotnet:$PATH
+B=/tmp/r2-3/zmnt; mkdir -p $B/m
+for mode in "$@"; do
+ echo "== $mode"
+ rm -f $B/i; truncate -s 64M $B/i; mkfs.ext4 -q $B/i
+ L=$(losetup --show -f $B/i) || exit 1
+ mount -o errors=remount-ro $L $B/m || { losetup -d $L; exit 1; }
+ export ZDIR=$B/m ZTRIG=/sys/fs/ext4/$(basename $L)/trigger_fs_error
+ for m in $mode verify; do
+  ZMODE=$m dotnet test LiteDB.Tests -c Release -f net8.0 --no-build -p:TestingEnabled=true --settings tests.runsettings --filter FullyQualifiedName~ZReal_Tests --logger "console;verbosity=detailed" 2>&1 | grep -E "RESULT|FAIL|Exception" | cut -c1-260
+  if [ $m != verify ]; then umount $B/m; mount $L $B/m; fi
+ done
+ umount $B/m; losetup -d $L
+done
+rm -rf $B

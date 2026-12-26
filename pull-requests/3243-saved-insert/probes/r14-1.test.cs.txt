@@ -1,0 +1,118 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Issues;
+using Xunit;
+
+namespace LiteDB.Tests.Internals
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R14_Tests
+    {
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+        private static BsonDocument Row(int id) => new BsonDocument { ["_id"] = id, ["text"] = new string('x', 20000) };
+        private static T Get<T>(object o, string f) => (T)o.GetType().GetField(f, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(o);
+
+        // A commit waits for the WAL writer behind a checkpoint of another thread, which syncs the log. A Dispose begins meanwhile.
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task Commit_waiting_for_the_writer_behind_a_checkpoint(bool dispose, bool auto)
+        {
+            using var file = new TempFile();
+            var log = NativeFileSyncCollection.LogPath(file.Filename);
+            Exception commit;
+            int ownSyncs = 0, checkpointSyncs = 0;
+            using (var engine = new LiteEngine(new EngineSettings { Filename = file.Filename }))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            using (var appended = new ManualResetEventSlim())
+            using (var goWait = new ManualResetEventSlim())
+            using (var inside = new ManualResetEventSlim())
+            using (var finish = new ManualResetEventSlim())
+            {
+                db.CheckpointSize = 0;
+                db.GetCollection("rows").Insert(Row(0));
+                db.GetCollection("other").Insert(Row(0));
+                if (auto) db.CheckpointSize = 1;
+                var state = Get<EngineState>(engine, "_state");
+                var disk = Get<DiskService>(engine, "_disk");
+                Thread waiter = null, checkpointer = null;
+                engine.SimulateCrashPoint = point =>
+                {
+                    if (point == "wal-before-ticket-completion" && Thread.CurrentThread == waiter)
+                    {
+                        appended.Set();
+                        goWait.Wait(Bound);
+                    }
+                    // The log is synced by now; the checkpoint writes the data file and holds the writer.
+                    if (point == "checkpoint-before-page-write" && Thread.CurrentThread == checkpointer && !inside.IsSet)
+                    {
+                        inside.Set();
+                        finish.Wait(Bound);
+                    }
+                };
+                NativeFileSync.SimulateErrno = path =>
+                {
+                    if (path == log) { if (Thread.CurrentThread == waiter) ownSyncs++; else checkpointSyncs++; }
+                    return 0;
+                };
+                try
+                {
+                    var opened = new ManualResetEventSlim(); var go = new ManualResetEventSlim();
+                    engine.CheckpointStage = stage =>
+                    {
+                        // The checkpoint found the waiter's transaction running (partial) and has not locked the log yet.
+                        if (stage != "before-commit-lock" || Thread.CurrentThread != checkpointer) return;
+                        go.Set();
+                        appended.Wait(Bound);
+                    };
+                    var waiting = GroupCommitBarrierGate.Run(() =>
+                    {
+                        waiter = Thread.CurrentThread;
+                        db.BeginTrans(); db.GetCollection("rows").Insert(Row(1));
+                        opened.Set(); go.Wait(Bound);
+                        db.Commit();
+                    });
+                    opened.Wait(Bound).Should().BeTrue();
+                    var checkpoint = GroupCommitBarrierGate.Run(() => { checkpointer = Thread.CurrentThread; if (auto) db.GetCollection("other").Insert(Row(1)); else engine.Checkpoint(); });
+                    inside.Wait(Bound).Should().BeTrue();
+                    checkpointSyncs.Should().BeGreaterThan(0);
+                    goWait.Set();
+                    // The commit is past its first look and blocks on the writer.
+                    SpinWait.SpinUntil(() => (waiter.ThreadState & ThreadState.WaitSleepJoin) != 0 &&
+                        !Free(Get<object>(disk.CommitGroup ?? Get<WalCommitGroup>(disk, "_commitGroup"), "_sync")), Bound).Should().BeTrue();
+                    await Task.Delay(300);
+                    Task<Exception> closing = null;
+                    if (dispose)
+                    {
+                        closing = GroupCommitBarrierGate.Run(engine.Dispose);
+                        SpinWait.SpinUntil(() => state.Disposed, TimeSpan.FromSeconds(5)).Should().BeTrue("Dispose begins while the checkpoint runs");
+                    }
+                    finish.Set();
+                    commit = await waiting;
+                    (await checkpoint).Should().BeNull();
+                    if (closing != null) (await closing).Should().BeNull();
+                }
+                finally { goWait.Set(); finish.Set(); NativeFileSync.SimulateErrno = null; }
+            }
+            using var reopened = new LiteDatabase(file.Filename);
+            var rows = reopened.GetCollection("rows").Count();
+            rows.Should().Be(2);
+            commit.Should().BeNull($"the row is there ({rows}), checkpoint syncs {checkpointSyncs}, own {ownSyncs}");
+        }
+
+        private static bool Free(object gate)
+        {
+            if (!Monitor.TryEnter(gate)) return false;
+            Monitor.Exit(gate);
+            return true;
+        }
+    }
+}
+#endif

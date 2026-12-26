@@ -1,0 +1,42 @@
+// Put in LiteDB.Tests/Issues (net8.0). Both pass on aa93e8705; each fails with the mutant named above it.
+#if NET8_0_OR_GREATER
+using System;using System.IO;using System.Threading;using System.Threading.Tasks;using LiteDB.Engine;using LiteDB.Tests.Internals;using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues {
+ [Collection(NativeFileSyncCollection.Name)]
+ public class ZProbe_Tests {
+  static readonly TimeSpan Bound=TimeSpan.FromSeconds(10);
+  // Mutant W4b: WalCommitGroup.Saved without "|| (!_syncFailed && Interlocked.Read(ref _writerSynced) >= ticket)".
+  // A leads and is in its device sync. B appended behind A's target and waits for the group. A checkpoint syncs the
+  // log (with B in it) and fails in the data file. No sync failed: both commits are durable.
+  [Fact] public async Task Second_waiter_covered_by_the_checkpoints_sync_only(){
+   using var file=new TempFile(); var log=NativeFileSyncCollection.LogPath(file.Filename); Exception a,b,cp;
+   using(var engine=new LiteEngine(new EngineSettings{Filename=file.Filename})) using(var db=new LiteDatabase(engine,disposeOnClose:false)){
+    db.CheckpointSize=0; db.GetCollection("a").Insert(Row(0)); db.GetCollection("b").Insert(Row(0));
+    using var held=new ManualResetEventSlim(); using var release=new ManualResetEventSlim(); using var appended=new ManualResetEventSlim();
+    Thread ta=null,tb=null; int others=0;
+    NativeFileSync.SimulateErrno=p=>{ if(p!=log) return 0; if(Thread.CurrentThread==ta){held.Set();release.Wait(Bound);} else others++; return 0; };
+    engine.SimulateCrashPoint=p=>{ if(p=="wal-before-ticket-completion"&&Thread.CurrentThread==tb) appended.Set(); };
+    engine.SimulateDataWriteFail=_=>throw new IOException("data full");
+    try{
+     var wa=GroupCommitBarrierGate.Run(()=>{ta=Thread.CurrentThread;db.GetCollection("a").Insert(Row(1));}); Assert.True(held.Wait(Bound));
+     var wb=GroupCommitBarrierGate.Run(()=>{tb=Thread.CurrentThread;db.GetCollection("b").Insert(Row(1));}); Assert.True(appended.Wait(Bound));
+     var c=GroupCommitBarrierGate.Run(()=>engine.Checkpoint());
+     Assert.True(SpinWait.SpinUntil(()=>engine.StorageUncertain,Bound)); Assert.True(others>0);
+     release.Set(); a=await wa; b=await wb; cp=await c;
+    } finally{release.Set();NativeFileSync.SimulateErrno=null;}
+   }
+   using(var r=new LiteDatabase(file.Filename)) Assert.Equal(2,r.GetCollection("b").Count());
+   Assert.NotNull(cp); Assert.Null(a); Assert.Null(b);
+  }
+  // Mutant C2b: DiskService.FlushCommitGroup with "_groupSyncStoodAlone = certain;".
+  // The storage refuses the grouped sync (EINVAL), then reports EIO to the checkpoint's: the commit was never synced.
+  [Fact] public void Refused_grouped_sync_confirms_nothing(){
+   using var file=new SeededFile(null); using var engine=new LiteEngine(file.Settings(durable:true)); using var db=new LiteDatabase(engine,disposeOnClose:false);
+   db.CheckpointSize=0; db.GetCollection("rows").Insert(Row(0)); var end=Disk(engine).GetFileLength(FileOrigin.Log); var rest=long.MaxValue;
+   Disk(engine).LogRewritten=(p,all)=>{if(all)rest=Math.Min(rest,p);}; var answer=22;
+   using(new SyncErrno(p=>p==file.Log?answer:0)){ db.GetCollection("rows").Insert(Row(1)); answer=5; Assert.ThrowsAny<IOException>(()=>engine.Checkpoint()); }
+   Assert.Equal(end,rest);
+  }
+ }}
+#endif

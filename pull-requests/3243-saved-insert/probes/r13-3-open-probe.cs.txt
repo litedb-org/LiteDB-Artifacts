@@ -1,0 +1,142 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Utils;
+using LiteDB.Tests.Issues;
+using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+
+namespace LiteDB.Tests.Internals
+{
+    /// <summary>
+    /// A checkpoint syncs the log beside the sync of a commit group: what its success proves for the commits
+    /// that still wait, and what it does not prove (#2821).
+    /// </summary>
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZReviewOpen_Tests
+    {
+        private const int EIO = 5;
+        private const int EINVAL = 22;
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// A reader keeps the checkpoint partial, which raises the file's format in the header, between syncs of the
+        /// log. When a commit's sync beside one of them got the failure, that one's success proves nothing: the
+        /// header stays as it is.
+        /// </summary>
+        [Theory]
+        [InlineData(1, false)]
+        [InlineData(2, false)]
+        [InlineData(3, true)]
+        [InlineData(4, true)]
+        [InlineData(5, true)]
+        [InlineData(6, true)]
+        [InlineData(7, true)]
+        [InlineData(8, true)]
+        public async Task Format_promotion_writes_no_header_after_the_sync_of_a_commit_failed(int sync, bool promoted)
+        {
+            using var file = new TempFile();
+            var log = NativeFileSyncCollection.LogPath(file.Filename);
+            var copy = file.Filename + ".copy.db"; { using var engine = new LiteEngine(new EngineSettings { Filename = file.Filename });
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            using var reading = new ManualResetEventSlim();
+            using var read = new ManualResetEventSlim();
+            using var held = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            db.CheckpointSize = 0;
+            var rows = db.GetCollection("rows");
+            for (var id = 1; id <= 3; id++) rows.Insert(Row(id));
+            var reader = GroupCommitBarrierGate.Run(() =>
+            {
+                using var cursor = engine.Query("rows", new Query());
+                cursor.Read().Should().BeTrue();
+                reading.Set();
+                read.Wait(Bound).Should().BeTrue();
+            });
+            reading.Wait(Bound).Should().BeTrue();
+            for (var id = 1; id <= 3; id++) rows.Update(new BsonDocument { ["_id"] = id, ["text"] = new string('y', 20000), ["new"] = 7 }).Should().BeTrue();
+
+            var disk = Disk(engine);
+            bool Noted() => typeof(DiskService).GetField("_logSyncFailure", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(disk) != null;
+            var before = Header(file.Filename);
+            byte[] seen = null;
+            Thread waiter = null;
+            var syncs = 0;
+            NativeFileSync.SimulateErrno = path =>
+            {
+                if (path != log) return 0;
+                if (Thread.CurrentThread == waiter)
+                {
+                    held.Set();
+                    release.Wait(Bound).Should().BeTrue();
+                    return EIO;
+                }
+                if (++syncs != sync) return 0;
+                release.Set();
+                SpinWait.SpinUntil(Noted, Bound).Should().BeTrue();
+                seen = Header(file.Filename);
+                return 0;
+            };
+            try
+            {
+                var waiting = GroupCommitBarrierGate.Run(() =>
+                {
+                    waiter = Thread.CurrentThread;
+                    rows.Insert(Row(4));
+                });
+                held.Wait(Bound).Should().BeTrue();
+                (await Ends(GroupCommitBarrierGate.Run(() => engine.Checkpoint()))).Should().BeAssignableTo<IOException>();
+                (await Ends(waiting)).Should().BeAssignableTo<IOException>();
+                syncs.Should().Be(sync, "a failed sync is not tried again");
+                File.Copy(file.Filename, copy); File.Copy(log, FileHelper.GetLogFile(copy));
+                (seen[HeaderPage.P_FILE_VERSION] != before[HeaderPage.P_FILE_VERSION]).Should().Be(promoted);
+                Header(file.Filename).SequenceEqual(seen).Should().BeTrue("nothing is written over the header after the failure");
+            }
+            finally
+            {
+                release.Set();
+                read.Set();
+                NativeFileSync.SimulateErrno = null;
+                await Ends(reader);
+            }
+            }
+            foreach (var name in new[] { file.Filename, copy })
+            {
+                for (var round = 0; round < 2; round++)
+                {
+                    using var again = new LiteDatabase(name);
+                    var all = again.GetCollection("rows");
+                    all.FindAll().Count(x => x["_id"] <= 3 && x["text"].AsString.Length == 20000 && x["new"].AsInt32 == 7).Should().Be(3);
+                    all.FindAll().Count(x => x["_id"] == 4).Should().BeInRange(0, 1);
+                    all.Upsert(new BsonDocument { ["_id"] = 9 + round });
+                    again.Checkpoint();
+                }
+                using var last = new LiteDatabase(name);
+                last.GetCollection("rows").FindAll().Count(x => x["_id"] >= 9).Should().Be(2);
+            }
+        }
+
+        private static byte[] Header(string path)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var header = new byte[Constants.PAGE_SIZE];
+            file.ReadExactly(header);
+            return header;
+        }
+
+        private static BsonDocument Row(int id) => new BsonDocument { ["_id"] = id, ["text"] = new string('x', 20000) };
+
+        private static async Task<Exception> Ends(Task<Exception> task)
+        {
+            (await Task.WhenAny(task, Task.Delay(Bound))).Should().BeSameAs(task);
+            return await task;
+        }
+    }
+}
+#endif

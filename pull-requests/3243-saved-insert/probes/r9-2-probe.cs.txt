@@ -1,0 +1,100 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using LiteDB.Engine;
+using Xunit;
+namespace LiteDB.Internals
+{
+    public class R92Probe_Tests
+    {
+        private sealed class Device : MemoryStream, IDurableStream
+        {
+            private readonly List<(long Position, int Count)> _dirty = new List<(long, int)>();
+            private byte[] _durable = Array.Empty<byte>();
+            internal Func<bool> Fail = () => false;
+
+            public void FlushToDisk()
+            {
+                var fail = this.Fail();
+                var image = new byte[this.Length];
+                Buffer.BlockCopy(_durable, 0, image, 0, (int)Math.Min(_durable.Length, image.Length));
+                if (!fail)
+                {
+                    foreach (var (position, count) in _dirty.Where(x => x.Position < image.Length))
+                        Buffer.BlockCopy(this.GetBuffer(), (int)position, image, (int)position, (int)Math.Min(count, image.Length - position));
+                }
+                // Of a failed sync the new length can arrive without the bytes.
+                _durable = image;
+                _dirty.Clear();
+                if (fail) throw new IOException("The device failed.");
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _dirty.Add((this.Position, count));
+                base.Write(buffer, offset, count);
+            }
+
+#if NETCOREAPP
+            public override void Write(ReadOnlySpan<byte> buffer) => this.Write(buffer.ToArray(), 0, buffer.Length);
+#endif
+
+            public override void WriteByte(byte value) => this.Write(new[] { value }, 0, 1);
+
+            internal MemoryStream AfterPowerLoss()
+            {
+                var stream = new MemoryStream();
+                stream.Write(_durable, 0, _durable.Length);
+                stream.Position = 0;
+                return stream;
+            }
+        }
+
+
+        private static LiteDatabase Open(Stream data, Stream log, bool durable, bool ro) => new LiteDatabase(new LiteEngine(new EngineSettings
+        { DataStream = data, LogStream = log, Password = "secret", DurableCommits = durable, ReadOnly = ro }));
+
+        // An opted-out engine leaves commits in the cache only; the next open's sync of the log fails once.
+        [Theory]
+        [InlineData(false, "log")]
+        [InlineData(true, "log")]
+        [InlineData(false, "none")]
+        [InlineData(true, "none")]
+        public void Probe(bool readOnly, string failing)
+        {
+            var data = new Device(); var log = new Device();
+            using (var db = Open(data, log, true, false)) { db.CheckpointSize = 0; db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 }); db.Checkpoint(); }
+            using (var db = Open(data, log, false, false)) for (var i = 2; i < 6; i++) db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = i });
+            var fails = 0;
+            if (failing == "log") log.Fail = () => fails++ == 0;
+            var error = Record.Exception(() => { using var db = Open(data, log, true, readOnly); db.GetCollection("rows").Count(); });
+            log.Fail = () => false;
+            if (failing == "log") { Assert.True(fails > 0, "no sync"); Assert.NotNull(error); } else Assert.Null(error);
+            using (var db = Open(data, log, true, false)) db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 6 });
+            using var after = Open(data.AfterPowerLoss(), log.AfterPowerLoss(), true, false);
+            Assert.Equal(new[] { 1, 2, 3, 4, 5, 6 }, after.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32).OrderBy(x => x).ToArray());
+        }
+
+        // Both the reader's and the writer's open fail.
+        [Theory]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(6)]
+        public void Several(int times)
+        {
+            var data = new Device(); var log = new Device();
+            using (var db = Open(data, log, true, false)) { db.CheckpointSize = 0; db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 }); db.Checkpoint(); }
+            using (var db = Open(data, log, false, false)) for (var i = 2; i < 6; i++) db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = i });
+            var fails = 0;
+            log.Fail = () => fails++ < times;
+            Assert.NotNull(Record.Exception(() => { using var db = Open(data, log, true, false); db.GetCollection("rows").Count(); }));
+            Console.WriteLine($"PROBE times={times} syncs={fails}");
+            log.Fail = () => false;
+            using (var db = Open(data, log, true, false)) db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 6 });
+            using var after = Open(data.AfterPowerLoss(), log.AfterPowerLoss(), true, false);
+            Assert.Equal(6, after.GetCollection("rows").Count());
+        }
+
+    }
+}

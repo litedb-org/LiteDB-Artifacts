@@ -1,0 +1,37 @@
+diff --git a/LiteDB.Tests/Issues/Issue2821FailedSync_Tests.cs b/LiteDB.Tests/Issues/Issue2821FailedSync_Tests.cs
+index ebf56cf4..9217a9a0 100644
+--- a/LiteDB.Tests/Issues/Issue2821FailedSync_Tests.cs
++++ b/LiteDB.Tests/Issues/Issue2821FailedSync_Tests.cs
+@@ -172,6 +172,32 @@ namespace LiteDB.Tests.Issues
+             file.VerifyRows(1, 2);
+         }
+ 
++        [Theory] [InlineData(null)] [InlineData("secret")]
++        public void ZR12_open(string password)
++        {
++            using var file = Killed(password);
++            var syncs = new List<string>(); var again = new List<string>(); var fail = true; Exception first;
++            DiskService.WrittenAgain = (p, s, c) => again.Add(Path.GetFileName(p) + "@" + s + "+" + c);
++            try
++            {
++                using (new SyncErrno(path => { syncs.Add(Path.GetFileName(path)); if (fail && path == file.Log) { fail = false; return EIO; } return 0; }))
++                {
++                    var open = Record.Exception(() => file.Open(ConnectionType.Shared).Dispose());
++                    syncs.Add("| open: " + open?.Message + " |");
++                    using (var db = file.Open(ConnectionType.Shared))
++                    {
++                        syncs.Add("| opened");
++                        first = Record.Exception(() => { db.BeginTrans(); db.Rollback(); });
++                        syncs.Add("| second");
++                        var second = Record.Exception(() => { db.BeginTrans(); db.Rollback(); });
++                        syncs.Add("| " + second?.Message);
++                    }
++                }
++            }
++            finally { DiskService.WrittenAgain = null; }
++            Assert.Fail("log " + Path.GetFileName(file.Log) + " len " + new FileInfo(file.Log).Length + " first " + first + "\nsyncs " + string.Join(", ", syncs) + "\nagain " + string.Join(", ", again));
++        }
++
+         private static SeededFile Killed(string password)
+         {
+             using var source = new SeededFile(password);

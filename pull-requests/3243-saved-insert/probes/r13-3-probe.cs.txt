@@ -1,0 +1,129 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Issues;
+using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+
+namespace LiteDB.Tests.Internals
+{
+    /// <summary>
+    /// A checkpoint syncs the log beside the sync of a commit group: what its success proves for the commits
+    /// that still wait, and what it does not prove (#2821).
+    /// </summary>
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZReviewDir_Tests
+    {
+        private const int EIO = 5;
+        private const int EINVAL = 22;
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Dir(bool vector)
+        {
+            using var file = new TempFile();
+            var log = NativeFileSyncCollection.LogPath(file.Filename);
+            using (var e = new LiteEngine(new EngineSettings { Filename = file.Filename }))
+            using (var d = new LiteDatabase(e, disposeOnClose: false))
+            {
+                d.CheckpointSize = 0;
+                for (var n = 0; n < 4; n++) for (var id = 1; id <= 3; id++) d.GetCollection("rows").Upsert(Row(id));
+                d.GetCollection("v").Insert(new BsonDocument { ["_id"] = 1, ["e"] = new BsonVector(new float[] { 1, 2 }) });
+            }
+            using var engine = new LiteEngine(new EngineSettings { Filename = file.Filename });
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            using var reading = new ManualResetEventSlim();
+            using var read = new ManualResetEventSlim();
+            using var held = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var rows = db.GetCollection("rows");
+            var reader = GroupCommitBarrierGate.Run(() =>
+            {
+                if (vector) return;
+                using var cursor = engine.Query("rows", new Query());
+                cursor.Read().Should().BeTrue();
+                reading.Set();
+                read.Wait(Bound).Should().BeTrue();
+            });
+            if (!vector) reading.Wait(Bound).Should().BeTrue();
+            var disk = Disk(engine);
+            bool Noted() => typeof(DiskService).GetField("_logSyncFailure", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(disk) != null;
+            var before = Header(file.Filename);
+            Thread waiter = null;
+            var trace = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var dir = false;
+            NativeFileSync.SimulateErrno = path =>
+            {
+                trace.Enqueue((Thread.CurrentThread == waiter ? "group " : "writer ") + path.Substring(path.LastIndexOf('/') + 1) + " noted=" + Noted()
+                    + " headerChanged=" + !Header(file.Filename).SequenceEqual(before));
+                if (Thread.CurrentThread == waiter && path == log)
+                {
+                    held.Set();
+                    release.Wait(Bound).Should().BeTrue();
+                    return EIO;
+                }
+                return 0;
+            };
+            NativeFileSync.SimulateDirectoryErrno = path =>
+            {
+                if (Thread.CurrentThread == waiter) return 0;
+                dir = true;
+                release.Set();
+                SpinWait.SpinUntil(Noted, Bound).Should().BeTrue();
+                trace.Enqueue("writer directory noted=" + Noted() + " headerChanged=" + !Header(file.Filename).SequenceEqual(before));
+                return 0;
+            };
+            try
+            {
+                var waiting = GroupCommitBarrierGate.Run(() =>
+                {
+                    waiter = Thread.CurrentThread;
+                    rows.Insert(Row(4));
+                });
+                held.Wait(Bound).Should().BeTrue();
+                var x = await Ends(GroupCommitBarrierGate.Run(() =>
+                {
+                    if (vector) LiteDB.Vector.LiteCollectionVectorExtensions.EnsureIndex(db.GetCollection("v"), "e", BsonExpression.Create("$.e"), new LiteDB.Vector.VectorIndexOptions(2));
+                    else engine.Checkpoint();
+                }));
+                release.Set();
+                var y = await Ends(waiting);
+                var after = Header(file.Filename);
+                throw new Exception("dir=" + dir + " changed=" + !after.SequenceEqual(before) + " v" + before[HeaderPage.P_FILE_VERSION] + "->" + after[HeaderPage.P_FILE_VERSION] + "\n" +
+                    string.Join("\n", trace) + "\nX " + x?.Message + "\nY " + y?.Message);
+            }
+            finally
+            {
+                release.Set();
+                read.Set();
+                NativeFileSync.SimulateErrno = null; NativeFileSync.SimulateDirectoryErrno = null;
+                await Ends(reader);
+            }
+        }
+
+        private static byte[] Header(string path)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var header = new byte[Constants.PAGE_SIZE];
+            file.ReadExactly(header);
+            return header;
+        }
+
+        private static BsonDocument Row(int id) => new BsonDocument { ["_id"] = id, ["text"] = new string('x', 20000) };
+
+        private static async Task<Exception> Ends(Task<Exception> task)
+        {
+            (await Task.WhenAny(task, Task.Delay(Bound))).Should().BeSameAs(task);
+            return await task;
+        }
+    }
+}
+#endif

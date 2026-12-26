@@ -1,0 +1,42 @@
+using System;using System.Collections.Generic;using System.IO;using System.Linq;using System.Threading;
+using LiteDB.Engine;using LiteDB.Tests.Engine;using Xunit;using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues{
+[Collection(NativeFileSyncCollection.Name)]
+public class ZR10_Probe_Tests{
+ readonly ITestOutputHelper _o;public ZR10_Probe_Tests(ITestOutputHelper o)=>_o=o;
+ [Theory]
+ [InlineData(null,true,"data")][InlineData(null,false,"data")][InlineData("s",true,"data")]
+ [InlineData(null,true,"log")][InlineData(null,false,"log")][InlineData("s",true,"log")][InlineData("s",false,"log")]
+ public void Random(string pw,bool durable,string where){
+  int saved=0,failed=0,present=0,threw=0,hung=0,lateOk=0;
+  for(var round=0;round<60;round++){
+   var rnd=new Random(round);
+   using var file=new SeededFile(pw);file.Seed();
+   var ok=new HashSet<int>();var bad=new Dictionary<int,Exception>();
+   var failedAt=0;var n=0;var at=rnd.Next(5,60);
+   var target=where=="log"?file.Log:file.Filename;
+   var engine=new LiteEngine(file.Settings(durable));var db=new LiteDatabase(engine,disposeOnClose:false);
+   db.CheckpointSize=rnd.Next(1,12);
+   using(var s=new SyncErrno(p=>{ if(rnd.Next(4)==0)Thread.Yield(); if(p!=target)return 0; if(Interlocked.Increment(ref n)==at){Volatile.Write(ref failedAt,1);return 5;} return 0;})){
+    var ts=Enumerable.Range(0,4).Select(t=>new Thread(()=>{
+      for(var i=0;i<150;i++){var id=1+t*1000+i;var before=Volatile.Read(ref failedAt);
+       try{ if(t==1){using var tx=db.BeginTransaction();tx.GetCollection("rows").Insert(Row(id));tx.Commit();}
+            else if(t==2){db.BeginTrans();db.GetCollection("rows").Insert(Row(id));if(!db.Commit())throw new Exception("commit false");}
+            else db.GetCollection("rows").Insert(Row(id));
+         lock(ok)ok.Add(id); if(before==1)Interlocked.Increment(ref lateOk);}
+       catch(Exception e){lock(ok)bad[id]=e;break;}}}){IsBackground=true}).ToArray();
+    foreach(var t in ts)t.Start();
+    if(round%3==0){Thread.Sleep(rnd.Next(5,60));var d=new Thread(()=>engine.Dispose()){IsBackground=true};d.Start();if(!d.Join(30000))hung++;}
+    foreach(var t in ts)if(!t.Join(30000))hung++;
+    engine.Dispose();
+   }
+   Assert.Equal(0,hung);
+   HashSet<int> found;using(var r=file.Open(ConnectionType.Direct))found=r.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32).ToHashSet();
+   var lost=ok.Where(x=>!found.Contains(x)).ToArray();
+   Assert.True(lost.Length==0,"lost "+string.Join(",",lost)+" round "+round);
+   saved+=ok.Count;failed+=bad.Count;
+   foreach(var b in bad.Where(b=>found.Contains(b.Key))){present++;if(present<12)_o.WriteLine($"r{round} id{b.Key} present: {b.Value.GetType().Name} {b.Value.Message.Substring(0,Math.Min(190,b.Value.Message.Length))} fault={failedAt}");}
+  }
+  _o.WriteLine($"{pw}/{durable}/{where}: saved {saved} failed {failed} present-but-failed {present} okStartedAfterFault {lateOk}");
+ }}}

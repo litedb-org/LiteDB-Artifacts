@@ -1,0 +1,169 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Engine;
+using Xunit;
+using Xunit.Abstractions;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZzProbe_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public ZzProbe_Tests(ITestOutputHelper o) => _o = o;
+        static BsonDocument Row(int i) => new BsonDocument { ["_id"] = i, ["t"] = new string('x', 6000) };
+
+        [Theory]
+        [InlineData("connection=direct")]
+        [InlineData("connection=shared")]
+        [InlineData("connection=shared;shared one file=false")]
+        public void Migration(string mode)
+        {
+            using var file = new TempFile();
+            using (var db = new LiteDatabase(new ConnectionString("filename=" + file.Filename)))
+            {
+                var c = db.GetCollection("rows");
+                c.Insert(Enumerable.Range(1, 5000).Select(i => new BsonDocument { ["_id"] = i, ["n"] = i }));
+                c.EnsureIndex("t2", "$._id + 1");
+                db.CheckpointSize = 1;
+            }
+            IndexMigration_Tests.RewriteHeaders(file.Filename, null, header =>
+            {
+                header[HeaderPage.P_FILE_VERSION] = 9;
+                header[EnginePragmas.P_INDEX_ORDER_VERSION] = 0;
+                Array.Clear(header, EnginePragmas.P_COLLATION_STAMP, 4);
+            });
+            var log = FileHelper.GetLogFile(file.Filename);
+            var hits = 0; 
+            NativeFileSync.SimulateErrno = p =>
+            {
+                if (p != file.Filename || !File.Exists(log) || new FileInfo(log).Length < 100000) return 0;
+                hits++; return 28;
+            };
+            LiteDatabase d = null;
+            try
+            {
+                try { d = new LiteDatabase(new ConnectionString("filename=" + file.Filename + ";" + mode)); _o.WriteLine("OPEN OK"); }
+                catch (Exception e) { _o.WriteLine("OPEN THREW " + e.GetType().Name + " " + e.Message); }
+                _o.WriteLine("hits " + hits);
+                for (var i = 0; i < 3 && d != null; i++)
+                {
+                    try { _o.WriteLine("count " + d.GetCollection("rows").Count()); }
+                    catch (Exception e) { _o.WriteLine("READ THREW " + e.GetType().Name + " " + e.Message); }
+                }
+                NativeFileSync.SimulateErrno = null;
+                if (d == null) d = new LiteDatabase(new ConnectionString("filename=" + file.Filename + ";" + mode));
+                try { _o.WriteLine("after space freed: count " + d.GetCollection("rows").Count()); }
+                catch (Exception e) { _o.WriteLine("after space freed: THREW " + e.GetType().Name + " " + e.Message); }
+                try { using var second = new LiteDatabase(new ConnectionString("filename=" + file.Filename + ";" + mode)); _o.WriteLine("second open count " + second.GetCollection("rows").Count()); }
+                catch (Exception e) { _o.WriteLine("SECOND OPEN THREW " + e.GetType().Name + " " + e.Message); }
+            }
+            finally { NativeFileSync.SimulateErrno = null; d?.Dispose(); }
+            using (var r = new LiteDatabase(file.Filename)) _o.WriteLine("reopen " + r.GetCollection("rows").Count());
+        }
+
+        [Theory]
+        [InlineData(true, true)] [InlineData(true, false)] [InlineData(false, true)] [InlineData(false, false)]
+        public void SharedMatrix(bool oneFile, bool durable)
+        {
+            foreach (var kind in new[] { "auto", "explicit", "handle", "into", "upload", "reader" })
+            {
+                using var file = new TempFile();
+                using (var s = new LiteDatabase(file.Filename)) { s.GetCollection("rows").Insert(Row(0)); s.CheckpointSize = 1; }
+                var cs = new ConnectionString { Filename = file.Filename, Connection = ConnectionType.Shared, SharedOneFile = oneFile, DurableCommits = durable };
+                var log = FileHelper.GetLogFile(file.Filename);
+                var expect = 1; var hits = 0;
+                using (var other = new LiteDatabase(cs))
+                using (var db = new LiteDatabase(cs))
+                {
+                    IBsonDataReader rd = null;
+                    if (kind == "reader") { rd = other.Execute("select $ from rows"); rd.Read(); }
+                    NativeFileSync.SimulateErrno = p => { if (p != file.Filename || !File.Exists(log) || new FileInfo(log).Length < 8192) return 0; hits++; return 5; };
+                    string outcome = "ok";
+                    try
+                    {
+                        if (kind == "auto" || kind == "reader") db.GetCollection("rows").Insert(Row(1));
+                        else if (kind == "explicit") { db.BeginTrans(); db.GetCollection("rows").Insert(Row(1)); db.Commit().Should().BeTrue(); }
+                        else if (kind == "handle") { using var t = db.BeginTransaction(); t.GetCollection("rows").Insert(Row(1)); t.Commit(); outcome = t.State.ToString(); }
+                        else if (kind == "into") db.Execute("select {_id: 1, t: 'a'} into rows from rows").Dispose();
+                        else db.FileStorage.Upload("f", "f", new MemoryStream(new byte[9000]));
+                        expect = kind == "upload" ? 1 : 2;
+                    }
+                    catch (Exception e) { outcome = "THREW " + e.GetType().Name + " " + e.Message; }
+                    var n = -1; string next = "";
+                    try { n = other.GetCollection("rows").Count(); next = db.Commit() + ""; } catch (Exception e) { next = "THREW " + e.Message; }
+                    NativeFileSync.SimulateErrno = null;
+                    rd?.Dispose();
+                    try { db.GetCollection("rows").Insert(Row(5)); expect++; } catch (Exception e) { next += " THEN THREW " + e.Message; }
+                    _o.WriteLine($"one={oneFile} dur={durable} {kind}: {outcome}; hits {hits}; peer count {n}; next {next}");
+                }
+                using (var r = new LiteDatabase(file.Filename)) { var c = r.GetCollection("rows").Count(); _o.WriteLine($"   reopen {c} expect {expect} files {r.FileStorage.FindAll().Count()}"); }
+            }
+        }
+
+        [Fact]
+        public void TwoFacades()
+        {
+            using var file = new TempFile();
+            using (var s = new LiteDatabase(file.Filename)) { s.GetCollection("rows").Insert(Row(0)); s.CheckpointSize = 1; }
+            var a = new LiteDatabase(file.Filename); var b = new LiteDatabase(file.Filename);
+            var t = b.BeginTransaction(); t.GetCollection("other").Insert(Row(1));
+            var log = FileHelper.GetLogFile(file.Filename);
+            var hits = 0;
+            NativeFileSync.SimulateErrno = p => { if (p != file.Filename) return 0; hits++; return 5; };
+            try
+            {
+                a.GetCollection("rows").Insert(Row(1)); _o.WriteLine("A ok hits " + hits);
+                try { t.Commit(); _o.WriteLine("B ok " + t.State + " hits " + hits); } catch (Exception e) { _o.WriteLine("B threw " + t.State + " " + e.Message); }
+                a.Dispose(); b.Dispose();
+            }
+            finally { NativeFileSync.SimulateErrno = null; }
+            using var r = new LiteDatabase(file.Filename);
+            _o.WriteLine("rows " + r.GetCollection("rows").Count() + " other " + r.GetCollection("other").Count());
+        }
+
+        [Theory]
+        [InlineData("connection=shared")]
+        [InlineData("connection=shared;shared linger=5")]
+        [InlineData("connection=shared;shared one file=false")]
+        [InlineData("connection=shared;durable commits=false")]
+        [InlineData("connection=direct")]
+        public void Persistent(string mode)
+        {
+            using var file = new TempFile();
+            using (var s = new LiteDatabase(file.Filename)) { s.GetCollection("rows").Insert(Row(0)); s.CheckpointSize = 1; }
+            var cs = "filename=" + file.Filename + ";" + mode;
+            var log = FileHelper.GetLogFile(file.Filename);
+            NativeFileSync.SimulateErrno = p => p == file.Filename && File.Exists(log) && new FileInfo(log).Length >= 8192 ? 28 : 0;
+            var ok = 0;
+            try
+            {
+                for (var i = 1; i <= 6; i++)
+                {
+                    var step = "open";
+                    try
+                    {
+                        var db = new LiteDatabase(new ConnectionString(cs));
+                        try
+                        {
+                            step = "insert"; 
+                            if (i % 2 == 0) { db.BeginTrans(); db.GetCollection("rows").Insert(Row(i)); db.Commit().Should().BeTrue(); }
+                            else db.GetCollection("rows").Insert(Row(i));
+                            ok++;
+                            if (!mode.Contains("direct")) { step = "count"; db.GetCollection("rows").Count().Should().Be(ok + 1); }
+                        }
+                        finally { step += "/dispose"; db.Dispose(); }
+                    }
+                    catch (Exception e) { _o.WriteLine(i + " " + step + " THREW " + e.GetType().Name + " " + e.Message); }
+                }
+            }
+            finally { NativeFileSync.SimulateErrno = null; }
+            using var r = new LiteDatabase(file.Filename);
+            _o.WriteLine(mode + " ok " + ok + " rows " + r.GetCollection("rows").Count());
+            r.GetCollection("rows").Count().Should().Be(ok + 1);
+        }
+    }
+}

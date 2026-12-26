@@ -1,0 +1,73 @@
+using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Threading;
+using LiteDB.Engine; using LiteDB.Tests; using Xunit; using Xunit.Abstractions;
+namespace LiteDB.Tests.Issues {
+[Collection(NativeFileSyncCollection.Name)]
+public class ZR18_Tests {
+ const string Dir="/tmp/r18-3-full"; readonly ITestOutputHelper _o; public ZR18_Tests(ITestOutputHelper o)=>_o=o;
+ static BsonDocument Row(int id)=>new BsonDocument{["_id"]=id,["k"]=id%7,["text"]=new string((char)('a'+id%26),6000)};
+ public static IEnumerable<object[]> Modes(){ foreach(var m in new[]{"direct","two","one"}) foreach(var p in new[]{null,"pw"}) foreach(var d in new[]{true,false}) foreach(var k in new[]{"auto","explicit","handle"}) yield return new object[]{m,p,d,k}; }
+ static LiteDatabase Open(string file,string m,string p,bool d){ var c=new ConnectionString{Filename=file,Password=p,DurableCommits=d,Connection=m=="direct"?ConnectionType.Direct:ConnectionType.Shared}; if(m=="two")c.SharedOneFile=false; return new LiteDatabase(c);}
+ static void Do(LiteDatabase db,string kind,int id){
+  if(kind=="auto") db.GetCollection("rows").Insert(Row(id));
+  else if(kind=="explicit"){ Assert.True(db.BeginTrans()); try{ db.GetCollection("rows").Insert(Row(id)); Assert.True(db.Commit()); } catch { try{db.Rollback();}catch{} throw; } }
+  else { using var t=db.BeginTransaction(); try { t.GetCollection("rows").Insert(Row(id)); t.Commit(); Assert.Equal(LiteTransactionState.Committed,t.State);} catch { Assert.NotEqual(LiteTransactionState.Committed,t.State); throw; } } }
+ [Theory][MemberData(nameof(Modes))]
+ public void Full(string m,string p,bool d,string k){
+  foreach(var f in Directory.GetFiles(Dir)) File.Delete(f);
+  var file=Dir+"/x.db"; var saved=new List<int>{0}; var failed=new Dictionary<int,string>();
+  using(var s=Open(file,"direct",p,true)){ s.GetCollection("rows").Insert(Row(0)); s.GetCollection("rows").EnsureIndex("k"); s.CheckpointSize=6; }
+  var expl="";
+  using(var ev=new Issue2821SavedCommit_Tests.CheckpointEvents(file)){
+  using(var filler=new FileStream(Dir+"/fill",FileMode.Create)){ filler.Write(new byte[900*1024]); filler.Flush(); 
+  var db=Open(file,m,p,d); try{
+   for(var id=1;id<=120;id++){ try{ Do(db,k,id); saved.Add(id);} catch(Exception e){ failed[id]=e.GetType().Name+":"+e.Message; if(m=="direct"){ try{db.Dispose();}catch{} try{db=Open(file,m,p,d);}catch(Exception e2){ _o.WriteLine("reopen: "+e2.Message); break; } } if(failed.Count>12)break; } }
+   try{ db.Checkpoint(); expl="ok"; }catch(Exception e){ expl=e.GetType().Name+":"+e.Message; }
+   filler.SetLength(0);filler.Flush();
+   if(m!="direct"){ db.Checkpoint(); Do(db,k,500); saved.Add(500); }
+  } finally{ try{db.Dispose();}catch(Exception e){_o.WriteLine("dispose "+e.Message);} } }
+  _o.WriteLine($"saved {saved.Count} failed {failed.Count} events {ev.Messages.Length} explicit={expl}"); foreach(var g in failed.Values.Distinct().Take(3)) _o.WriteLine(g); foreach(var g in ev.Messages.Distinct().Take(3)) _o.WriteLine("ev "+g); }
+  using(var v=Open(file,"direct",p,true)){ var found=v.GetCollection("rows").Query().OrderBy("_id").ToArray(); Assert.Equal(saved,found.Select(x=>x["_id"].AsInt32)); foreach(var r in found) Assert.Equal(6000,r["text"].AsString.Length); Assert.Equal(saved.Count,Enumerable.Range(0,7).Sum(x=>v.GetCollection("rows").Find(Query.EQ("k",x)).Count())); }
+  Assert.True(ev2(saved.Count,failed.Count));
+ }
+ static bool ev2(int a,int b)=>a>1&&b>0;
+ public static IEnumerable<object[]> Rnd(){ foreach(var m in new[]{"two","one"}) foreach(var p in new[]{null,"pw"}) foreach(var d in new[]{true,false}) for(int s=0;s<8;s++) yield return new object[]{m,p,d,s}; }
+ [Theory][MemberData(nameof(Rnd))]
+ public void RandomDataSyncFailures(string m,string p,bool d,int seed){
+  var rnd=new Random(seed); using var t=new TempFile(); var file=t.Filename; var log=FileHelper.GetLogFile(file);
+  using(var s=Open(file,"direct",p,true)){ s.GetCollection("rows").Insert(Row(0)); s.GetCollection("rows").EnsureIndex("k"); s.CheckpointSize=1+seed%4*3; }
+  using var ev=new Issue2821SavedCommit_Tests.CheckpointEvents(file);
+  var saved=new List<int>{0}; var failed=new Dictionary<int,string>(); int hits=0, explFail=0, explOk=0, wrongExpl=0, curErr=0, cursorSaved=0; var msgs=new HashSet<string>();
+  using(new Issue2821SavedCommit_Tests.SyncErrno(x=>{ if(x!=file||rnd.Next(4)!=0)return 0; hits++; return 5;}))
+  using(var a=Open(file,m,p,d)) using(var b=Open(file,m,p,d)){
+   var id=1;
+   for(int step=0;step<90;step++){ var db=rnd.Next(2)==0?a:b;
+    switch(rnd.Next(6)){
+     case 0: case 1: One(db,"auto"); break; case 2: One(db,"explicit"); break; case 3: One(db,"handle"); break;
+     case 4: { var h=hits; try{ db.Checkpoint(); explOk++; if(new FileInfo(log) is var fi&&fi.Exists&&fi.Length>8192*4) wrongExpl++; }catch(Exception e){ explFail++; if(hits==h){ _o.WriteLine("checkpoint threw without fault: "+e.Message);} } break; }
+     case 5: { try{ var c=0; foreach(var r in db.GetCollection("rows").FindAll()){ if(c++<2){ var n=saved.Count; One(db,"auto"); if(saved.Count>n)cursorSaved++; } } }catch(Exception e){ curErr++; msgs.Add("cursor "+e.GetType().Name+" "+e.Message.Replace(file,"F")); } break; }
+    }
+    if(step%10==9){ try{ var f=(rnd.Next(2)==0?a:b).GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32).OrderBy(x=>x).ToArray(); Assert.Equal(saved,f);} catch(IOException){} }
+   }
+   void One(LiteDatabase db,string k){ var me=id++; var h=hits; try{ Do(db,k,me); saved.Add(me);}catch(Exception e){ failed[me]=k+(hits==h?" NOFAULT ":" ")+e.GetType().Name+" "+e.Message.Replace(file,"F"); } }
+  }
+  _o.WriteLine($"saved {saved.Count} failed {failed.Count} hits {hits} ev {ev.Messages.Length} expl ok {explOk} fail {explFail} left {wrongExpl} curErr {curErr} curSaved {cursorSaved}"); foreach(var g in failed.Values.GroupBy(x=>x)) _o.WriteLine(g.Count()+"x "+g.Key); foreach(var g in msgs)_o.WriteLine(g);
+  using var v=Open(file,"direct",p,true); var found=v.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32).OrderBy(x=>x).ToArray();
+  Assert.True(!saved.Except(found).Any(),"LOST "+string.Join(",",saved.Except(found)));
+  var extra=found.Except(saved).ToArray(); _o.WriteLine("extra "+string.Join(";",extra.Select(x=>x+":"+failed[x]))); if(d) Assert.Empty(extra);
+  Assert.Equal(found.Length,Enumerable.Range(0,7).Sum(x=>v.GetCollection("rows").Find(Query.EQ("k",x)).Count()));
+ }
+ // unsynced commits, log sync fails with several codes -> must throw, in Shared too
+ [Theory][InlineData("two",null,"auto",5)][InlineData("two","pw","explicit",30)][InlineData("two",null,"handle",28)][InlineData("one",null,"auto",5)][InlineData("one","pw","explicit",30)][InlineData("one",null,"handle",28)][InlineData("one","pw","auto",28)]
+ public void OptedOut_log_sync(string m,string p,string k,int errno){
+  using var t=new TempFile(); var file=t.Filename; var log=FileHelper.GetLogFile(file);
+  using(var s=Open(file,"direct",p,true)){ s.GetCollection("rows").Insert(Row(0)); s.CheckpointSize=1; }
+  using var ev=new Issue2821SavedCommit_Tests.CheckpointEvents(file);
+  using(var a=Open(file,m,p,false)){
+   int hits=0; Exception ex;
+   using(new Issue2821SavedCommit_Tests.SyncErrno(x=>{ if(x!=log)return 0; hits++; return errno;})) ex=Record.Exception(()=>Do(a,k,1));
+   _o.WriteLine($"hits {hits} {ex?.GetType().Name} {ex?.Message} ev {ev.Messages.Length}"); Assert.NotNull(ex);
+   Do(a,k,2); a.Checkpoint(); Assert.NotNull(a.GetCollection("rows").FindById(2));
+  }
+  using var v=Open(file,"direct",p,true); Assert.NotNull(v.GetCollection("rows").FindById(2));
+ }
+}}

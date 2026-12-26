@@ -1,0 +1,78 @@
+#if DEBUG || TESTING
+using System; using System.Collections.Generic; using System.IO; using System.Linq; using LiteDB.Engine; using Xunit;
+namespace LiteDB.Internals { public class ZProbe_Tests {
+        private sealed class Device : MemoryStream, IDurableStream
+        {
+            private readonly List<(long Position, int Count)> _dirty = new List<(long, int)>();
+            private byte[] _durable = Array.Empty<byte>();
+            internal Func<bool> Fail = () => false;
+
+            public void FlushToDisk()
+            {
+                var fail = this.Fail();
+                var image = new byte[this.Length];
+                Buffer.BlockCopy(_durable, 0, image, 0, (int)Math.Min(_durable.Length, image.Length));
+                if (!fail)
+                {
+                    foreach (var (position, count) in _dirty.Where(x => x.Position < image.Length))
+                        Buffer.BlockCopy(this.GetBuffer(), (int)position, image, (int)position, (int)Math.Min(count, image.Length - position));
+                }
+                // Of a failed sync the new length can arrive without the bytes.
+                _durable = image;
+                _dirty.Clear();
+                if (fail) throw new IOException("The device failed.");
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _dirty.Add((this.Position, count));
+                base.Write(buffer, offset, count);
+            }
+
+#if NETCOREAPP
+            public override void Write(ReadOnlySpan<byte> buffer) => this.Write(buffer.ToArray(), 0, buffer.Length);
+#endif
+
+            public override void WriteByte(byte value) => this.Write(new[] { value }, 0, 1);
+
+            internal MemoryStream AfterPowerLoss()
+            {
+                var stream = new MemoryStream();
+                stream.Write(_durable, 0, _durable.Length);
+                stream.Position = 0;
+                return stream;
+            }
+        }
+
+        private static LiteDatabase Open(Stream data, Stream log, string password, int syncs) => new LiteDatabase(new LiteEngine(new EngineSettings
+        {
+            DataStream = data, LogStream = log, Password = password, CheckpointSyncs = syncs, CheckpointSyncsExperimental = syncs != 4
+        }));
+
+
+ static Device Killed(Device d){ var n=new Device(); n.SetLength(0); var b=d.ToArray(); n.Write(b,0,b.Length); return n; }
+ static BsonDocument Row(int i)=>new BsonDocument{["_id"]=i,["x"]=new string('x',9000)};
+ // The log of a killed process is dirty; the k-th sync of the log after it fails.
+ [Theory] [InlineData(null)] [InlineData("secret")]
+ public void Log(string pw){ var bad=new List<string>(); var hits=0;
+  for(var k=1;k<14;k++) foreach(var read in new[]{false,true}) foreach(var ck in new[]{false,true}){
+   var d0=new Device(); var l0=new Device(); var db0=Open(d0,l0,pw,4); db0.CheckpointSize=0; db0.GetCollection("rows").Insert(Row(1)); db0.Checkpoint();
+   for(var i=2;i<5;i++) db0.GetCollection("rows").Insert(Row(i));
+   l0.FlushToDisk(); var dl=(int)l0.Length; db0.GetCollection("rows").Insert(Row(50)); var d=Killed(d0); d.FlushToDisk(); var l=new Device(); var bb=l0.ToArray(); l.Write(bb,0,dl); l.FlushToDisk(); l.Write(bb,dl,bb.Length-dl); var c=0; l.Fail=()=>++c==k; var ok=new List<int>();
+   for(var i=5;i<9;i++){ LiteDatabase db=null; try{ db=Open(d,l,pw,4); if(read) db.GetCollection("rows").Count(); if(ck) db.Checkpoint(); db.GetCollection("rows").Insert(Row(i)); ok.Add(i);} catch(Exception){} try{db?.Dispose();}catch(Exception){} 
+    if(ok.Count==0) continue; using var a=Open(d.AfterPowerLoss(),l.AfterPowerLoss(),pw,4); var f=a.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32).ToList();
+    if(ok.Except(f).Any() || (ok.Count>0 && f.Count<5+ok.Count)) bad.Add($"k{k} read{read} ck{ck} i{i}: found {string.Join(",",f)} ok {string.Join(",",ok)}"); }
+   if(c>=k) hits++; if(ok.Count<3) bad.Add($"k{k}: only {ok.Count}"); }
+  Assert.True(hits>8); Assert.True(bad.Count==0,string.Join("\n",bad)); }
+ // A process ended after it created the file, before a sync of the data file; the k-th sync of the data file fails.
+ [Theory] [InlineData(null)] [InlineData("secret")]
+ public void Header(string pw){ var bad=new List<string>();
+  for(var k=1;k<6;k++){ var d0=new Device(); var l0=new Device(); var db0=Open(d0,l0,pw,4);
+   var d=Killed(d0); var l=Killed(l0); var c=0; d.Fail=()=>++c==k; var ok=new List<int>();
+   for(var i=1;i<5;i++){ LiteDatabase db=null; try{ db=Open(d,l,pw,4); db.CheckpointSize=0; db.GetCollection("rows").Insert(Row(i)); ok.Add(i);} catch(Exception){}
+    // killed again: no dispose
+    try{ using var a=Open(d.AfterPowerLoss(),l.AfterPowerLoss(),pw,4); var f=a.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32).ToList(); if(ok.Except(f).Any()) bad.Add($"k{k} i{i}: found {f.Count} ok {ok.Count}"); }
+    catch(Exception ex) when(ok.Count>0){ bad.Add($"k{k} i{i} ok {ok.Count}: {ex.GetType().Name} {ex.Message}"); } catch(Exception){} } }
+  Assert.True(bad.Count==0,string.Join("\n",bad)); }
+}}
+#endif

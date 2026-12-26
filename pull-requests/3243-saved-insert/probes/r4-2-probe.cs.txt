@@ -1,0 +1,56 @@
+#if NET8_0_OR_GREATER
+using System; using System.IO; using System.Linq; using System.Threading; using System.Threading.Tasks;
+using FluentAssertions; using LiteDB.Engine; using LiteDB.Tests.Issues; using Xunit; using Xunit.Abstractions;
+namespace LiteDB.Tests.Internals {
+[Collection(NativeFileSyncCollection.Name)]
+public class ProbeR42_Tests {
+  readonly ITestOutputHelper o; public ProbeR42_Tests(ITestOutputHelper x){o=x;}
+  static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
+  static BsonDocument Row(int id) => new BsonDocument { ["_id"] = id, ["text"] = new string('x', 6000) };
+  [Fact] public async Task Own_sync_complete_then_checkpoint_sync_fails() {
+    using var file = new TempFile(); var log = NativeFileSyncCollection.LogPath(file.Filename);
+    using (var engine = new LiteEngine(new EngineSettings { Filename = file.Filename }))
+    using (var db = new LiteDatabase(engine, disposeOnClose:false)) {
+      db.CheckpointSize = 0; db.GetCollection("rows").Insert(Row(0));
+      using var held = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
+      Thread waiter = null; var fails = 0;
+      engine.SimulateCrashPoint = p => { if (p=="wal-after-durable-flush" && Thread.CurrentThread==waiter) { held.Set(); release.Wait(Bound); } };
+      NativeFileSync.SimulateErrno = p => p==log && held.IsSet && Thread.CurrentThread!=waiter && ++fails>0 ? 5 : 0;
+      try {
+        var w = GroupCommitBarrierGate.Run(() => { waiter = Thread.CurrentThread; db.GetCollection("rows").Insert(Row(1)); });
+        held.Wait(Bound).Should().BeTrue();
+        var c = await GroupCommitBarrierGate.Run(() => engine.Checkpoint());
+        release.Set(); var e = await w;
+        o.WriteLine("fails " + fails); o.WriteLine("checkpoint: " + c); o.WriteLine("COMMIT: " + e);
+      } finally { release.Set(); NativeFileSync.SimulateErrno = null; }
+    }
+    using var r = new LiteDatabase(file.Filename); o.WriteLine("rows after reopen: " + r.GetCollection("rows").Count());
+  }
+  [Fact] public async Task Root_cause_after_group_sync_failure_beside_checkpoint() {
+    using var file = new TempFile(); var log = NativeFileSyncCollection.LogPath(file.Filename);
+    using var engine = new LiteEngine(new EngineSettings { Filename = file.Filename });
+    using var db = new LiteDatabase(engine, disposeOnClose:false);
+    db.CheckpointSize = 0; db.GetCollection("rows").Insert(Row(0));
+    using var held = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
+    Thread waiter = null; 
+    NativeFileSync.SimulateErrno = p => { if (p!=log || Thread.CurrentThread!=waiter) return 0; held.Set(); release.Wait(Bound); return 5; };
+    engine.CheckpointStage = s => { if (s=="before-index-lock") { } };
+    var disk = (DiskService)typeof(LiteEngine).GetField("_disk", System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(engine);
+    var f = typeof(DiskService).GetField("_logSyncFailed", System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+    try {
+      var w = GroupCommitBarrierGate.Run(() => { waiter = Thread.CurrentThread; db.GetCollection("rows").Insert(Row(1)); });
+      held.Wait(Bound).Should().BeTrue();
+      // the sync fails while the checkpoint owns the WAL writer
+      engine.CheckpointStage = s => { if (s=="before-index-lock" ) return; };
+      var n = 0; var old = NativeFileSync.SimulateErrno;
+      NativeFileSync.SimulateErrno = p => { if (p==log && Thread.CurrentThread!=waiter && n++==0) { release.Set(); SpinWait.SpinUntil(() => (bool)f.GetValue(disk), Bound); return 0; } return 0; };
+      var c = await GroupCommitBarrierGate.Run(() => engine.Checkpoint());
+      var e = await w;
+      o.WriteLine("checkpoint: " + c); o.WriteLine("commit: " + e);
+      o.WriteLine("NEXT: " + Record.Exception(() => db.GetCollection("rows").Count()));
+      var st = (EngineState)typeof(LiteEngine).GetField("_state", System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(engine);
+      o.WriteLine("record: " + (st.WriteFailure?.ToString() ?? "null"));
+    } finally { release.Set(); NativeFileSync.SimulateErrno = null; }
+  }
+}}
+#endif

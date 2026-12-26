@@ -1,0 +1,84 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZzReview4_Tests
+    {
+        static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+        static EngineState State(LiteEngine e) => (EngineState)typeof(LiteEngine).GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(e);
+
+        [Theory]
+        [InlineData("damage", true)]
+        [InlineData("early-io", false)]
+        public void Dispose_begins_and_then_the_commits_checkpoint_fails(string kind, bool durable)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            using var engine = new LiteEngine(file.Settings(durable));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            using var closing = new ManualResetEventSlim();
+            using var answered = new ManualResetEventSlim();
+            State(engine).CloseBegun = () => { closing.Set(); answered.Wait(Bound); };
+            Thread close = null;
+            void Begin()
+            {
+                close = new Thread(() => Record.Exception(engine.Dispose));
+                close.Start();
+                closing.Wait(Bound).Should().BeTrue();
+            }
+            if (kind == "damage") engine.SimulateDataWriteFail = page => { if (close != null) return; Begin(); throw new LiteException(LiteException.CHECKSUM_MISMATCH, "injected"); };
+            else engine.CheckpointStage = stage => { if (stage != "before-index-lock" || close != null) return; Begin(); throw new IOException("gone", 5); };
+            var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            answered.Set();
+            close.Join(Bound).Should().BeTrue();
+            insert.Should().NotBeNull();
+        }
+
+        [Fact]
+        public void Read_only_commit_whose_checkpoint_finds_damage()
+        {
+            using var file = new SeededFile(null);
+            using var engine = new LiteEngine(file.Settings(true));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.CheckpointSize = 0;
+            db.GetCollection("rows").Insert(Row(0));
+            db.CheckpointSize = 1000;
+            db.BeginTrans();
+            db.GetCollection("rows").Count();
+            var hits = 0;
+            ((LiteDB.Engine.HeaderPage)typeof(LiteEngine).GetField("_header", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(engine)).Pragmas.Set("CHECKPOINT", 1, false);
+            engine.SimulateDataWriteFail = page => { hits++; throw new LiteException(LiteException.CHECKSUM_MISMATCH, "injected"); };
+            var commit = Record.Exception(() => db.Commit());
+            hits.Should().Be(1);
+            commit.Should().NotBeNull();
+        }
+
+        [Fact]
+        public void Refused_own_sync_beside_a_full_disk_stop()
+        {
+            using var file = new SeededFile(null);
+            using var engine = new LiteEngine(file.Settings(true));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.CheckpointSize = 0;
+            db.GetCollection("rows").Insert(Row(0));
+            var hits = 0;
+            using var sync = new SyncErrno(path =>
+            {
+                if (path != file.Log || hits++ > 0) return 0;
+                State(engine).BeginStop(Issue2821FailedSync_Tests.CannotWrite("full")).Should().BeTrue();
+                return 22;
+            });
+            var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            hits.Should().Be(1);
+            State(engine).Stopped.Should().BeTrue();
+            insert.Should().NotBeNull("group-commit.md: a refused sync does not count, the commit fails");
+        }
+    }
+}

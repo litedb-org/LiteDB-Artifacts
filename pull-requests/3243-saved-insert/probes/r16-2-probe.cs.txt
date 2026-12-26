@@ -1,0 +1,110 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Internals;
+using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZProbe162_Tests
+    {
+        static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
+        static object P(object o, string f) => o.GetType().GetField(f, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(o);
+        static IOException Err(int e) => new IOException(e == 30 ? "Read-only file system" : "No space left", e);
+
+        // The whole close runs between commit and its checkpoint; the close's log write (before any sync) gets the error.
+        [Theory]
+        [InlineData(30, "between")]
+        [InlineData(28, "between")]
+        [InlineData(30, "waiting")]
+        [InlineData(28, "waiting")]
+        public void CloseCheckpoint(int errno, string when)
+        {
+            using var file = new SeededFile(null);
+            using var engine = new LiteEngine(file.Settings(durable: false));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.GetCollection("rows").Insert(Row(1));
+            engine.Checkpoint();
+            db.CheckpointSize = when == "between" ? 1000 : 1;
+            var state = (EngineState)P(engine, "_state");
+            var writer = Thread.CurrentThread;
+            Thread close = null;
+            var hits = 0;
+            state.AtCrashPoint = p =>
+            {
+                if (p != "log-after-buffer-flush" || Thread.CurrentThread != close) return;
+                hits++;
+                if (when == "waiting") SpinWait.SpinUntil(() => (writer.ThreadState & ThreadState.WaitSleepJoin) != 0, Bound).Should().BeTrue();
+                throw Err(errno);
+            };
+            using var reached = new ManualResetEventSlim();
+            void Start() { close = new Thread(() => Record.Exception(engine.Dispose)); close.Start(); }
+            if (when == "between") TransactionService.AfterCommitStateSet = t =>
+            {
+                if (Thread.CurrentThread != writer) return;
+                TransactionService.AfterCommitStateSet = null;
+                Start(); close.Join(Bound).Should().BeTrue();
+            };
+            else engine.CheckpointStage = stage =>
+            {
+                if (stage != "before-commit-lock" || Thread.CurrentThread != writer || close != null) return;
+                state.CheckpointStage = other => { if (Thread.CurrentThread == close && other == "before-index-lock") reached.Set(); };
+                Start(); reached.Wait(Bound).Should().BeTrue();
+            };
+            Exception insert;
+            try { insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(2))); }
+            finally { TransactionService.AfterCommitStateSet = null; }
+            close.Join(Bound).Should().BeTrue();
+            hits.Should().Be(1);
+            state.CloseCheckpointFailure.Should().NotBeNull();
+            if (errno == 28) insert.Should().BeNull();
+            else insert.Should().BeAssignableTo<IOException>();
+        }
+
+        // Another thread's log write gets EROFS while the commit's checkpoint waits for its transaction.
+        [Theory]
+        [InlineData(30)]
+        [InlineData(28)]
+        public async Task OtherThread(int errno)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            using var events = new CheckpointEvents(file.Filename);
+            using var engine = new LiteEngine(file.Settings(durable: false));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            using var writing = new ManualResetEventSlim();
+            using var waiting = new ManualResetEventSlim();
+            var state = (EngineState)P(engine, "_state");
+            Thread other = null;
+            var update = Task.Factory.StartNew(() => Record.Exception(() =>
+            {
+                other = Thread.CurrentThread;
+                db.BeginTrans();
+                db.GetCollection("rows").Update(Row(0));
+                writing.Set();
+                waiting.Wait(Bound);
+                db.Commit();
+            }), TaskCreationOptions.LongRunning);
+            writing.Wait(Bound).Should().BeTrue();
+            state.AtCrashPoint = p => { if (Thread.CurrentThread == other && p == "wal-confirmation-after-write") throw Err(errno); };
+            var gate = (TransactionGate)P(P(engine, "_locker"), "_transaction");
+            gate.ExclusiveWaitBegun = waiting.Set;
+            state.CheckpointReaderWait = (int)Bound.TotalMilliseconds;
+            var insert = Record.Exception(() => db.GetCollection("more").Insert(Row(1)));
+            waiting.IsSet.Should().BeTrue();
+            var err = await update;
+            err.Should().BeAssignableTo<IOException>();
+            state.Stopped.Should().BeTrue();
+            var info = $"writeFailure={state.WriteFailure} failure={state.Failure} events={string.Join("|", events.Messages)}";
+            Console.WriteLine(info);
+            if (errno == 28) insert.Should().BeNull();
+            else insert.Should().BeAssignableTo<IOException>("INFO " + info.Replace("{", "").Replace("}", ""));
+        }
+    }
+}

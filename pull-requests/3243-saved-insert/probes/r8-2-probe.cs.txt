@@ -1,0 +1,46 @@
+using System;
+using System.IO;
+using LiteDB.Engine;
+using LiteDB.Tests.Internals;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R82Probe_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public R82Probe_Tests(ITestOutputHelper o) => _o = o;
+        [Theory]
+        [InlineData(false, "data")]
+        [InlineData(false, "log")]
+        [InlineData(true, "data")]
+        [InlineData(true, "log")]
+        public void Probe(bool durable, string which)
+        {
+            using var src = new SeededFile(null);
+            using var file = new SeededFile(null);
+            using (var db = src.Open(ConnectionType.Direct))
+            {
+                // a killed process: only the header exists
+                File.WriteAllBytes(file.Filename, TempFile.ReadAllBytesShared(src.Filename));
+            }
+            Exception insert, next; int hits = 0;
+            using (var engine = new LiteEngine(file.Settings(durable)))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                var on = durable;
+                var target = which == "data" ? file.Filename : file.Log;
+                using var s = new SyncErrno(p => on && p == target && ++hits > 0 ? 5 : 0);
+                if (!durable) { db.CheckpointSize = 1; }
+                on = true;
+                insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+                next = Record.Exception(() => db.GetCollection("rows").Count());
+                var st = (EngineState)typeof(LiteEngine).GetField("_state", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(engine);
+                _o.WriteLine($"hits={hits} recorded={st.WriteFailure}");
+            }
+            _o.WriteLine($"insert: {insert}\nnext: {next?.Message}");
+        }
+    }
+}

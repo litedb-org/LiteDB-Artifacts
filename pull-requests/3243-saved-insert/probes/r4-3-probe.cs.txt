@@ -1,0 +1,53 @@
+using System;using System.Collections.Generic;using System.Collections.Concurrent;using System.IO;using System.Linq;using System.Threading;using System.Threading.Tasks;
+using FluentAssertions;using LiteDB.Engine;using LiteDB.Tests.Engine;using Xunit;using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues{
+[Collection(NativeFileSyncCollection.Name)]
+public class R4Probe_Tests{
+ readonly ITestOutputHelper _o; public R4Probe_Tests(ITestOutputHelper o)=>_o=o;
+ public static IEnumerable<object[]> Cases(){ foreach(var one in new[]{true,false}) foreach(var pw in new[]{null,"secret"}) foreach(var dur in new[]{true,false}) foreach(var kind in new[]{"auto","explicit","handle"}) yield return new object[]{one,pw,dur,kind};}
+ static void Write(LiteDatabase db,string kind,int id){
+  if(kind=="auto") db.GetCollection("rows").Insert(Row(id));
+  else if(kind=="explicit"){ db.BeginTrans(); try{db.GetCollection("rows").Insert(Row(id)); if(!db.Commit()) throw new Exception("commit false");}catch{ db.Rollback(); throw;} }
+  else { using var t=db.BeginTransaction(); t.GetCollection("rows").Insert(Row(id)); t.Commit(); if(t.State!=LiteTransactionState.Committed) throw new Exception("state "+t.State); }
+ }
+ [Theory][MemberData(nameof(Cases))]
+ public void Stress(bool one,string pw,bool dur,string kind){
+  using var f=new SeededFile(pw); f.Seed(); using var ev=new CheckpointEvents(f.Filename);
+  var acked=new ConcurrentBag<int>(); var failed=new ConcurrentBag<(int,Exception)>(); var stale=new ConcurrentBag<string>(); int hits=0,n=0;
+  using(var a=f.Open(ConnectionType.Shared,dur,one)) using(var b=f.Open(ConnectionType.Shared,dur,one)){
+   a.GetCollection("rows").Count().Should().Be(1);
+   var log=0;
+   using(new SyncErrno(p=>{ if(p==f.Log) Interlocked.Exchange(ref log,1); if(p!=f.Filename) return 0; if(Interlocked.Exchange(ref log,0)==1 && Interlocked.Increment(ref n)%3!=0){Interlocked.Increment(ref hits);return 5;} return 0;})){
+    // no connection opens the encrypted file inside the failure: only one sync after each log sync fails
+    var ts=Enumerable.Range(0,3).Select(t=>new Thread(()=>{ for(var i=0;i<12;i++){ var id=1+t*100+i; var db=t==1?b:a;
+      try{ Write(db,kind,id); acked.Add(id);
+        try{ if((t==1?a:b).GetCollection("rows").FindById(id)==null) stale.Add("other "+id); if(db.GetCollection("rows").FindById(id)==null) stale.Add("own "+id);}catch(Exception e){stale.Add("read "+e.GetType().Name+" "+e.Message);} }
+      catch(Exception e){failed.Add((id,e));} } })).ToArray();
+    foreach(var t in ts)t.Start(); foreach(var t in ts) t.Join(120000).Should().BeTrue("no deadlock");
+   }
+   Write(a,"auto",900); acked.Add(900);
+  }
+  using var r=f.Open(ConnectionType.Direct); var found=r.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32).ToArray();
+  _o.WriteLine($"hits {hits} events {ev.Messages.Length} acked {acked.Count} failed {failed.Count} stale {stale.Count}");
+  foreach(var x in ev.Messages.Distinct().Take(3)) _o.WriteLine("EV "+x);
+  foreach(var x in failed.Where(x=>found.Contains(x.Item1)).Take(2)) _o.WriteLine($"FAILED {x.Item1} found={found.Contains(x.Item1)} {x.Item2}");
+  foreach(var x in stale.Take(4)) _o.WriteLine("STALE "+x);
+  acked.Except(found).Should().BeEmpty(); stale.Where(x=>!x.StartsWith("read FileSync")).Should().BeEmpty(); failed.Where(x=>found.Contains(x.Item1)).Should().BeEmpty("saved but failed");
+ }
+ [Theory][InlineData(true)][InlineData(false)]
+ public void Migration_like_two_engines(bool one){
+  // peer connection holds an open reader (lease) while the checkpoint fails: partial checkpoint path
+  using var f=new SeededFile(null); f.Seed(); using var ev=new CheckpointEvents(f.Filename); int hits=0; bool on=false,log=false;
+  using(var a=f.Open(ConnectionType.Shared,true,one)) using(var b=f.Open(ConnectionType.Shared,true,one)){
+   for(var i=1;i<=20;i++) a.GetCollection("rows").Insert(Row(i));
+   using var e=b.GetCollection("rows").FindAll().GetEnumerator(); e.MoveNext();
+   using(new SyncErrno(p=>{ if(p==f.Log) log=true; if(on&&log&&p==f.Filename){hits++;return 5;} return 0;})){ on=true;
+    for(var i=100;i<110;i++){ log=false; a.GetCollection("rows").Insert(Row(i)); (b.GetCollection("rows").FindById(i) == null).Should().BeFalse(); }
+    on=false; }
+   var n=1; while(e.MoveNext()) n++; n.Should().Be(21);
+   _o.WriteLine($"hits {hits} ev {ev.Messages.Length}");
+  }
+  f.VerifyRows(Enumerable.Range(1,20).Concat(Enumerable.Range(100,10)).ToArray());
+ }
+}}

@@ -1,0 +1,166 @@
+#if DEBUG || TESTING
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Client.Shared;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZReview_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public ZReview_Tests(ITestOutputHelper o) => _o = o;
+        static object F(object x, string n) { for (var t = x.GetType(); t != null; t = t.BaseType) { var f = t.GetField(n, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public); if (f != null) return f.GetValue(x); } throw new Exception(n); }
+
+        static SharedEngine Sh(LiteDatabase db) { var e = F(db, "_engine"); foreach (var f in e.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic)) if (f.GetValue(e) is SharedEngine s) return s; return (SharedEngine)e; }
+
+        // The rewrite, at a failed sync or at the close: who owns the mutex then?
+        [Theory]
+        [InlineData(true, null, "commit")] [InlineData(false, null, "commit")]
+        [InlineData(true, "secret", "commit")] 
+        [InlineData(true, "secret", "reader")] [InlineData(false, "secret", "reader")]
+        [InlineData(true, "secret", "interrupt")] [InlineData(false, "secret", "interrupt")]
+        public void Owned(bool oneFile, string password, string kind)
+        {
+            using var file = new SeededFile(password);
+            file.Seed();
+            using (var db = file.Open(ConnectionType.Shared, kind == "commit", oneFile))
+            {
+                db.CheckpointSize = 0;
+                db.GetCollection("rows").Insert(Row(1));
+                var shared = Sh(db);
+                var name = (string)F(shared, "_mutexName");
+                var seen = new List<string>();
+                db.BeginTrans();
+                db.GetCollection("rows").Insert(Row(2));
+                var core = (LiteEngine)F(shared, "_engine");
+                var disk = Disk(core);
+                disk.LogRewritten = (p, all) =>
+                {
+                    var free = true;
+                    var t = new Thread(() => { using var m = SharedMutexFactory.Create(name); try { free = m.WaitOne(0); if (free) m.ReleaseMutex(); } catch (AbandonedMutexException) { m.ReleaseMutex(); } });
+                    t.Start(); LiteDB.Utils.UninterruptedLock.Finish(() => { t.Join(); return 0; });
+                    var write = "-";
+                    if (oneFile) write = F(F(shared.MappedReaderTable, "_writer"), "_writerDepth").ToString();
+                    seen.Add($"pos={p} all={all} mutexFree={free} writeDepth={write}");
+                };
+                var shots = 0;
+                using (new SyncErrno(p => p == file.Log && shots++ == 0 ? 5 : 0))
+                {
+                    if (kind == "commit") _o.WriteLine("commit: " + Record.Exception(() => db.Commit())?.Message);
+                    else
+                    {
+                        // a new reader of the encrypted log inside the transaction
+                        var pool = F(disk, "_logPool");
+                        _o.WriteLine("reader: " + Record.Exception(() => ((StreamPool)pool).Rent())?.Message);
+                        if (kind == "interrupt") Thread.CurrentThread.Interrupt();
+                        _o.WriteLine("dispose: " + Record.Exception(() => db.Dispose())?.Message);
+                        try { Thread.Sleep(0); } catch (ThreadInterruptedException) { }
+                    }
+                }
+                _o.WriteLine(string.Join("\n", seen));
+                seen.Should().NotBeEmpty();
+                seen.Should().OnlyContain(x => x.Contains("mutexFree=False") && !x.Contains("writeDepth=0"));
+            }
+            using var again = file.Open(ConnectionType.Direct);
+            again.GetCollection("rows").Count().Should().BeGreaterThanOrEqualTo(2);
+        }
+
+        // A reader's sync that fails while Dispose already passed its rewrite.
+        [Fact]
+        public void Late_reader()
+        {
+            using var file = new SeededFile("secret");
+            file.Seed();
+            using var engine = new LiteEngine(file.Settings(false));
+            engine.Pragma(Pragmas.CHECKPOINT, 0);
+            engine.Insert("rows", new[] { Row(1) }, BsonAutoId.Int32);
+            var disk = Disk(engine);
+            var rewritten = 0;
+            disk.LogRewritten = (p, a) => rewritten++;
+            var pool = (StreamPool)F(disk, "_logPool");
+            using var inSync = new ManualResetEventSlim();
+            Exception error = null;
+            using (new SyncErrno(p =>
+            {
+                if (p != file.Log) return 0;
+                inSync.Set();
+                SpinWait.SpinUntil(() => (int)F(pool, "_disposed") == 1, 10000);
+                return 5;
+            }))
+            {
+                var t = new Thread(() => error = Record.Exception(() => pool.Rent()));
+                t.Start(); inSync.Wait();
+                engine.Dispose();
+                t.Join();
+            }
+            _o.WriteLine($"error={error?.GetType().Name} due={F(disk, "_logRewriteDue")} rewritten={rewritten}");
+            rewritten.Should().BeGreaterThan(0);
+        }
+
+        // A read-only snapshot of an encrypted Shared log gets the failure.
+        [Theory] [InlineData(true)] [InlineData(false)]
+        public void Snapshot(bool oneFile)
+        {
+            using var file = new SeededFile("secret");
+            file.Seed();
+            long from;
+            using (var a = file.Open(ConnectionType.Shared, false, oneFile)) { a.CheckpointSize = 0; a.GetCollection("rows").Insert(Row(1)); }
+            from = 8192;
+            var lost = new FileInfo(file.Log).Length;
+            using var db = file.Open(ConnectionType.Shared, true, oneFile);
+            var failed = 0; string stack = null;
+            Exception read, write;
+            using (new SyncErrno(p => { if (p != file.Log || failed > 0) return 0; var s = Environment.StackTrace; if (!s.Contains("TryOpenSnapshot")) return 0; failed++; stack = s; return 5; }))
+            {
+                read = Record.Exception(() => db.GetCollection("rows").Count());
+                write = Record.Exception(() => db.GetCollection("rows").Insert(Row(2)));
+            }
+            _o.WriteLine($"failed={failed} read={read?.Message} write={write?.Message}");
+            // the device: what the failed sync lost was not written again, what came later was synced
+            using (var image = new SeededFile("secret"))
+            {
+                File.WriteAllBytes(image.Filename, TempFile.ReadAllBytesShared(file.Filename));
+                var bytes = TempFile.ReadAllBytesShared(file.Log);
+                Array.Clear(bytes, (int)from, (int)(lost - from));
+                File.WriteAllBytes(image.Log, bytes);
+                var ids = Record.Exception(() => { using var d = image.Open(ConnectionType.Direct); _o.WriteLine($"lost={from}-{lost} of {bytes.Length}; after power loss rows: " + string.Join(",", d.GetCollection("rows").FindAll().Select(x => x["_id"].ToString()))); });
+                _o.WriteLine("open: " + ids?.Message);
+            }
+            failed.Should().Be(1);
+            (read ?? write).Should().NotBeNull("the failed sync must show");
+        }
+
+        // The database at the path is another one when the engine closes.
+        [Theory] [InlineData(true)] [InlineData(false)]
+        public void Replaced(bool writerOpen)
+        {
+            using var file = new SeededFile("secret"); file.Seed();
+            using var other = new SeededFile("secret"); other.Seed();
+            using (var o = other.Open(ConnectionType.Direct)) { o.CheckpointSize = 0; o.GetCollection("rows").Insert(Row(1)); }
+            using (var o = file.Open(ConnectionType.Direct)) { o.CheckpointSize = 0; o.GetCollection("rows").Insert(Row(1)); }
+            using var db = file.Open(ConnectionType.Shared, false, false);
+            var shared = Sh(db);
+            db.BeginTrans(); if (writerOpen) db.GetCollection("rows").Insert(Row(5)); else db.GetCollection("rows").Count();
+            var disk = Disk((LiteEngine)F(shared, "_engine"));
+            var opened = ((System.Lazy<Stream>)F(disk, "_writer")).IsValueCreated;
+            var pool = (StreamPool)F(disk, "_logPool");
+            var once = 0; using (new SyncErrno(p => p == file.Log && once++ == 0 ? 5 : 0)) while (Record.Exception(() => pool.Rent()) == null) { }
+            File.Move(other.Filename, file.Filename, true); File.Move(other.Log, file.Log, true);
+            File.SetLastWriteTimeUtc(file.Log, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var rewrites = 0; disk.LogRewritten = (p, a) => rewrites++;
+            var e = Record.Exception(() => db.Dispose());
+            _o.WriteLine($"writerOpenBefore={opened} rewrites={rewrites} newLogTime={File.GetLastWriteTimeUtc(file.Log):o} dispose={e?.Message}");
+            File.GetLastWriteTimeUtc(file.Log).Year.Should().Be(2020, "the log of the other database must not be written");
+        }
+    }
+}
+#endif

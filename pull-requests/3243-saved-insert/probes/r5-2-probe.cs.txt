@@ -1,0 +1,72 @@
+using System; using System.Collections.Concurrent; using System.Collections.Generic; using System.IO; using System.Linq; using System.Threading; using System.Threading.Tasks;
+using FluentAssertions; using LiteDB.Engine; using LiteDB.Tests.Issues; using Xunit; using Xunit.Abstractions;
+namespace LiteDB.Tests.Internals {
+ [Collection(NativeFileSyncCollection.Name)]
+ public class R52Probe_Tests {
+  readonly ITestOutputHelper _o; public R52Probe_Tests(ITestOutputHelper o)=>_o=o;
+  static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+  static BsonDocument Row(int id,int n=6000) => new BsonDocument { ["_id"] = id, ["text"] = new string('x', n) };
+
+  [Theory] [InlineData("second-sync")] [InlineData("disk-full")]
+  public async Task Journal_fails_after_first_barrier(string kind) {
+   var dir = kind=="disk-full" ? "/tmp/r52-tmpfs" : Path.Combine(Path.GetTempPath(), "r52-"+Guid.NewGuid().ToString("n"));
+   Directory.CreateDirectory(dir); var f = Path.Combine(dir, "a.db"); var log = Path.Combine(dir, "a-log.db"); var filler = Path.Combine(dir,"filler");
+   foreach (var x in new[]{f,log,filler}) File.Delete(x);
+   using (var db = new LiteDatabase(f)) { db.GetCollection("first").Insert(Row(0)); db.GetCollection("second").Insert(Row(0)); db.CheckpointSize = 1; }
+   Exception first=null, second=null; var syncs = new List<string>();
+   using (var engine = new LiteEngine(new EngineSettings { Filename = f }))
+   using (var db = new LiteDatabase(engine, disposeOnClose: false)) {
+    var open = new ManualResetEventSlim(); var commit = new ManualResetEventSlim(); var held = new ManualResetEventSlim(); var release = new ManualResetEventSlim();
+    Thread waiter = null;
+    var w = Task.Factory.StartNew(() => second = Record.Exception(() => { waiter = Thread.CurrentThread; db.BeginTrans(); db.GetCollection("second").Insert(Row(1)); open.Set(); commit.Wait(Bound); db.Commit(); }), TaskCreationOptions.LongRunning);
+    open.Wait(Bound).Should().BeTrue();
+    engine.SimulateCrashPoint = p => { if (p == "wal-before-durable-flush" && Thread.CurrentThread == waiter) { held.Set(); release.Wait(Bound); } };
+    NativeFileSync.SimulateErrno = path => { if (!commit.IsSet || path != log || Thread.CurrentThread==waiter) return 0;
+      var e = kind=="second-sync" && syncs.Count==1 ? 5 : 0; syncs.Add("log sync -> "+e+" len "+new FileInfo(log).Length); return e; };
+    engine.CheckpointStage = s => { syncs.Add("stage "+s); if (s == "before-commit-lock") { commit.Set(); held.Wait(Bound).Should().BeTrue(); if (kind=="disk-full") Fill(filler); } };
+    try {
+     var c = Task.Factory.StartNew(() => first = Record.Exception(() => db.GetCollection("first").Insert(Row(1))), TaskCreationOptions.LongRunning);
+     SpinWait.SpinUntil(() => engine.StorageUncertain, Bound).Should().BeTrue();
+     release.Set(); await Task.WhenAll(c, w);
+    } finally { NativeFileSync.SimulateErrno = null; release.Set(); }
+    _o.WriteLine(string.Join("\n", syncs)); _o.WriteLine("stop: "+engine.StopFailure);
+   }
+   File.Delete(filler);
+   _o.WriteLine("first: " + (first?.Message ?? "saved")); _o.WriteLine("second: " + (second?.GetType().Name+" "+second?.Message ?? "saved"));
+   using (var re = new LiteDatabase(f)) { var ids = re.GetCollection("second").FindAll().Select(x => x["_id"].AsInt32).ToArray(); _o.WriteLine("second after reopen: " + string.Join(",", ids));
+    first.Should().BeNull(); if (ids.Contains(1)) second.Should().BeNull("the first barrier of the checkpoint synced it"); }
+  }
+  static void Fill(string p) { using var s = new FileStream(p, FileMode.Create, FileAccess.Write, FileShare.None, 1); var b = new byte[4096]; try { while (true) s.Write(b, 0, b.Length); } catch (IOException) { } }
+
+  [Theory] [InlineData(true)] [InlineData(false)]
+  public void Stress(bool durable) {
+   var stats = new ConcurrentDictionary<string,int>(); var until = DateTime.UtcNow.AddSeconds(60); var rnd = new Random(durable?1:2); var rounds=0;
+   while (DateTime.UtcNow < until) { rounds++;
+    using var file = new TempFile(); var log = NativeFileSyncCollection.LogPath(file.Filename);
+    using (var db = new LiteDatabase(file.Filename)) { for (var c=0;c<4;c++) db.GetCollection("c"+c).Insert(Row(-1,100)); db.CheckpointSize = rnd.Next(1, 30); }
+    var saved = new ConcurrentBag<(int,int)>(); var fail = new ConcurrentBag<(int,int,Exception)>();
+    var kind = rnd.Next(6); var at = rnd.Next(1, 60); var n = 0; var interrupt = rnd.Next(3)==0; var newCols = rnd.Next(2)==0;
+    var engine = new LiteEngine(new EngineSettings { Filename = file.Filename, DurableCommits = durable });
+    var db2 = new LiteDatabase(engine, disposeOnClose: false);
+    if (kind == 0) engine.SimulateDataWriteFail = p => { if (Interlocked.Increment(ref n) >= at) throw new IOException("data write"); };
+    if (kind == 1 || kind == 2) NativeFileSync.SimulateErrno = p => { if (p != (kind == 1 ? file.Filename : log)) return 0; return Interlocked.Increment(ref n) == at*(kind==2?3:1) ? 5 : 0; };
+    if (kind == 3) engine.CheckpointStage = s => { if (Interlocked.Increment(ref n) >= at) throw new IOException("stage " + s); };
+    if (kind == 4) engine.CheckpointStage = s => { if (Interlocked.Increment(ref n) >= at) throw new UnauthorizedAccessException("stage " + s); };
+    var stop = false;
+    var ts = Enumerable.Range(0, 6).Select(t => new Thread(() => { for (var i = 0; i < 60 && !Volatile.Read(ref stop); i++) { var id = t*1000+i; var col = newCols && i%7==3 ? 100+id : i%4;
+      try { if (i%5==4) { if (db2.BeginTrans()) { db2.GetCollection("c"+col).Insert(Row(id)); db2.Commit(); } } else db2.GetCollection("c"+col).Insert(Row(id, 3000)); saved.Add((col,id)); } catch (ThreadInterruptedException) { fail.Add((col,id,null)); try { db2.Rollback(); } catch { } } catch (Exception ex) { fail.Add((col,id,ex)); try { db2.Rollback(); } catch { } if (ex is IOException || (ex as LiteException)?.ErrorCode==LiteException.ENGINE_DISPOSED) break; } } }) { IsBackground=true }).ToArray();
+    foreach (var t in ts) t.Start();
+    var d = new Thread(() => { Thread.Sleep(rnd.Next(5, 150)); engine.Dispose(); }) { IsBackground=true }; if (kind >= 4 || rnd.Next(4)==0) d.Start();
+    if (interrupt) for (var k=0;k<20;k++) { Thread.Sleep(3); try { ts[rnd.Next(6)].Interrupt(); } catch { } }
+    foreach (var t in ts) t.Join(TimeSpan.FromSeconds(60)).Should().BeTrue("hang, kind "+kind);
+    if (d.ThreadState.HasFlag(ThreadState.Unstarted)) engine.Dispose(); else d.Join(TimeSpan.FromSeconds(60)).Should().BeTrue("dispose hang");
+    NativeFileSync.SimulateErrno = null;
+    using var re = new LiteDatabase(file.Filename);
+    var found = re.GetCollectionNames().Where(x=>x.StartsWith("c")).SelectMany(cn => re.GetCollection(cn).FindAll().Select(x => (int.Parse(cn.Substring(1)), x["_id"].AsInt32))).ToHashSet();
+    foreach (var s in saved) found.Contains(s).Should().BeTrue($"saved {s} kind {kind} at {at}");
+    foreach (var x in fail) stats.AddOrUpdate($"kind {kind} int {interrupt} present {found.Contains((x.Item1,x.Item2))}: {(x.Item3==null?"interrupted":x.Item3.GetType().Name+" "+(x.Item3.Message.Length>110?x.Item3.Message.Substring(0,110):x.Item3.Message)).Replace(Path.GetTempPath(),"").Replace(Path.GetFileNameWithoutExtension(file.Filename),"F")}", 1, (_,v)=>v+1);
+   }
+   _o.WriteLine("rounds "+rounds); foreach (var s in stats.OrderBy(x=>x.Key)) _o.WriteLine(s.Value+" x "+s.Key);
+  }
+ }
+}

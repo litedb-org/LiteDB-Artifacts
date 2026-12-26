@@ -1,0 +1,107 @@
+#if NET8_0_OR_GREATER
+using System; using System.IO; using System.Linq; using System.Reflection; using System.Threading;
+using FluentAssertions; using LiteDB.Engine; using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues {
+[Collection(NativeFileSyncCollection.Name)]
+public class R62Probe_Tests {
+  static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+  [Theory]
+  [InlineData(null, true, true, "stop")] [InlineData(null, false, true, "stop")] [InlineData("secret", true, true, "stop")] [InlineData("secret", false, true, "stop")]
+  [InlineData(null, true, false, "stop")] [InlineData(null, false, false, "stop")]
+  [InlineData(null, true, true, "dispose")] [InlineData(null, false, true, "dispose")]
+  public void Stop_during_own_sync_then_full_teardown(string password, bool create, bool durable, string how) {
+    using var file = new SeededFile(password);
+    file.Seed();
+    Exception insert;
+    using (var engine = new LiteEngine(file.Settings(durable)))
+    using (var db = new LiteDatabase(engine, disposeOnClose: false)) {
+      db.CheckpointSize = 0;
+      db.GetCollection("rows").Insert(Row(1));
+      var state = (EngineState)typeof(LiteEngine).GetField("_state", BindingFlags.Instance|BindingFlags.NonPublic).GetValue(engine);
+      var me = Thread.CurrentThread; Thread stop = null; var pending = false;
+      void Begin() {
+        if (Thread.CurrentThread != me || stop != null) return;
+        stop = new Thread(() => { if (how == "stop") state.Stop(new IOException("read failed elsewhere")); else engine.Dispose(); }) { IsBackground = true };
+        stop.Start();
+        SpinWait.SpinUntil(() => state.Disposed, Bound).Should().BeTrue();
+        Thread.Sleep(200); pending = true;
+      }
+      void End() { if (Thread.CurrentThread == me && pending) { pending = false; if (!create || !stop.Join(3000)) Console.WriteLine("teardown still waits"); } }
+      state.AtCrashPoint = p => { if (!durable && p == "wal-after-durable-flush") Begin(); if (p == "wal-before-index-confirmation") End(); };
+      using var sync = new SyncErrno(path => { if (durable && path == file.Log) Begin(); return 0; });
+      TransactionService.AfterCommitStateSet = t => { if (Thread.CurrentThread == me) { TransactionService.AfterCommitStateSet = null; if (stop != null) stop.Join(3000); } };
+      try { insert = Record.Exception(() => db.GetCollection(create ? "fresh" : "rows").Insert(Row(2))); }
+      finally { TransactionService.AfterCommitStateSet = null; }
+      stop.Join(Bound).Should().BeTrue();
+    }
+    int found; using (var db = file.Open(ConnectionType.Direct)) found = db.GetCollection(create ? "fresh" : "rows").FindAll().Count(x => x["_id"].AsInt32 == 2);
+    (insert == null).Should().Be(found == 1, "found {0}, insert said {1}", found, insert);
+  }
+}}
+#endif
+#if NET8_0_OR_GREATER
+using System; using System.Collections.Concurrent; using System.Collections.Generic; using System.IO; using System.Linq; using System.Threading;
+using FluentAssertions; using LiteDB.Engine; using Xunit; using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues {
+[Collection(NativeFileSyncCollection.Name)]
+public class R62Stress_Tests {
+  readonly ITestOutputHelper _out; public R62Stress_Tests(ITestOutputHelper o) => _out = o;
+  [Theory]
+  [InlineData("log", true)] [InlineData("data", true)] [InlineData("dispose", true)] [InlineData("read", true)] [InlineData("log", false)] [InlineData("data", false)]
+  public void Acked_commits_survive_the_loss_of_unsynced_log(string how, bool durable) {
+    int acked = 0, refused = 0, refusedSaved = 0;
+    for (var seed = 0; seed < 120; seed++) {
+      var rnd = new Random(seed); var after = rnd.Next(2, 60); var count = 0;
+      using var file = new SeededFile(null);
+      file.Seed();
+      var ok = new ConcurrentBag<(int, bool)>(); var bad = new ConcurrentBag<int>(); var odd = new ConcurrentQueue<Exception>();
+      byte[] log = Array.Empty<byte>(); var gate = new object(); var frozen = false; Exception hidden = null;
+      byte[] data;
+      using (var engine = new LiteEngine(file.Settings(durable)))
+      using (var db = new LiteDatabase(engine, disposeOnClose: false)) {
+        for (var t = 0; t < 4; t++) db.GetCollection("c" + t).Insert(Row(0));
+        db.CheckpointSize = rnd.Next(1, 12);
+        var state = (EngineState)typeof(LiteEngine).GetField("_state", System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(engine);
+        using var sync = new SyncErrno(path => {
+          var n = Interlocked.Increment(ref count);
+          if (rnd != null && (n & 3) == 0) Thread.Sleep(1);
+          lock (gate) {
+            if (path == file.Log) {
+              if (how == "log" && n >= after && !frozen) { frozen = true; return 5; }
+              if (!frozen) log = TempFile.ReadAllBytesShared(file.Log);
+            }
+            else if (path == file.Filename && how == "data" && n >= after && !frozen) { frozen = true; return 5; }
+          }
+          return 0; });
+        var threads = Enumerable.Range(0, 4).Select(t => new Thread(() => {
+          for (var id = 1; id < 60; id++) {
+            try { db.GetCollection("c" + t).Insert(Row(id)); ok.Add((t * 1000 + id, true)); }
+            catch (Exception e) { bad.Add(t * 1000 + id); if (!(e is IOException || e is LiteException) && e.ToString().Contains("CommitAndRelease")) odd.Enqueue(e); break; }
+          } }) { IsBackground = true }).ToList();
+        if (how == "dispose" || how == "read") threads.Add(new Thread(() => {
+          SpinWait.SpinUntil(() => Volatile.Read(ref count) >= after, 5000);
+          if (how == "dispose") engine.Dispose(); else state.Stop(new IOException("read")); }) { IsBackground = true });
+        threads.ForEach(x => x.Start());
+        foreach (var x in threads) x.Join(TimeSpan.FromSeconds(30)).Should().BeTrue("hang, seed {0}", seed);
+        engine.Dispose();
+        data = File.ReadAllBytes(file.Filename);
+        if (how == "dispose") log = File.Exists(file.Log) ? File.ReadAllBytes(file.Log) : Array.Empty<byte>();
+      }
+      odd.Should().BeEmpty();
+      using var lost = new SeededFile(null);
+      File.WriteAllBytes(lost.Filename, data); if (log.Length > 0) File.WriteAllBytes(lost.Log, log);
+      using (var db = lost.Open(ConnectionType.Direct)) {
+        var found = new HashSet<int>(Enumerable.Range(0, 4).SelectMany(t => db.GetCollection("c" + t).FindAll().Select(x => t * 1000 + x["_id"].AsInt32)));
+        var missing = ok.Select(x => x.Item1).Where(x => !found.Contains(x)).ToArray();
+        // An opted-out commit may be lost by a power loss when nothing failed: only a failed log sync is judged there.
+        if (durable) missing.Should().BeEmpty("seed {0} {1}", seed, how); 
+        else if (missing.Length > 0) hidden = new Exception("missing " + missing.Length);
+        acked += ok.Count; refused += bad.Count; refusedSaved += bad.Count(found.Contains);
+      }
+    }
+    _out.WriteLine($"{how} {durable}: acked {acked} refused {refused} refused-but-in-durable-log {refusedSaved}");
+  }
+}}
+#endif

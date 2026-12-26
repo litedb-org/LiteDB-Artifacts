@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using LiteDB.Engine;
+using Xunit;
+
+namespace LiteDB.Internals
+{
+    /// <summary>
+    /// A failed sync, a reopen over what the operating system still has cached, more commits, and a power loss:
+    /// every commit that was confirmed after a successful sync must be there.
+    /// </summary>
+    public class ZProbe_Tests
+    {
+        /// <summary>
+        /// A file as Linux treats it after fsync reported EIO: the written pages count as clean, so they stay
+        /// readable, and no later sync writes them unless they are written again.
+        /// </summary>
+        private sealed class Device : MemoryStream, IDurableStream
+        {
+            private readonly List<(long Position, int Count)> _dirty = new List<(long, int)>();
+            private byte[] _durable = Array.Empty<byte>();
+            internal Func<bool> Fail = () => false;
+
+            public void FlushToDisk()
+            {
+                var fail = this.Fail();
+                var image = new byte[this.Length];
+                Buffer.BlockCopy(_durable, 0, image, 0, (int)Math.Min(_durable.Length, image.Length));
+                if (!fail)
+                {
+                    foreach (var (position, count) in _dirty.Where(x => x.Position < image.Length))
+                        Buffer.BlockCopy(this.GetBuffer(), (int)position, image, (int)position, (int)Math.Min(count, image.Length - position));
+                }
+                // Of a failed sync the new length can arrive without the bytes.
+                _durable = image;
+                _dirty.Clear();
+                if (fail) throw new IOException("The device failed.");
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _dirty.Add((this.Position, count));
+                base.Write(buffer, offset, count);
+            }
+
+#if NETCOREAPP
+            public override void Write(ReadOnlySpan<byte> buffer) => this.Write(buffer.ToArray(), 0, buffer.Length);
+#endif
+
+            public override void WriteByte(byte value) => this.Write(new[] { value }, 0, 1);
+
+            internal MemoryStream AfterPowerLoss()
+            {
+                var stream = new MemoryStream();
+                stream.Write(_durable, 0, _durable.Length);
+                stream.Position = 0;
+                return stream;
+            }
+        }
+
+        private static LiteDatabase Open(Stream data, Stream log, string password, int syncs) => new LiteDatabase(new LiteEngine(new EngineSettings
+        {
+            DataStream = data, LogStream = log, Password = password, CheckpointSyncs = syncs, CheckpointSyncsExperimental = syncs != 4
+        }));
+
+        [Theory]
+        [InlineData(null, false)] [InlineData("secret", false)]
+        [InlineData(null, true)] [InlineData("secret", true)]
+        public void Header(string password, bool fails)
+        {
+            var whole = new MemoryStream();
+            using (Open(whole, new MemoryStream(), password, 4)) { }
+            var bytes = whole.ToArray();
+            var data = new Device(); var log = new Device();
+            // killed after the header's write, before its sync; the hidden page was synced on its own
+            var hidden = password == null ? 0 : 8192;
+            if (hidden > 0) { data.Write(bytes, 0, hidden); data.FlushToDisk(); }
+            data.Write(bytes, hidden, bytes.Length - hidden);
+            var failed = 0;
+            data.Fail = () => fails && failed++ == 0;
+            var errors = new List<string>();
+            LiteDatabase db = null;
+            for (var i = 1; i <= 3 && db == null; i++)
+            {
+                try { db = Open(data, log, password, 4); db.CheckpointSize = 0; db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 }); }
+                catch (Exception ex) { errors.Add(ex.GetType().Name + ": " + ex.Message); try { db?.Dispose(); } catch { } db = null; }
+            }
+            Assert.NotNull(db);
+            Assert.Equal(fails, errors.Count > 0);
+            string result;
+            try { using var after = Open(data.AfterPowerLoss(), log.AfterPowerLoss(), password, 4); result = "rows " + after.GetCollection("rows").Count(); }
+            catch (Exception ex) { result = ex.GetType().Name + ": " + ex.Message; }
+            Assert.True(result == "rows 1", result + " | attempts: " + string.Join(";", errors));
+        }
+    }
+}

@@ -1,0 +1,56 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#define PG 4096
+#define MAXP 4000
+#define MAXF 8
+/* page cache model: dirty pages; a sync takes them, writes them to durable, or loses them (clean, only cached) */
+typedef struct { char path[512]; int used; unsigned char *dur; long dsize; unsigned char dirty[MAXP]; unsigned long ver[MAXP], durver[MAXP];
+  unsigned long cv[MAXP]; unsigned long act[64]; unsigned long sizeAt; long started, ended; int err; long writes; } F;
+static F f[MAXF]; static pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t c=PTHREAD_COND_INITIALIZER;
+static unsigned long clk; static char prefix[400]="\1";
+#define REAL(n) static __typeof__(n)* r; if(!r) r=dlsym(RTLD_NEXT,#n)
+static F* byname(const char*p,int make){ for(int i=0;i<MAXF;i++) if(f[i].used&&!strcmp(f[i].path,p)) return f+i;
+  if(!make||strncmp(p,prefix,strlen(prefix))||strstr(p,"deleted")) return 0; size_t n=strlen(p); if(n<3||strcmp(p+n-3,".db")) return 0;
+  for(int i=0;i<MAXF;i++) if(!f[i].used){ F*x=f+i; free(x->dur); memset(x,0,sizeof*x); strcpy(x->path,p); x->dur=calloc(MAXP,PG); x->used=1; return x;} return 0;}
+static F* byfd(int fd){ if(prefix[0]==1) return 0; char l[64],p[1024]; snprintf(l,64,"/proc/self/fd/%d",fd); int n=readlink(l,p,1000); if(n<=0) return 0; p[n]=0; return byname(p,1);}
+static int isf(int fd){ if(prefix[0]==1) return 0; char l[64],p[1024]; snprintf(l,64,"/proc/self/fd/%d",fd); int n=readlink(l,p,1000); if(n<=3) return 0; p[n]=0; return !strncmp(p,prefix,strlen(prefix))&&!strcmp(p+n-3,".db"); }
+static void wrote(F*x,long off,long n){ if(n<=0)return; for(long p=off/PG;p<=(off+n-1)/PG&&p<MAXP;p++){x->dirty[p]=1;x->ver[p]=++clk;} x->writes++; }
+#define W(NAME,ARGS,CALL,OFF) ssize_t NAME ARGS { REAL(NAME); F*x; if(!isf(fd)) return CALL; pthread_mutex_lock(&m); x=byfd(fd); off_t at=OFF; ssize_t n=CALL; if(x) wrote(x,at,n); pthread_mutex_unlock(&m); return n; }
+W(pwrite,(int fd,const void*b,size_t n0,off_t o),r(fd,b,n0,o),o)
+W(pwrite64,(int fd,const void*b,size_t n0,off64_t o),r(fd,b,n0,o),o)
+W(pwritev,(int fd,const struct iovec*v,int k,off_t o),r(fd,v,k,o),o)
+W(pwritev64,(int fd,const struct iovec*v,int k,off64_t o),r(fd,v,k,o),o)
+W(write,(int fd,const void*b,size_t n0),r(fd,b,n0),lseek(fd,0,SEEK_CUR))
+static void cut(F*x,long n){ ++clk; for(long p=(n+PG-1)/PG;p<MAXP;p++){x->dirty[p]=0;x->cv[p]=clk;} if(n%PG){x->dirty[n/PG]=1;x->ver[n/PG]=++clk;} }
+#define T(NAME,O) int NAME(int fd,O n){ REAL(NAME); if(!isf(fd)) return r(fd,n); pthread_mutex_lock(&m); F*x=byfd(fd); struct stat s; fstat(fd,&s); int e=r(fd,n); if(!e&&x&&n<s.st_size) cut(x,n); pthread_mutex_unlock(&m); return e; }
+T(ftruncate,off_t) T(ftruncate64,off64_t)
+static void gone(const char*p){ if(prefix[0]==1)return; pthread_mutex_lock(&m); F*x=byname(p,0); if(x)x->used=0; pthread_mutex_unlock(&m);}
+int unlink(const char*p){ REAL(unlink); int e=r(p); if(!e) gone(p); return e; }
+void shim_reset(const char*p){ pthread_mutex_lock(&m); strcpy(prefix,p); for(int i=0;i<MAXF;i++) f[i].used=0; pthread_mutex_unlock(&m);}
+static long size_of(F*x){ struct stat s; return stat(x->path,&s)?0:s.st_size; }
+/* fail: this sync's device writes are lost. returns 5 when the file has an unreported loss. */
+int shim_sync(const char*p,int fail,int us){ pthread_mutex_lock(&m); F*x=byname(p,1); if(!x){pthread_mutex_unlock(&m);return 0;}
+  long size=size_of(x); int fd=open(p,O_RDONLY); static __thread unsigned char*buf; if(!buf)buf=malloc((long)MAXP*PG); int n=0; static __thread int pg[MAXP]; static __thread unsigned long v[MAXP];
+  for(int i=0;i<MAXP;i++) if(x->dirty[i]){ memset(buf+(long)n*PG,0,PG); pread(fd,buf+(long)n*PG,PG,(long)i*PG); pg[n]=i; v[n++]=x->ver[i]; x->dirty[i]=0; }
+  close(fd); unsigned long my=++clk; int slot=0; while(x->act[slot])slot++; x->act[slot]=my; x->started++; pthread_mutex_unlock(&m);
+  if(us) usleep(us); pthread_mutex_lock(&m);
+  for(int q=0;q<MAXP;q++) if(x->cv[q]<=my&&x->durver[q]<x->cv[q]){ memset(x->dur+(long)q*PG,0,PG); x->durver[q]=x->cv[q]; }
+  for(int k=0;k<n;k++) if((!fail||(fail==2&&(rand()&1)))&&x->durver[pg[k]]<v[k]&&x->cv[pg[k]]<=v[k]){ memcpy(x->dur+(long)pg[k]*PG,buf+(long)k*PG,PG); x->durver[pg[k]]=v[k]; }
+  if(my>x->sizeAt){ x->dsize=size; x->sizeAt=my; }
+  if(fail) x->err=1; x->act[slot]=0; x->ended++; pthread_cond_broadcast(&c);
+  for(int i=0;i<64;i++) while(x->act[i]&&x->act[i]<my) pthread_cond_wait(&c,&m);
+  int e=x->err?5:0; x->err=0; pthread_mutex_unlock(&m); return e; }
+/* image after power loss. mode 0: only synced bytes; 1: any subset of the dirty pages too */
+int shim_power(const char*a,const char*ao,const char*b,const char*bo,int mode,unsigned seed){ REAL(pwrite); pthread_mutex_lock(&m); srand(seed); const char*in[2]={a,b},*out[2]={ao,bo}; int bad=0;
+  for(int i=0;i<2;i++){ F*x=byname(in[i],0); if(!x) continue; long size=x->dsize; unsigned char*t=malloc((long)MAXP*PG); memcpy(t,x->dur,(long)MAXP*PG);
+    if(mode){ size=size_of(x); for(int q=0;q<MAXP;q++) if(x->durver[q]<x->cv[q]) memset(t+(long)q*PG,0,PG); int fd=open(in[i],O_RDONLY); for(int p=0;p<MAXP;p++) if(x->dirty[p]&&(rand()&1)){ memset(t+(long)p*PG,0,PG); pread(fd,t+(long)p*PG,PG,(long)p*PG);} close(fd); }
+    int fd=open(out[i],O_CREAT|O_TRUNC|O_WRONLY,0644); if(size>0&&r(fd,t,size,0)!=size) bad=1; close(fd); free(t);} pthread_mutex_unlock(&m); return bad; }
+long shim_writes(const char*p){ pthread_mutex_lock(&m); F*x=byname(p,0); long n=x?x->writes:-1; pthread_mutex_unlock(&m); return n; }

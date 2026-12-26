@@ -1,0 +1,89 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Engine;
+using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R41Probe_Tests
+    {
+        static Exception DuringCommit(Action write, Action other)
+        {
+            var me = Thread.CurrentThread;
+            TransactionService.AfterCommitStateSet = t =>
+            {
+                if (Thread.CurrentThread != me) return;
+                TransactionService.AfterCommitStateSet = null;
+                var th = new Thread(() => Record.Exception(other)); th.Start(); th.Join(20000).Should().BeTrue();
+            };
+            try { return Record.Exception(write); } finally { TransactionService.AfterCommitStateSet = null; }
+        }
+
+        [Theory] [InlineData("checkpoint")] [InlineData("dispose")]
+        public void Opted_out(string by)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            using var engine = new LiteEngine(file.Settings(false));
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.CheckpointSize = 1000;
+            db.GetCollection("rows").Insert(Row(1));
+            var hits = 0; var armed = false;
+            using var sync = new SyncErrno(p => armed && p == file.Log && ++hits > 0 ? 5 : 0);
+            var ex = DuringCommit(() => db.GetCollection("rows").Insert(Row(2)),
+                () => { armed = true; if (by == "dispose") engine.Dispose(); else engine.Checkpoint(); });
+            hits.Should().BeGreaterThan(0, "the other thread's sync of the log failed");
+            ex.Should().BeAssignableTo<IOException>("no sync covered the commit before one failed");
+        }
+
+        [Theory] [InlineData("checkpoint")] [InlineData("dispose")]
+        public void Memory_log(string by)
+        {
+            using var data = new LimitedStream(long.MaxValue);
+            using var engine = new LiteEngine(new EngineSettings { DataStream = data });
+            using var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.CheckpointSize = 1000;
+            db.GetCollection("rows").Insert(Row(1));
+            engine.Checkpoint();
+            var ex = DuringCommit(() => db.GetCollection("rows").Insert(Row(2)),
+                () => { data.Limit = 0; if (by == "dispose") engine.Dispose(); else engine.Checkpoint(); });
+            engine.Dispose();
+            using var re = new LiteDatabase(new MemoryStream(data.ToArray()));
+            var ids = re.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32).ToArray();
+            (ex == null).Should().Be(ids.Contains(2), "answer must match the reopen; ids=" + string.Join(",", ids) + " ex=" + ex?.Message);
+        }
+
+        [Theory]
+        [InlineData(null,"rows",false)] [InlineData(null,"fresh",false)] [InlineData("secret","rows",false)] [InlineData("secret","fresh",false)]
+        [InlineData(null,"rows",true)] [InlineData(null,"fresh",true)] [InlineData("secret","rows",true)] [InlineData("secret","fresh",true)]
+        public void Full_teardown_after_the_sync(string password, string name, bool dispose)
+        {
+            using var file = new SeededFile(password);
+            file.Seed();
+            Exception ex; var done = false;
+            using (var engine = new LiteEngine(file.Settings(true)))
+            using (var db = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                db.CheckpointSize = 1000;
+                var state = (EngineState)typeof(LiteEngine).GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(engine);
+                state.AtCrashPoint = p =>
+                {
+                    if (p != "wal-after-durable-flush" || done) return;
+                    done = true;
+                    if (dispose) engine.Dispose(); else state.Stop(new IOException("a read of another thread failed"));
+                };
+                ex = Record.Exception(() => db.GetCollection(name).Insert(Row(1)));
+            }
+            done.Should().BeTrue();
+            using var re = file.Open(ConnectionType.Direct);
+            re.GetCollection(name).FindAll().Select(x => x["_id"].AsInt32).Should().Contain(1);
+            ex.Should().BeNull();
+        }
+    }
+}

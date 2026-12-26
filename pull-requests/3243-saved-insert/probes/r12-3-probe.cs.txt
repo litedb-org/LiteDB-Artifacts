@@ -1,0 +1,43 @@
+using System; using System.IO; using System.Linq; using System.Threading; using LiteDB.Engine; using LiteDB.Tests.Engine; using Xunit; using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+ [Collection(NativeFileSyncCollection.Name)]
+ public class ZProbe_Tests
+ {
+  readonly ITestOutputHelper _o; public ZProbe_Tests(ITestOutputHelper o){_o=o;}
+  static T F<T>(object x,string n)=>(T)x.GetType().GetField(n,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(x);
+  [Fact] public void RealDamagedLog()
+  {
+   foreach (var first in new[]{false,true}) {
+    using var file=new SeededFile(null); file.Seed(); using var ev=new CheckpointEvents(file.Filename);
+    using(var e0=new LiteEngine(file.Settings(true))) using(var d0=new LiteDatabase(e0,disposeOnClose:false)){ d0.CheckpointSize=0; d0.GetCollection("rows").Update(Row(0)); d0.GetCollection("rows2").Insert(Row(7)); F<EngineState>(e0,"_state").Stop(new Exception("kill")); }
+    _o.WriteLine("RESULT log="+new FileInfo(file.Log).Length);
+    var engine=new LiteEngine(file.Settings(true)); var db=new LiteDatabase(engine,disposeOnClose:false); typeof(EngineSettings).GetProperty("CheckpointEachCommit",(System.Reflection.BindingFlags)62).SetValue(F<EngineSettings>(engine,"_settings"),true);
+    var state=F<EngineState>(engine,"_state"); var hold=new ManualResetEventSlim(); var reading=new ManualResetEventSlim(); int armed=0; Exception rex=null; Thread t=null; long at=-1;
+    t=new Thread(()=>rex=Record.Exception(()=>db.GetCollection("rows").Update(Row(0))));t.IsBackground=true;
+    state.BeforePageRead=(pos,o)=>{ if(Thread.CurrentThread!=t||o!=FileOrigin.Log||at>=0) return; at=pos; reading.Set(); if(!first) hold.Wait();
+      using var f=new FileStream(file.Log,FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite|FileShare.Delete); var fp=pos/8192*(f.Length%8192==0?8192:WalChecksum.FrameSize); fp=pos/8192*WalChecksum.FrameSize+4000; f.Position=fp; var b=f.ReadByte(); f.Position=fp; f.WriteByte((byte)(b^255)); f.Flush(true); };
+    db.GetCollection("rows2").Count(); 
+    F<TransactionGate>(F<LockService>(engine,"_locker"),"_transaction").ExclusiveWaitBegun=()=>{ if(armed++==0) hold.Set(); };
+    if(first){ TransactionService.AfterCommitStateSet=_=>{ if(Thread.CurrentThread!=t&&armed++==0){ t.Start(); t.Join(); } }; } else { t.Start(); Assert.True(reading.Wait(5000),"no read"); }
+    var ex=Record.Exception(()=>db.GetCollection("rows2").Insert(Row(1))); TransactionService.AfterCommitStateSet=null; t.Join();
+    _o.WriteLine($"RESULT damageBeforeCheckpointEntry={first} at={at} waits={armed} insert={ex?.GetType().Name}:{ex?.Message} other={rex?.Message} events={string.Join("|",ev.Messages)}");
+    engine.Dispose(); try{ using var r2=file.Open(ConnectionType.Direct); _o.WriteLine("RESULT there="+r2.GetCollection("rows2").Exists("_id=1")); }catch(Exception e){_o.WriteLine("RESULT reopen "+e.Message);}
+   }
+  }
+  [Theory][InlineData("damage")][InlineData("io")] public void ReaderFindsDamageWhileCheckpointWaits(string what)
+  {
+    using var file=new SeededFile(null); file.Seed(); using var ev=new CheckpointEvents(file.Filename);
+    var engine=new LiteEngine(file.Settings(true)); var db=new LiteDatabase(engine,disposeOnClose:false);
+    var state=F<EngineState>(engine,"_state"); var hold=new ManualResetEventSlim(); var reading=new ManualResetEventSlim();
+    var real=new LiteException(LiteException.CHECKSUM_MISMATCH,"page damaged"); int armed=0; Exception rex=null; Thread t=null;
+    t=new Thread(()=>{ rex=Record.Exception(()=>{ db.GetCollection("rows").Update(Row(0)); }); }); state.SimulateDiskReadFail=pg=>{ if(Thread.CurrentThread!=t) return; reading.Set(); hold.Wait(); if(what=="damage") throw real; throw new IOException("read EIO"); }; t.Start(); Assert.True(reading.Wait(5000),"no read");
+    var gate=F<TransactionGate>(F<LockService>(engine,"_locker"),"_transaction");
+    gate.ExclusiveWaitBegun=()=>{ if(armed++==0) hold.Set(); };
+    var ex=Record.Exception(()=>db.GetCollection("rows2").Insert(Row(1))); t.Join();
+    _o.WriteLine($"RESULT {what} waits={armed} insert={ex?.GetType().Name} at {ex?.StackTrace}:{ex?.Message} reader={rex?.GetType().Name}:{rex?.Message} failure={state.Failure?.Message} events={string.Join("|",ev.Messages)}");
+    engine.Dispose(); for(int k=0;k<2;k++){ using var r2=file.Open(ConnectionType.Direct); _o.WriteLine("RESULT there="+r2.GetCollection("rows2").Exists("_id=1")); }
+  }
+ }
+}

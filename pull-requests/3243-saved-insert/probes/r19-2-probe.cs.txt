@@ -1,0 +1,92 @@
+using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Threading;
+using LiteDB.Engine; using LiteDB.Tests.Internals; using Xunit; using Xunit.Abstractions; using FluentAssertions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues {
+[Collection(NativeFileSyncCollection.Name)]
+public class ZProbeR19_Tests {
+  readonly ITestOutputHelper o; public ZProbeR19_Tests(ITestOutputHelper x){o=x;}
+  static string S(Exception e)=> e==null?"OK":e.GetType().Name+": "+e.Message;
+
+  // A sync has failed (noted, log being rewritten), then the unsynced commit's call ends.
+  [Theory][InlineData(false,0)][InlineData(true,0)][InlineData(false,1)][InlineData(true,1)]
+  public void Window(bool durable,int pragma){
+    using var file=new SeededFile(null); file.Seed();
+    using var engine=new LiteEngine(file.Settings(durable)); using var db=new LiteDatabase(engine,disposeOnClose:false);
+    db.CheckpointSize=0; db.GetCollection("rows").Insert(Row(1));
+    if(pragma>0){}
+    var answer=durable?22:0;
+    using var sync=new SyncErrno(p=>p==file.Log?answer:0);
+    if(durable) db.GetCollection("rows").Insert(Row(5));
+    using var noted=new ManualResetEventSlim(); using var go=new ManualResetEventSlim();
+    Disk(engine).LogRewritten=(a,b)=>{noted.Set(); go.Wait(10000);};
+    Exception other=null; Thread t=null; var me=Thread.CurrentThread;
+    TransactionService.AfterCommitStateSet=tr=>{ if(Thread.CurrentThread!=me)return; TransactionService.AfterCommitStateSet=null;
+      answer=5; t=new Thread(()=>other=Record.Exception(()=>engine.Checkpoint())); t.Start(); noted.Wait(10000).Should().BeTrue(); };
+    var failedBefore=false;
+    var ins=Record.Exception(()=>db.GetCollection("rows").Insert(Row(2)));
+    failedBefore=Disk(engine).LogSyncFailed; go.Set(); t.Join();
+    o.WriteLine($"durable={durable} insert={S(ins)} syncFailedBeforeReturn={failedBefore} other={S(other)}");
+  }
+
+  [Theory]
+  [InlineData("Direct",true,true)][InlineData("Direct",false,true)][InlineData("Shared",true,true)][InlineData("Shared",false,true)][InlineData("Shared",true,false)][InlineData("Shared",false,false)]
+  public void Refusing(string c,bool durable,bool one){
+    var con=c=="Direct"?ConnectionType.Direct:ConnectionType.Shared;
+    foreach(var all in new[]{false,true}) foreach(var dir in new[]{false,true}){
+    using var file=new SeededFile(null);
+    if(!all) file.Seed(); 
+    LiteDB.NativeFileSync.SimulateDirectoryErrno= dir? p=>22 : null;
+    try{ using(new SyncErrno(p=>22)){
+      var e=Record.Exception(()=>{ using var db=file.Open(con,durable,one); if(all) db.GetCollection("rows").Insert(Row(0)); db.CheckpointSize=1; for(var i=1;i<30;i++) db.GetCollection("rows").Insert(Row(i)); });
+      o.WriteLine($"{c} durable={durable} one={one} new={all} dir={dir}: {S(e)}");
+      if(e==null) file.VerifyRows(Enumerable.Range(1,29).ToArray());
+    }} finally{LiteDB.NativeFileSync.SimulateDirectoryErrno=null;} }
+  }
+
+  // log sync fails / data write fails in every way after an opted out / refused commit
+  [Fact] public void Matrix(){
+    foreach(var con in new[]{"Direct","one","two"}) foreach(var mode in new[]{"optout","refused"}) foreach(var kind in new[]{"auto","explicit","handle"})
+    foreach(var target in new[]{"log","data"}) foreach(var pragma in new[]{1,1000}) {
+      using var file=new SeededFile(null); file.Seed();
+      using(var d=file.Open(ConnectionType.Direct)) d.CheckpointSize=pragma;
+      Exception e=null, next=null; int logs=0;
+      using(var db=file.Open(con=="Direct"?ConnectionType.Direct:ConnectionType.Shared, mode!="optout", con!="two")){
+        db.GetCollection("rows").Count();
+        string st="";
+        using(new SyncErrno(p=>{ if(p==file.Log){ logs++; if(mode=="refused"&&logs==1) return 22; if(mode=="refused"&&target=="data") return 22; return target=="log"?5:0;} return target=="data"&&(logs>0)?5:0; })){
+          e=Record.Exception(()=>{ if(kind=="auto") db.GetCollection("rows").Insert(Row(1));
+            else if(kind=="explicit"){db.BeginTrans();db.GetCollection("rows").Insert(Row(1));db.Commit();}
+            else { using var t=db.BeginTransaction(); t.GetCollection("rows").Insert(Row(1)); try{t.Commit();}finally{st=t.State.ToString();} }});
+          Thread.Sleep(con=="one"?300:0);
+          next=Record.Exception(()=>db.GetCollection("rows").Count());
+        }
+        o.WriteLine($"{con,-6} {mode,-7} {kind,-8} fail={target,-4} pragma={pragma,-4} logsyncs={logs} -> {S(e)} {st} | next {S(next)}");
+      }
+    }
+  }
+  [Fact] public void CallerFiles(){
+    foreach(var withLog in new[]{true,false}) foreach(var durable in new[]{true,false}) foreach(var ans in new[]{"refuse-all","log5","data5"}) {
+      var d=Path.GetTempFileName(); var l=Path.GetTempFileName();
+      try{ using var ds=new FileStream(d,FileMode.Create,FileAccess.ReadWrite,FileShare.ReadWrite); using var ls=new FileStream(l,FileMode.Create,FileAccess.ReadWrite,FileShare.ReadWrite);
+        var set=new EngineSettings{DataStream=ds,LogStream=withLog?ls:null,DurableCommits=durable};
+        Exception e=null; var on=false; int ln=0;
+        using(new SyncErrno(p=>!on?0: ans=="refuse-all"?22: (p==l&&ans=="log5"&&(++ln)>(durable?1:0))||(p==d&&ans=="data5")?5:0)){
+          using var db=new LiteDatabase(new LiteEngine(set)); db.GetCollection("rows").Insert(Row(0)); db.Checkpoint(); db.CheckpointSize=1; on=true;
+          e=Record.Exception(()=>db.GetCollection("rows").Insert(Row(1))); }
+        o.WriteLine($"caller log={withLog} durable={durable} {ans}: {S(e)}");
+      } finally{File.Delete(d);File.Delete(l);} }
+  }
+
+  // Storage refuses every sync (EINVAL), log and data file alike; user retries a failed insert after a reopen.
+  [Fact] public void RefusedDataSync(){
+    foreach(var c in new[]{"Direct","two","one"}) foreach(var durable in new[]{true,false}) foreach(var dataOnly in new[]{false,true}){
+      using var file=new SeededFile(null); file.Seed();
+      var res=new List<string>();
+      using(new SyncErrno(p=>!dataOnly||p==file.Filename?22:0))
+        for(var i=0;i<3;i++){ 
+          LiteDatabase db=null; var oe=Record.Exception(()=>db=file.Open(c=="Direct"?ConnectionType.Direct:ConnectionType.Shared,durable,c!="two")); if(oe!=null){res.Add("OPEN "+S(oe));continue;} using var _=db;
+          res.Add(S(Record.Exception(()=>db.GetCollection("retry").Insert(new BsonDocument{["name"]="only one"}))).Split('\'')[0]); }
+      using var again=file.Open(ConnectionType.Direct);
+      o.WriteLine($"{c} durable={durable} dataOnly={dataOnly}: [{string.Join(" | ",res)}] documents={again.GetCollection("retry").Count()}");
+    } }
+}}

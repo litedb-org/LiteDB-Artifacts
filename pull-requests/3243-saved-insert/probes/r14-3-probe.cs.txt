@@ -1,0 +1,74 @@
+using System;
+using System.IO;
+using System.Linq;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+namespace LiteDB.Tests.Issues
+{
+    public class ZProbe_Tests
+    {
+        private readonly ITestOutputHelper _out;
+        public ZProbe_Tests(ITestOutputHelper o) => _out = o;
+        static BsonDocument Row(int id) => new BsonDocument { ["_id"] = id, ["text"] = new string('x', 20000) };
+        [Theory]
+        [InlineData(1, true, null)]
+        [InlineData(0, true, null)]
+        [InlineData(1, true, "secret")]
+        [InlineData(1, false, null)]
+        public void Remount(int checkpoint, bool durable, string password)
+        {
+            var dir = Environment.GetEnvironmentVariable("ZDIR"); var trigger = Environment.GetEnvironmentVariable("ZTRIGGER");
+            if (dir == null || Environment.GetEnvironmentVariable("ZCASE") != $"{checkpoint}-{durable}-{password}") return;
+            var name = Path.Combine(dir, "t.db");
+            var log = new StringWriter();
+            var engine = new LiteEngine(new EngineSettings { Filename = name, Password = password, DurableCommits = durable });
+            var db = new LiteDatabase(engine, disposeOnClose: false);
+            db.CheckpointSize = 0;
+            for (var i = 0; i < 3; i++) db.GetCollection("rows").Insert(Row(i));
+            engine.Checkpoint();
+            db.GetCollection("rows").Insert(Row(3));
+            db.CheckpointSize = checkpoint;
+            if (!durable) engine.Checkpoint();
+            var armed = true;
+            engine.SimulateCrashPoint = p =>
+            {
+                // the frames are written, their sync comes next
+                if (!armed || p != "wal-after-index-confirmation" && p != "wal-before-durable-flush" && p != "wal-before-confirm-flush") return;
+                if (durable && password == null && p != "wal-before-durable-flush") return;
+                armed = false;
+                File.WriteAllText(trigger, "probe");
+                log.WriteLine("aborted at " + p);
+            };
+            var insert = Record.Exception(() => db.GetCollection("rows").Insert(Row(4)));
+            log.WriteLine("insert(4): " + (insert == null ? "SUCCEEDED" : insert.GetType().Name + " " + insert.Message));
+            var next = Record.Exception(() => db.GetCollection("rows").Count());
+            log.WriteLine("next call: " + (next?.Message ?? "ok"));
+            Record.Exception(engine.Dispose);
+            File.WriteAllText(Environment.GetEnvironmentVariable("ZOUT"), log.ToString());
+        }
+        [Fact]
+        public void Reopen()
+        {
+            var name = Environment.GetEnvironmentVariable("ZOPEN"); if (name == null) return;
+            var pw = Environment.GetEnvironmentVariable("ZPW"); if (pw == "") pw = null;
+            using var db = new LiteDatabase(new ConnectionString { Filename = name, Password = pw });
+            File.AppendAllText(Environment.GetEnvironmentVariable("ZOUT"), "after remount: rows " + string.Join(",", db.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)) + "\n");
+        }
+    }
+}
+
+=== run.sh
+export PATH=/root/.dotnet:$PATH
+W=$1
+T="dotnet test $W/LiteDB.Tests -c Release -f net8.0 --no-build -p:TestingEnabled=true --settings $W/tests.runsettings"
+for c in "1-True-" "0-True-" "1-True-secret" "1-False-"; do
+ rm -f /tmp/r14-3/img /tmp/r14-3/out; truncate -s 64M /tmp/r14-3/img; mkfs.ext4 -q /tmp/r14-3/img
+ L=$(losetup -f --show /tmp/r14-3/img); mount -o errors=remount-ro $L /tmp/r14-3/m
+ export ZOUT=/tmp/r14-3/out ZPW=${c##*-}
+ ZCASE=$c ZDIR=/tmp/r14-3/m ZTRIGGER=/sys/fs/ext4/$(basename $L)/trigger_fs_error $T --filter "FullyQualifiedName~ZProbe_Tests.Remount" 2>&1 | grep -E "Passed!|Failed|Error" | head -5
+ umount /tmp/r14-3/m; mount -o errors=remount-ro $L /tmp/r14-3/m
+ ZOPEN=/tmp/r14-3/m/t.db $T --filter "FullyQualifiedName~ZProbe_Tests.Reopen" 2>&1 | grep -E "Passed!|Failed|Error" | head -5
+ umount /tmp/r14-3/m; losetup -d $L
+ echo "== $c"; cat $ZOUT
+done

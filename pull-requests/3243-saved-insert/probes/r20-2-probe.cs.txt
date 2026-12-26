@@ -1,0 +1,202 @@
+#if NET8_0_OR_GREATER
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using LiteDB.Engine;
+using LiteDB.Tests.Issues;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace LiteDB.Tests.Internals
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ZR20_Tests
+    {
+        private static readonly TimeSpan Bound = TimeSpan.FromSeconds(20);
+        private readonly ITestOutputHelper _out;
+        public ZR20_Tests(ITestOutputHelper o) => _out = o;
+        private static BsonDocument Row(int id) => new BsonDocument { ["_id"] = id, ["x"] = new string('a', 9000) };
+        private static EngineState State(LiteEngine e) => (EngineState)typeof(LiteEngine).GetField("_state", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(e);
+
+        // another thread's read failure stops the engine during the commit's own successful sync
+        [Theory]
+        [InlineData("fresh", "index", null)]
+        [InlineData("fresh", "none", null)]
+        [InlineData("rows", "none", null)]
+        [InlineData("rows", "state", null)]
+        [InlineData("fresh", "state", null)]
+        [InlineData("fresh", "index", "pw")]
+        [InlineData("fresh", "state", "pw")]
+        [InlineData("rows", "state", "pw")]
+        public void Stop_during_sync(string col, string pause, string pw)
+        {
+            var hits = 0;
+            for (var round = 0; round < (pause == "none" ? 40 : 2); round++)
+            {
+                using var tmp = new TempFile();
+                var log = NativeFileSyncCollection.LogPath(tmp.Filename);
+                using (var s = new LiteDatabase(new ConnectionString { Filename = tmp.Filename, Password = pw })) s.GetCollection("rows").Insert(Row(0));
+                var engine = new LiteEngine(new EngineSettings { Filename = tmp.Filename, Password = pw, BypassDirectHost = true });
+                using var db = new LiteDatabase(engine, disposeOnClose: false);
+                db.CheckpointSize = 0;
+                db.GetCollection("rows").Insert(Row(1));
+                var state = State(engine);
+                var me = Thread.CurrentThread;
+                Thread other = null;
+                var armed = true;
+                NativeFileSync.SimulateErrno = p =>
+                {
+                    if (p != log || Thread.CurrentThread != me || !armed) return 0;
+                    armed = false;
+                    other = new Thread(() => state.StopAfter("A write", new IOException("read failed")));
+                    other.Start();
+                    SpinWait.SpinUntil(() => state.Disposed, Bound);
+                    return 0;
+                };
+                state.AtCrashPoint = p => { if (pause == "index" && p == "wal-before-index-confirmation" && other != null) other.Join(Bound); };
+                TransactionService.AfterCommitStateSet = t => { if (pause == "state" && other != null && Thread.CurrentThread == me) other.Join(Bound); };
+                Exception ex;
+                try { ex = Record.Exception(() => db.GetCollection(col).Insert(Row(2))); }
+                finally { NativeFileSync.SimulateErrno = null; TransactionService.AfterCommitStateSet = null; }
+                Assert.True(other.Join(Bound));
+                engine.Dispose();
+                using var again = new LiteDatabase(new ConnectionString { Filename = tmp.Filename, Password = pw });
+                Assert.True(again.GetCollection(col).Exists("_id = 2"));
+                if (ex != null) { hits++; if (hits == 1) _out.WriteLine(ex.ToString()); }
+            }
+            _out.WriteLine($"saved but reported failed: {hits}");
+            Assert.Equal(0, hits);
+        }
+
+        private sealed class Model
+        {
+            private const int Block = 512;
+            private readonly string _path;
+            private byte[] _seen, _durable;
+            private readonly HashSet<long> _dirty = new HashSet<long>();
+            internal Model(string path) { _path = path; _seen = Read(path); _durable = (byte[])_seen.Clone(); }
+            internal static byte[] Read(string path)
+            {
+                if (!File.Exists(path)) return Array.Empty<byte>();
+                using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var m = new MemoryStream(); f.CopyTo(m); return m.ToArray();
+            }
+            internal void Rewritten(long start, int count) { using (new Spin(_dirty)) for (var b = start / Block; b <= (start + count - 1) / Block; b++) _dirty.Add(b); }
+            private void Look()
+            {
+                var now = Read(_path);
+                for (long b = 0; b * Block < now.Length; b++)
+                {
+                    var at = (int)(b * Block); var n = Math.Min(Block, now.Length - at);
+                    if (at + n > _seen.Length || !now.AsSpan(at, n).SequenceEqual(_seen.AsSpan(at, n))) _dirty.Add(b);
+                }
+                _seen = now; Array.Resize(ref _durable, now.Length);
+            }
+            internal void Fails() { using (new Spin(_dirty)) { Look(); _dirty.Clear(); } }
+            internal void Synced()
+            {
+                using (new Spin(_dirty))
+                {
+                    Look();
+                    foreach (var b in _dirty.Where(b => b * Block < _seen.Length))
+                        Buffer.BlockCopy(_seen, (int)(b * Block), _durable, (int)(b * Block), (int)Math.Min(Block, _seen.Length - b * Block));
+                    _dirty.Clear();
+                }
+            }
+            internal byte[] Durable() { using (new Spin(_dirty)) { Look(); return (byte[])_durable.Clone(); } }
+        }
+
+        [Theory]
+        [InlineData(true, null)]
+        [InlineData(false, null)]
+        [InlineData(true, "pw")]
+        public void Stress(bool durable, string pw)
+        {
+            var stats = new ConcurrentDictionary<string, int>();
+            AppDomain.CurrentDomain.UnhandledException += (o, a) => File.AppendAllText("/tmp/r2-2-crash.txt", a.ExceptionObject + "\n");
+            var until = DateTime.UtcNow.AddSeconds(25);
+            var rounds = 0; var lost = 0;
+            while (DateTime.UtcNow < until)
+            {
+                var seed = rounds++; File.AppendAllText("/tmp/r2-2-seeds.txt", $"{durable} {pw} {seed} {DateTime.UtcNow:HH:mm:ss}\n");
+                var rnd = new Random(seed);
+                using var tmp = new TempFile();
+                var log = NativeFileSyncCollection.LogPath(tmp.Filename);
+                using (var s = new LiteDatabase(new ConnectionString { Filename = tmp.Filename, Password = pw })) for (var i = 0; i < 4; i++) s.GetCollection("c" + i).Insert(Row(0));
+                var engine = new LiteEngine(new EngineSettings { Filename = tmp.Filename, Password = pw, DurableCommits = durable, BypassDirectHost = rnd.Next(2) == 0 });
+                var db = new LiteDatabase(engine, disposeOnClose: false);
+                db.CheckpointSize = rnd.Next(3) switch { 0 => 0, 1 => 1, _ => 20 };
+                var model = new Model(log);
+                DiskService.WrittenAgain = (p, st, c) => { if (p == log) model.Rewritten(st, c); };
+                var failAt = rnd.Next(1, 60); var kind = rnd.Next(5); var ending = 2; var delay = rnd.Next(4);
+                var syncs = 0; var writes = 0;
+                NativeFileSync.SimulateErrno = p =>
+                {
+                    var n = Interlocked.Increment(ref syncs);
+                    if (p != log) return kind == 1 && n == failAt ? 5 : 0;
+                    if (kind == 0 && n == failAt) { model.Fails(); if (delay > 0) Busy(delay); return 5; }
+                    model.Synced(); if (delay > 1) Busy(delay - 1); return 0;
+                };
+                if (kind == 2) State(engine).SimulateDataWriteFail = page => { if (Interlocked.Increment(ref writes) >= failAt) throw new IOException("full", 28); };
+                if (kind == 3) State(engine).SimulateDiskWriteFail = page => { if (Interlocked.Increment(ref writes) == failAt * 2) throw new IOException("log full", 28); };
+                var acked = new ConcurrentBag<(string, int)>(); var tried = new ConcurrentDictionary<(string, int), string>();
+                var stop = false;
+                var threads = Enumerable.Range(0, 5).Select(t => new Thread(() =>
+                {
+                    for (var i = 1; i < 60 && !Volatile.Read(ref stop); i++)
+                    {
+                        try {
+                        if (t == 4) { try { Thread.Sleep(3); engine.Checkpoint(); } catch (Exception e) { stats.AddOrUpdate("ckpt " + Name(e), 1, (_, v) => v + 1); } continue; }
+                        var col = i % 9 == 0 ? $"n{t}_{i}" : "c" + (i % 5 == 0 ? 0 : t);
+                        var id = t * 1000 + i;
+                        try { db.GetCollection(col).Insert(Row(id)); acked.Add((col, id)); }
+                        catch (Exception e)
+                        {
+                            tried[(col, id)] = e.ToString();
+                            stats.AddOrUpdate("k" + kind + " ins " + Name(e) + " <- " + e.InnerException?.GetType().Name, 1, (_, v) => v + 1);
+                            if (kind == 4 && !(e is ThreadInterruptedException)) stats.TryAdd("STOPPED BY INTERRUPT " + e, seed);
+                            if (e is NullReferenceException || e is ObjectDisposedException || e is InvalidOperationException) stats.TryAdd("ODD " + e, seed);
+                        }
+                        } catch (ThreadInterruptedException) { }
+                        catch (Exception e) { stats.TryAdd("TEST " + e, seed); }
+                    }
+                }) { IsBackground = true }).ToArray();
+                foreach (var t in threads) t.Start();
+                if (ending == 2) for (var k = 0; k < 20; k++) { Thread.Sleep(2); try { threads[rnd.Next(4)].Interrupt(); } catch { } }
+                if (ending == 1) { Thread.Sleep(rnd.Next(5, 80)); var d = new Thread(() => engine.Dispose()) { IsBackground = true }; d.Start(); Assert.True(d.Join(Bound), $"Dispose hangs, seed {seed}"); }
+                foreach (var t in threads) Assert.True(t.Join(Bound), $"hang, seed {seed} kind {kind} ending {ending}");
+                var fin = new Thread(() => engine.Dispose()) { IsBackground = true }; fin.Start(); Assert.True(fin.Join(Bound), $"final Dispose hangs, seed {seed}");
+                NativeFileSync.SimulateErrno = null; DiskService.WrittenAgain = null;
+                using var after = new TempFile();
+                File.WriteAllBytes(after.Filename, Model.Read(tmp.Filename));
+                // durable: power loss. Opted out: only failures of a sync can lose something, so the model applies when a log sync failed; else the files as they are.
+                var image = durable || kind == 0 && !File.Exists(log) ? model.Durable() : Model.Read(log);
+                if (image.Length > 0) File.WriteAllBytes(NativeFileSyncCollection.LogPath(after.Filename), image);
+                HashSet<(string, int)> found = new();
+                using (var r = new LiteDatabase(new ConnectionString { Filename = after.Filename, Password = pw }))
+                    foreach (var c in r.GetCollectionNames()) foreach (var d in r.GetCollection(c).FindAll()) found.Add((c, d["_id"].AsInt32));
+                var missing = acked.Where(a => !found.Contains(a)).ToList();
+                if (missing.Count > 0) { lost++; _out.WriteLine($"LOST seed {seed} kind {kind} ending {ending} failAt {failAt}: {string.Join(",", missing)}"); }
+                stats.AddOrUpdate("acked", acked.Count, (_, v) => v + acked.Count);
+                var unknown = tried.Where(t => found.Contains(t.Key)).ToList();
+                foreach (var u in unknown) stats.AddOrUpdate($"present though failed kind {kind} end {ending}: " + u.Value.Split('\n')[0], 1, (_, v) => v + 1);
+            }
+            _out.WriteLine($"rounds {rounds} lost {lost}");
+            foreach (var s in stats.OrderBy(s => s.Key)) _out.WriteLine($"{s.Value,6} {s.Key}");
+            Assert.Equal(0, lost);
+        }
+        private static void Busy(int ms) { var t = System.Diagnostics.Stopwatch.StartNew(); while (t.ElapsedMilliseconds < ms) Thread.SpinWait(200); }
+        private readonly struct Spin : IDisposable
+        {
+            private readonly object _o;
+            public Spin(object o) { _o = o; while (!Monitor.TryEnter(o)) Thread.SpinWait(50); }
+            public void Dispose() => Monitor.Exit(_o);
+        }
+        private static string Name(Exception e) => e.GetType().Name + " " + (e.Message.Length > 90 ? e.Message.Substring(0, 90) : e.Message);
+    }
+}
+#endif

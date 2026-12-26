@@ -1,0 +1,125 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteDB.Engine;
+using LiteDB.Tests.Issues;
+using Xunit;
+using Xunit.Abstractions;
+namespace LiteDB.Tests.Internals
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R12_Tests
+    {
+        static readonly TimeSpan B = TimeSpan.FromSeconds(10);
+        readonly ITestOutputHelper _o; public R12_Tests(ITestOutputHelper o) { _o = o; }
+        static BsonDocument Row(int id, int v = 0) => new BsonDocument { ["_id"] = id, ["v"] = v, ["x"] = new string('x', 20000) };
+        static Task<Exception> Start(Action a) => Task.Factory.StartNew(() => Record.Exception(a), TaskCreationOptions.LongRunning);
+        static byte[] Read(string p) { using var f = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); var b = new byte[8192]; f.ReadExactly(b); return b; }
+        static string NoLock(string p) { var q = Path.GetTempFileName(); using var f = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); using var g = File.Create(q); f.CopyTo(g); return q; }
+        static bool Failed(LiteEngine e)
+        {
+            var d = typeof(LiteEngine).GetField("_disk", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(e);
+            var f = d.GetType().GetField("_logSyncFailure", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (f != null) return f.GetValue(d) != null;
+            return d.GetType().GetField("_groupSync", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(d).ToString() == "Failed";
+        }
+
+        // group sync gets EIO during barrier k of a partial checkpoint that promotes the format; barrier k gets 0
+        [Theory]
+        [InlineData(1)][InlineData(2)][InlineData(3)][InlineData(4)][InlineData(5)][InlineData(6)][InlineData(7)][InlineData(8)][InlineData(9)][InlineData(10)]
+        public void Promotion(int k)
+        {
+            using var t = new TempFile(); var log = NativeFileSyncCollection.LogPath(t.Filename);
+            var e = new LiteEngine(new EngineSettings { Filename = t.Filename, BypassDirectHost = true });
+            using var db = new LiteDatabase(e, disposeOnClose: false); db.CheckpointSize = 0;
+            var rows = db.GetCollection("rows"); for (var i = 1; i <= 3; i++) rows.Insert(Row(i));
+            using var ready = new ManualResetEventSlim(); using var end = new ManualResetEventSlim();
+            using var held = new ManualResetEventSlim(); using var go = new ManualResetEventSlim();
+            var pin = Start(() => { using var r = e.Query("rows", new Query()); r.Read(); ready.Set(); end.Wait(B); });
+            Assert.True(ready.Wait(B));
+            for (var v = 1; v <= 3; v++) for (var i = 1; i <= 3; i++) rows.Update(Row(i, v));
+            var before = Read(t.Filename); var logBefore = File.ReadAllBytes(NoLock(log));
+            var leader = 0; var n = 0; byte[] at = null; var knownAt = false;
+            NativeFileSync.SimulateErrno = p =>
+            {
+                if (p == t.Filename) { if (knownAt && at == null) at = Read(t.Filename); return 0; }
+                if (p != log) return 0;
+                if (Interlocked.Exchange(ref leader, 1) == 0) { held.Set(); go.Wait(B); return 5; }
+                if (Interlocked.Increment(ref n) == k) { go.Set(); knownAt = SpinWait.SpinUntil(() => Failed(e), B); }
+                return 0;
+            };
+            try
+            {
+                var c = Start(() => rows.Insert(Row(4))); Assert.True(held.Wait(B));
+                var cp = Record.Exception(() => e.Checkpoint());
+                go.Set(); Assert.True(c.Wait(B));
+                var now = Read(t.Filename);
+                if (at != null)
+                {
+                    var diff = Enumerable.Range(0, 8192).Where(i => at[i] != before[i]).ToArray();
+                    _o.WriteLine("changed bytes: " + string.Join(",", diff));
+                    foreach (var cut in new[] { 512, 4096, 7680 })
+                    {
+                        // Power loss: the start of the header page arrived; of the log nothing after the commits (its journal was in the failed write).
+                        using var x = new TempFile();
+                        var image = File.ReadAllBytes(NoLock(t.Filename)); Buffer.BlockCopy(before, 0, image, 0, 8192); Buffer.BlockCopy(at, 0, image, 0, cut);
+                        File.WriteAllBytes(x.Filename, image); File.WriteAllBytes(NativeFileSyncCollection.LogPath(x.Filename), logBefore);
+                        var ex = Record.Exception(() => { using var d = new LiteDatabase(x.Filename); _o.WriteLine("rows " + d.GetCollection("rows").Count()); });
+                        _o.WriteLine($"cut {cut}: {ex?.Message ?? "opens"}");
+                    }
+                }
+                _o.WriteLine($"k={k} syncs={n} known={knownAt} header changed={!before.SequenceEqual(now)} data synced after known={at != null} cp={cp?.Message} commit={c.Result?.Message}");
+                Assert.True(!knownAt || (at == null), "the checkpoint wrote and synced the data header after the log's sync was known to have failed");
+            }
+            finally { go.Set(); end.Set(); NativeFileSync.SimulateErrno = null; pin.Wait(B); e.Dispose(); }
+        }
+
+        // A syncs; C appends; checkpoint syncs the log (0); A succeeds; then C's own sync fails
+        [Theory][InlineData(false)][InlineData(true)]
+        public void Covered(bool beside)
+        {
+            using var t = new TempFile(); var log = NativeFileSyncCollection.LogPath(t.Filename);
+            Exception ce;
+            var e = new LiteEngine(new EngineSettings { Filename = t.Filename, BypassDirectHost = true });
+            using (var db = new LiteDatabase(e, disposeOnClose: false))
+            {
+                db.CheckpointSize = 0;
+                db.GetCollection("a").Insert(Row(0)); db.GetCollection("c").Insert(Row(0));
+                using var held = new ManualResetEventSlim(); using var go = new ManualResetEventSlim(); using var app = new ManualResetEventSlim();
+                using var cHeld = new ManualResetEventSlim(); using var cGo = new ManualResetEventSlim();
+                Thread ta = null, tc = null; var w = 0;
+                NativeFileSync.SimulateErrno = p =>
+                {
+                    if (p != log) return 0;
+                    if (Thread.CurrentThread == ta) { held.Set(); go.Wait(B); return 0; }
+                    if (Thread.CurrentThread == tc) return 5;
+                    w++; return 0;
+                };
+                e.SimulateCrashPoint = p =>
+                {
+                    if (Thread.CurrentThread != tc) return;
+                    if (p == "wal-after-index-confirmation") app.Set();
+                    if (!beside && p == "wal-before-durable-flush") { cHeld.Set(); cGo.Wait(B); }
+                };
+                try
+                {
+                    Task<Exception> a = null;
+                    if (beside) { a = Start(() => { ta = Thread.CurrentThread; db.GetCollection("a").Insert(Row(1)); }); Assert.True(held.Wait(B)); }
+                    var c = Start(() => { tc = Thread.CurrentThread; db.GetCollection("c").Insert(Row(1)); });
+                    Assert.True(app.Wait(B)); if (!beside) Assert.True(cHeld.Wait(B));
+                    var cp = Record.Exception(() => e.Checkpoint());
+                    Assert.Null(cp); Assert.True(w > 0);
+                    go.Set(); cGo.Set();
+                    if (a != null) { Assert.True(a.Wait(B)); Assert.Null(a.Result); }
+                    Assert.True(c.Wait(B)); ce = c.Result;
+                }
+                finally { go.Set(); cGo.Set(); NativeFileSync.SimulateErrno = null; e.Dispose(); }
+            }
+            using (var r = new LiteDatabase(t.Filename)) _o.WriteLine($"beside={beside} commit={ce?.Message ?? "ok"} after reopen={r.GetCollection("c").Count()}");
+            Assert.Null(ce);
+        }
+    }
+}

@@ -1,0 +1,218 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics.Tracing;
+using System.IO;
+using System.Linq;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Internals;
+using LiteDB.Tests.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Internals.SharedOneFilePublicationFixture;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R3Probe_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public R3Probe_Tests(ITestOutputHelper o) => _o = o;
+
+        [Theory]
+        [InlineData(null, true)]
+        [InlineData("secret", true)]
+        [InlineData(null, false)]
+        public void A_publish(string password, bool durable)
+        {
+            using var files = new SharedOneFilePublicationFixture(password);
+            var settings = files.Settings; settings.DurableCommits = durable;
+            Exception commit = null; var stopped = false;
+            using (var engine = new SharedEngine(settings))
+            using (var shared = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                shared.BeginTrans().Should().BeTrue();
+                var core = Core(engine);
+                core.Rollback().Should().BeTrue();
+                using var db = new LiteDatabase(core, disposeOnClose: false);
+                db.CheckpointSize = 0;
+                var state = State(core);
+                var failure = new IOException("another thread's failure");
+                state.AtCrashPoint = stage => { if (stage == "wal-after-durable-flush") stopped = state.BeginStop(failure); };
+                commit = Record.Exception(() => db.GetCollection("docs").Update(Row(1, 1)));
+                state.CompleteStop(failure, true);
+                try { shared.Rollback(); } catch (IOException) { }
+            }
+            using var cold = new LiteDatabase(new ConnectionString { Filename = files.Filename, Password = password });
+            var value = cold.GetCollection("docs").FindById(1)["value"].AsInt32;
+            _o.WriteLine($"pw={password} durable={durable} stopped={stopped} after reopen value={value}; commit threw: {commit?.GetType().Name} {commit?.Message}\n{commit?.StackTrace}");
+            commit.Should().BeNull();
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void B_two_file_default_threshold(bool oneFile)
+        {
+            using var file = new SeededFile(null);
+            using (var db = file.Open(ConnectionType.Direct)) db.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(0));
+            using var ev = new Ev(file.Filename);
+            int hits = 0, errors = 0;
+            using (var db = file.Open(ConnectionType.Shared, true, oneFile))
+            using (new SyncErrno(p => { if (p != file.Filename) return 0; hits++; return 5; }))
+            {
+                for (var i = 1; i <= 100; i++) try { db.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(i)); } catch (Exception e) { errors++; _o.WriteLine(e.Message); }
+                _o.WriteLine($"oneFile={oneFile} failed data syncs={hits} call errors={errors} events={string.Join(",", ev.Ids)} log={new FileInfo(file.Log).Length}");
+            }
+            (hits == 0 || ev.Ids.Count > 0).Should().BeTrue();
+        }
+
+        [Theory]
+        [InlineData(false, 1000)]
+        [InlineData(false, 1)]
+        [InlineData(true, 1)]
+        public void F_full_disk(bool oneFile, int checkpoint)
+        {
+            using var file = new SeededFile(null);
+            using (var db = file.Open(ConnectionType.Direct)) { db.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(0)); db.CheckpointSize = checkpoint; }
+            using var ev = new Ev(file.Filename);
+            int hits = 0, errors = 0;
+            using (var db = file.Open(ConnectionType.Shared, true, oneFile))
+            {
+                EngineState.SimulateProcessCrash = p => { if (p == "checkpoint-before-page-write") { hits++; throw new IOException("No space left on device", 28); } };
+                try
+                {
+                    for (var i = 1; i <= 200; i++) try { db.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(i)); } catch (Exception e) { errors++; _o.WriteLine(e.Message); }
+                    for (var i = 1; i <= 5; i++) db.GetCollection("rows").Count().Should().Be(201);
+                    _o.WriteLine($"FULL oneFile={oneFile} pragma={checkpoint} failed checkpoints={hits} call errors={errors} events={ev.Ids.Count}:{string.Join(",", ev.Ids.Distinct())} log={new FileInfo(file.Log).Length}");
+                }
+                finally { EngineState.SimulateProcessCrash = null; }
+            }
+            (hits == 0 || ev.Ids.Count > 0).Should().BeTrue();
+        }
+
+        public static IEnumerable<object[]> G() => from c in new[] { ConnectionType.Direct, ConnectionType.Shared } from p in new[] { null, "secret" } from d in new[] { true, false } from k in new[] { "update", "create", "handle", "explicit" } from w in new[] { false, true } select new object[] { c, p, d, k, w };
+        /// a real other thread stops the engine while the commit's sync (or flush) runs
+        [Theory]
+        [MemberData(nameof(G))]
+        public void G_stop_during_commit(ConnectionType c, string password, bool durable, string kind, bool finishTeardown)
+        {
+            using var file = new SeededFile(password);
+            using (var s = file.Open(ConnectionType.Direct)) { s.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(0)); s.CheckpointSize = 0; }
+            Exception e; System.Threading.Thread t = null; var stoppedAt = false;
+            var me = System.Threading.Thread.CurrentThread;
+            {
+                using var engine = c == ConnectionType.Direct ? (ILiteEngine)new LiteEngine(file.Settings(durable)) : new SharedEngine(new EngineSettings { Filename = file.Filename, Password = password, DurableCommits = durable, SharedOneFile = true, SharedLinger = 0 });
+                using var db = new LiteDatabase(engine, disposeOnClose: false);
+                LiteEngine core = engine as LiteEngine;
+                EngineState.SimulateProcessCrash = stage =>
+                {
+                    if (stage != "wal-after-durable-flush" || System.Threading.Thread.CurrentThread != me || t != null) return;
+                    core ??= Core((SharedEngine)engine);
+                    var state = State(core);
+                    t = new System.Threading.Thread(() => state.Handle(new IOException("read failed on another thread")));
+                    t.Start();
+                    stoppedAt = System.Threading.SpinWait.SpinUntil(() => state.Stopped, 5000);
+                    if (finishTeardown) t.Join(300);
+                };
+                try
+                {
+                    e = Record.Exception(() =>
+                    {
+                        if (kind == "update") db.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(1));
+                        if (kind == "create") db.GetCollection("fresh").Insert(Issue2821SavedCommit_Tests.Row(1));
+                        if (kind == "explicit") { db.BeginTrans(); db.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(1)); db.Commit(); }
+                        if (kind == "handle") { using var h = db.BeginTransaction(); h.GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(1)); h.Commit(); }
+                    });
+                }
+                finally { EngineState.SimulateProcessCrash = null; }
+                t?.Join(5000).Should().BeTrue();
+            }
+            using var r = file.Open(ConnectionType.Direct);
+            var there = r.GetCollection(kind == "create" ? "fresh" : "rows").FindById(1) != null;
+            _o.WriteLine($"G {c} pw={password} durable={durable} {kind} wait={finishTeardown} stop={stoppedAt} there={there} threw={e?.GetType().Name}:{e?.Message}");
+            stoppedAt.Should().BeTrue();
+            (e == null).Should().Be(there);
+        }
+
+        public static IEnumerable<object[]> Kinds() => from c in new[] { 0, 1, 2 } from k in new[] { "into", "index", "drop", "rename", "upload", "pragma", "bulk", "deletemany", "updatemany", "dropindex", "upsert","repo" } select new object[] { c, k };
+        [Theory]
+        [MemberData(nameof(Kinds))]
+        public void C_callers(int mode, string kind)
+        {
+            using var file = new SeededFile(null);
+            using (var s = file.Open(ConnectionType.Direct))
+            {
+                s.GetCollection("rows").Insert(Enumerable.Range(0, 5).Select(Issue2821SavedCommit_Tests.Row));
+                s.GetCollection("rows").EnsureIndex("old", "$.old");
+                s.CheckpointSize = 1;
+            }
+            Exception e;
+            var saved = false; var hits = 0;
+            var db = file.Open(mode == 0 ? ConnectionType.Direct : ConnectionType.Shared, true, mode == 1);
+            using (new SyncErrno(p => { if (p == file.Log) saved = true; if (!saved || p != file.Filename) return 0; hits++; return 5; }))
+            {
+                e = Record.Exception(() =>
+                {
+                    var rows = db.GetCollection("rows");
+                    switch (kind)
+                    {
+                        case "into": using (var r = db.Execute("SELECT $ INTO copy FROM rows")) r.ToArray(); break;
+                        case "index": rows.EnsureIndex("text").Should().BeTrue(); break;
+                        case "drop": db.DropCollection("rows").Should().BeTrue(); break;
+                        case "rename": db.RenameCollection("rows", "r2").Should().BeTrue(); break;
+                        case "upload": db.FileStorage.Upload("f", "f.bin", new MemoryStream(new byte[600000])); break;
+                        case "pragma": db.UserVersion = 9; break;
+                        case "bulk": rows.Insert(Enumerable.Range(10, 20).Select(Issue2821SavedCommit_Tests.Row)).Should().Be(20); break;
+                        case "deletemany": rows.DeleteMany("_id > 2").Should().Be(2); break;
+                        case "updatemany": rows.UpdateMany("{old: 1}", "_id > 2").Should().Be(2); break;
+                        case "dropindex": rows.DropIndex("old").Should().BeTrue(); break;
+                        case "upsert": rows.Upsert(Issue2821SavedCommit_Tests.Row(77)).Should().BeTrue(); break;
+                        case "repo": using (var r = db.Execute("INSERT INTO rows VALUES {a:1}")) r.ToArray(); break;
+                    }
+                });
+            }
+            _o.WriteLine($"{mode} {kind} hits={hits} {e?.Message}");
+            try { db.Dispose(); } catch (Exception x) { _o.WriteLine("dispose " + x.Message); }
+            using (var r = file.Open(ConnectionType.Direct))
+            {
+                var ok = kind switch {
+                    "into" => r.GetCollection("copy").Count() == 5, "drop" => !r.CollectionExists("rows"), "rename" => r.CollectionExists("r2"),
+                    "upload" => r.FileStorage.Exists("f"), "pragma" => r.UserVersion == 9, "bulk" => r.GetCollection("rows").Count() == 25,
+                    "deletemany" => r.GetCollection("rows").Count() == 3, "updatemany" => r.GetCollection("rows").Count("old = 1") == 2, _ => true };
+                ok.Should().BeTrue();
+            }
+            hits.Should().BeGreaterThan(0);
+            e.Should().BeNull();
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("secret")]
+        public void E_peers(string password)
+        {
+            using var file = new SeededFile(password);
+            file.Seed();
+            using var a = file.Open(ConnectionType.Shared);
+            using var b = file.Open(ConnectionType.Shared);
+            b.GetCollection("rows").Count().Should().Be(1);
+            for (var i = 1; i < 6; i++)
+            {
+                var saved = false; var hits = 0;
+                using (new SyncErrno(p => { if (p == file.Log) saved = true; if (!saved || p != file.Filename) return 0; hits++; return 5; }))
+                    (i % 2 == 0 ? a : b).GetCollection("rows").Insert(Issue2821SavedCommit_Tests.Row(i));
+                hits.Should().BeGreaterThan(0);
+                a.GetCollection("rows").Count().Should().Be(i + 1);
+                b.GetCollection("rows").Count().Should().Be(i + 1);
+            }
+        }
+
+        private sealed class Ev : EventListener
+        {
+            private readonly string _f; internal readonly List<string> Ids = new List<string>();
+            internal Ev(string f) => _f = f;
+            protected override void OnEventSourceCreated(EventSource s) { if (s.Name == "LiteDB.Shared") EnableEvents(s, EventLevel.Verbose); }
+            protected override void OnEventWritten(EventWrittenEventArgs e) { if (Ids != null && (e.Payload?.FirstOrDefault() as string)?.Contains(Path.GetFileName(_f ?? "?")) == true) lock (Ids) Ids.Add(e.EventId + ":" + e.EventName); }
+        }
+    }
+}

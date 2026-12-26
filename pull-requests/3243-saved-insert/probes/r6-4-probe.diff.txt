@@ -1,0 +1,48 @@
+diff --git a/LiteDB.Tests/Internals/GroupCommitFailedCheckpoint_Tests.cs b/LiteDB.Tests/Internals/GroupCommitFailedCheckpoint_Tests.cs
+index a1d7ad4f..7c911576 100644
+--- a/LiteDB.Tests/Internals/GroupCommitFailedCheckpoint_Tests.cs
++++ b/LiteDB.Tests/Internals/GroupCommitFailedCheckpoint_Tests.cs
+@@ -376,6 +376,43 @@ namespace LiteDB.Tests.Internals
+             Ids(reopened, "rows").First().Should().Be(0);
+         }
+ 
++        [Fact]
++        public async Task Probe_overlapping_directory_sync()
++        {
++            using var file = new TempFile();
++            using (var source = new TempFile())
++            using (var db = new LiteDatabase(source.Filename))
++            {
++                db.CheckpointSize = 0;
++                db.GetCollection("rows").Insert(Row(0));
++                File.WriteAllBytes(file.Filename, TempFile.ReadAllBytesShared(source.Filename));
++                File.WriteAllBytes(FileHelper.GetLogFile(file.Filename), TempFile.ReadAllBytesShared(FileHelper.GetLogFile(source.Filename)));
++            }
++            using var engine = new LiteEngine(new EngineSettings { Filename = file.Filename });
++            using var db2 = new LiteDatabase(engine, disposeOnClose: false);
++            using var held = new ManualResetEventSlim();
++            using var release = new ManualResetEventSlim();
++            using var ended = new ManualResetEventSlim();
++            Thread waiter = null;
++            engine.SimulateCrashPoint = point => { if (point == "wal-after-durable-flush" && Thread.CurrentThread == waiter) ended.Set(); };
++            NativeFileSync.SimulateDirectoryErrno = path =>
++            {
++                if (Thread.CurrentThread == waiter) { held.Set(); release.Wait(Bound).Should().BeTrue(); return 0; }
++                release.Set();
++                ended.Wait(Bound).Should().BeTrue();
++                return 5;
++            };
++            try
++            {
++                var waiting = GroupCommitBarrierGate.Run(() => { waiter = Thread.CurrentThread; db2.GetCollection("rows").Insert(Row(1)); });
++                held.Wait(Bound).Should().BeTrue();
++                var checkpointing = GroupCommitBarrierGate.Run(() => engine.Checkpoint());
++                (await Ends(checkpointing)).Should().BeAssignableTo<IOException>();
++                (await Ends(waiting)).Should().BeAssignableTo<IOException>();
++            }
++            finally { release.Set(); NativeFileSync.SimulateDirectoryErrno = null; }
++        }
++
+         private static int[] Ids(LiteDatabase db, string name) =>
+             db.GetCollection(name).Query().OrderBy("_id").ToArray().Select(x => x["_id"].AsInt32).ToArray();
+ 

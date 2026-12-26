@@ -1,0 +1,188 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using FluentAssertions;
+using LiteDB.Engine;
+using Xunit;
+
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ProbeR7Disk_Tests
+    {
+        [Theory]
+        [InlineData(null, 4, false)] [InlineData("secret", 4, false)] [InlineData(null, 2, false)] [InlineData("secret", 2, false)] [InlineData(null, 1, false)] [InlineData("secret", 1, false)]
+        [InlineData(null, 2, true)] [InlineData("secret", 2, true)] [InlineData(null, 4, true)] [InlineData("secret", 4, true)]
+        public void Full(string pw, int syncs, bool durable)
+        {
+            const string dir = "/tmp/r7mnt/";
+            var bad = new List<string>();
+            var lines = new List<string>();
+            for (var free = 0; free < 30; free++)
+            {
+                foreach (var f in Directory.GetFiles(dir)) File.Delete(f);
+                var s = new EngineSettings { Filename = dir + "t.db", Password = pw, DurableCommits = durable, CheckpointSyncs = syncs, CheckpointSyncsExperimental = syncs != 4 };
+                using (var seed = new LiteDatabase(new LiteEngine(s))) { seed.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 0 }); seed.CheckpointSize = 1; }
+                Exception error; string stack = null;
+                using (var engine = new LiteEngine(s))
+                using (var db = new LiteDatabase(engine, disposeOnClose: false))
+                {
+                    db.GetCollection("rows").Count();
+                    using (var fill = new FileStream(dir + "fill", FileMode.Create, FileAccess.Write, FileShare.None, 1))
+                    {
+                        var b = new byte[4096];
+                        try { while (true) fill.Write(b, 0, 4096); } catch (IOException) { }
+                        fill.SetLength(Math.Max(0, fill.Length / 4096 * 4096 - free * 4096));
+                    }
+                    error = Record.Exception(() => db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 }));
+                    stack = (error ?? engine.GetType().GetField("_state", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(engine) switch { EngineState st => st.Failure, _ => null })?.ToString();
+                }
+                File.Delete(dir + "fill");
+                bool found;
+                using (var db = new LiteDatabase(new LiteEngine(s))) found = db.GetCollection("rows").FindById(1) != null;
+                var line = $"pw={pw} syncs={syncs} dur={durable} free={free} err={error?.Message.Split('\n')[0]} found={found} buf={stack?.Contains("FlushLogBuffer")} ckpt={stack?.Contains("TryCheckpointCore")}";
+                lines.Add(line);
+                if ((error == null) != found) bad.Add(line);
+            }
+            File.AppendAllLines("/tmp/r7-disk.log", lines);
+            bad.Should().BeEmpty();
+        }
+
+        [Theory]
+        [InlineData(null, false, true)] [InlineData("secret", false, true)] [InlineData(null, true, true)] [InlineData("secret", true, true)]
+        [InlineData(null, false, false)] [InlineData("secret", false, false)] [InlineData(null, true, false)] [InlineData("secret", true, false)]
+        public void FullShared(string pw, bool durable, bool one)
+        {
+            const string dir = "/tmp/r7mnt/";
+            var bad = new List<string>(); var lines = new List<string>();
+            for (var free = 0; free < 30; free++)
+            {
+                LiteDatabase.ReleaseIdle(dir + "t.db");
+                foreach (var f in Directory.GetFiles(dir)) File.Delete(f);
+                ConnectionString C(ConnectionType c) { var x = new ConnectionString { Filename = dir + "t.db", Password = pw, DurableCommits = durable, Connection = c }; if (c == ConnectionType.Shared && !one) x.SharedOneFile = false; return x; }
+                using (var seed = new LiteDatabase(C(ConnectionType.Direct))) { seed.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 0 }); seed.CheckpointSize = 1; }
+                Exception error, next;
+                using (var db = new LiteDatabase(C(ConnectionType.Shared)))
+                {
+                    db.GetCollection("rows").Count();
+                    using (var fill = new FileStream(dir + "fill", FileMode.Create, FileAccess.Write, FileShare.None, 1))
+                    {
+                        var b = new byte[4096];
+                        try { while (true) fill.Write(b, 0, 4096); } catch (IOException) { }
+                        fill.SetLength(Math.Max(0, fill.Length / 4096 * 4096 - free * 4096));
+                    }
+                    error = Record.Exception(() => db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 1 }));
+                    File.Delete(dir + "fill");
+                    next = Record.Exception(() => db.GetCollection("rows").Insert(new BsonDocument { ["_id"] = 2 }));
+                }
+                LiteDatabase.ReleaseIdle(dir + "t.db");
+                string found;
+                using (var db = new LiteDatabase(C(ConnectionType.Direct))) found = string.Join(",", db.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32));
+                var line = $"SHARED pw={pw} one={one} dur={durable} free={free} err={error?.Message.Split('\n')[0]} next={next?.Message.Split('\n')[0]} found={found}";
+                lines.Add(line);
+                if ((error == null) != found.Contains("1") || next != null || !found.Contains("2")) bad.Add(line);
+            }
+            File.AppendAllLines("/tmp/r7-disk.log", lines);
+            bad.Should().BeEmpty();
+        }
+    }
+}
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using FluentAssertions;
+using LiteDB.Engine;
+using LiteDB.Tests.Engine;
+using Xunit;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ProbeR7_Tests
+    {
+        static BsonDocument R(int id) => (BsonDocument)typeof(Issue2821SavedCommit_Tests).GetMethod("Row", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic).Invoke(null, new object[] { id });
+
+        static void Do(LiteDatabase db, string kind, int id)
+        {
+            if (kind == "auto") db.GetCollection("rows").Insert(R(id));
+            else if (kind == "explicit")
+            {
+                db.BeginTrans();
+                db.GetCollection("rows").Insert(R(id));
+                db.Commit().Should().BeTrue();
+            }
+            else
+            {
+                using var t = db.BeginTransaction();
+                t.GetCollection("rows").Insert(R(id));
+                t.Commit();
+                t.State.Should().Be(LiteTransactionState.Committed);
+            }
+        }
+
+        public static TheoryData<ConnectionType, bool, bool, string, string, string> Cases()
+        {
+            var d = new TheoryData<ConnectionType, bool, bool, string, string, string>();
+            foreach (var c in new[] { (ConnectionType.Direct, true), (ConnectionType.Shared, true), (ConnectionType.Shared, false) })
+            foreach (var durable in new[] { true, false })
+            foreach (var pw in new[] { null, "secret" })
+            foreach (var kind in new[] { "auto", "explicit", "handle" })
+            foreach (var f in new[] { "interrupt", "interrupt+eio", "bufferflush", "bufferflush+interrupt" })
+                if (!(durable && f.StartsWith("buffer"))) d.Add(c.Item1, c.Item2, durable, pw, kind, f);
+            return d;
+        }
+
+        [Theory]
+        [MemberData(nameof(Cases))]
+        public void Probe(ConnectionType c, bool one, bool durable, string pw, string kind, string f)
+        {
+            using var file = new SeededFile(pw);
+            file.Seed();
+            Exception error = null, next = null;
+            var hits = 0;
+            var interrupted = false;
+            var thread = new Thread(() =>
+            {
+                using var db = file.Open(c, durable, one);
+                var armed = false; var saved = false;
+                db.GetCollection("rows").Count();
+                NativeFileSync.SimulateErrno = p =>
+                {
+                    if (p == file.Log) saved = true;
+                    if (!armed || !saved || p != file.Filename || !f.StartsWith("interrupt") || hits > 0) return 0;
+                    hits++;
+                    Thread.CurrentThread.Interrupt();
+                    return f == "interrupt+eio" ? 5 : 0;
+                };
+                EngineState.SimulateProcessCrash = p =>
+                {
+                    if (!armed || p != "log-before-buffer-flush" || !f.StartsWith("buffer") || hits > 0) return;
+                    hits++;
+                    if (f.EndsWith("interrupt")) Thread.CurrentThread.Interrupt();
+                    throw new IOException("No space left on device");
+                };
+                try
+                {
+                    armed = true;
+                    error = Record.Exception(() => Do(db, kind, 1));
+                    armed = false;
+                    try { Thread.Sleep(1); } catch (ThreadInterruptedException) { interrupted = true; }
+                }
+                finally { NativeFileSync.SimulateErrno = null; EngineState.SimulateProcessCrash = null; }
+                next = Record.Exception(() => Do(db, "auto", 2));
+            });
+            thread.Start();
+            thread.Join(60000).Should().BeTrue("no hang");
+            var ids = new int[0];
+            using (var db = file.Open(ConnectionType.Direct)) ids = db.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32).ToArray();
+            var s = $"hits={hits} intr={interrupted} err={error?.GetType().Name}:{error?.Message} next={next?.GetType().Name}:{next?.Message} ids={string.Join(",", ids)}";
+            File.AppendAllText("/tmp/r7-probe.log", $"{c} one={one} dur={durable} pw={pw} {kind} {f}: {s}\n");
+            ((error == null) == ids.Contains(1)).Should().BeTrue(s);
+            ((next == null) == ids.Contains(2)).Should().BeTrue(s);
+            if (f.Contains("interrupt") && hits > 0) interrupted.Should().BeTrue(s);
+        }
+    }
+}

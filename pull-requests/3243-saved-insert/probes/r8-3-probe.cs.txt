@@ -1,0 +1,73 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using LiteDB.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R8Probe_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public R8Probe_Tests(ITestOutputHelper o) => _o = o;
+        static T Field<T>(object v, string n) => (T)v.GetType().GetField(n, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(v);
+
+        [Theory]
+        [InlineData("data", false)]
+        [InlineData("log", false)]
+        [InlineData("data", true)]
+        [InlineData("log", true)]
+        public void Header(string which, bool durable)
+        {
+            using var file = new SeededFile(null);
+            using (var db = file.Open(ConnectionType.Direct)) db.CheckpointSize = 1;
+            using var engine = new LiteEngine(file.Settings(durable));
+            using var d = new LiteDatabase(engine, disposeOnClose: false);
+            var hits = 0;
+            Exception insert, next;
+            using (new SyncErrno(p => p == (which == "data" ? file.Filename : file.Log) && ++hits > 0 ? 5 : 0))
+            {
+                insert = Record.Exception(() => d.GetCollection("rows").Insert(Row(1)));
+                next = Record.Exception(() => d.GetCollection("rows").Insert(Row(2)));
+            }
+            _o.WriteLine($"{which} durable={durable} hits={hits} unproven={Field<bool>(Field<DiskService>(engine, "_disk"), "_dataHeaderUnproven")}\n insert={insert?.Message}\n next={next?.Message}");
+        }
+
+        [Theory]
+        [InlineData("secret")]
+        [InlineData(null)]
+        public void Loss(string password)
+        {
+            using var file = new SeededFile(password);
+            using var image = new SeededFile(password);
+            file.Seed();
+            var rewrites = 0; var stack = "";
+            using (var engine = new LiteEngine(file.Settings(false)))
+            using (var d = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                d.CheckpointSize = 0;
+                d.GetCollection("rows").Insert(Row(1));
+                Field<DiskService>(engine, "_disk").LogRewritten = (p, all) => rewrites++;
+                Exception cp;
+                using (new SyncErrno(p => { if (p != file.Log) return 0; if (stack == "") stack = Environment.StackTrace; return 5; }))
+                    cp = Record.Exception(() => engine.Checkpoint());
+                _o.WriteLine($"password={password} rewrites={rewrites} checkpoint={cp?.Message}\n{string.Join("\n", stack.Split('\n').Where(l => l.Contains("LiteDB.Engine")).Select(l => l.Split(" in ")[0]))}");
+            }
+            var lost = new FileInfo(file.Log).Length; // what the failed sync covered, if nobody writes it again
+            using (var engine = new LiteEngine(file.Settings(true)))
+            using (var d = new LiteDatabase(engine, disposeOnClose: false))
+            {
+                d.GetCollection("rows").Insert(Row(2)); // acknowledged after successful syncs
+                File.WriteAllBytes(image.Filename, TempFile.ReadAllBytesShared(file.Filename));
+                var log = TempFile.ReadAllBytesShared(file.Log);
+                if (rewrites == 0) Array.Clear(log, 8192, (int)lost - 8192);
+                File.WriteAllBytes(image.Log, log);
+            }
+            using var after = image.Open(ConnectionType.Direct);
+            _o.WriteLine("after power loss: " + string.Join(",", after.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)));
+        }
+    }
+}

@@ -1,0 +1,52 @@
+using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Reflection; using System.Threading;
+using FluentAssertions; using LiteDB.Engine; using LiteDB.Tests.Engine; using Xunit; using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class ProbeR6_Tests
+    {
+        private readonly ITestOutputHelper _o; public ProbeR6_Tests(ITestOutputHelper o) => _o = o;
+        static EngineState State(LiteEngine e) => (EngineState)typeof(LiteEngine).GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(e);
+        class FlushLog : MemoryStream { public Func<bool> Fail = () => false; public int Flushes; public override void Flush() { Flushes++; if (Fail()) throw new IOException("flush: disk full"); base.Flush(); } }
+
+        [Theory] [InlineData(1,false)] [InlineData(2,false)] [InlineData(3,false)] [InlineData(4,false)] [InlineData(1,true)] [InlineData(2,true)] [InlineData(3,true)] [InlineData(4,true)]
+        public void StreamLog(int nth, bool durable)
+        {
+            var data = new MemoryStream(); var log = new FlushLog();
+            using (var s = new LiteDatabase(new LiteEngine(new EngineSettings { DataStream = data, LogStream = log }))) { s.GetCollection("rows").Insert(Row(0)); s.CheckpointSize = 1; }
+            var e = new LiteEngine(new EngineSettings { DataStream = data, LogStream = log, DurableCommits = durable });
+            var db = new LiteDatabase(e, disposeOnClose: false);
+            var cp = false; var n = 0; e.CheckpointStage = _ => cp = true;
+            log.Fail = () => cp && ++n >= nth;
+            var ex = Record.Exception(() => db.GetCollection("rows").Insert(Row(1)));
+            log.Fail = () => false; var calls = n; 
+            var next = Record.Exception(() => db.GetCollection("rows").Count());
+            using var r = new LiteDatabase(new LiteEngine(new EngineSettings { DataStream = new MemoryStream(data.ToArray()), LogStream = new MemoryStream(log.ToArray()) }));
+            _o.WriteLine($"durable={durable} nth={nth} calls={calls} insert={ex?.Message ?? "saved"} next={next?.Message} reopened={string.Join(",", r.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32))}");
+        }
+
+        [Fact] public void GroupSyncFailsBesideDispose()
+        {
+            using var file = new SeededFile(null); file.Seed();
+            using var e = new LiteEngine(file.Settings(true)); using var db = new LiteDatabase(e, disposeOnClose: false);
+            db.CheckpointSize = 0;
+            for (var i = 0; i < 6; i++) { db.GetCollection("rows").Update(Row(0)); db.GetCollection("rows").Upsert(Row(3)); }
+            var writer = Thread.CurrentThread; var done = new ManualResetEventSlim(); Thread close = null; byte[] at = null; var syncs = 0; var stages = new List<string>();
+            db.CheckpointSize = 1000;
+            e.CheckpointStage = s => { lock (stages) stages.Add(s); if (s == "before-commit-lock") done.Wait(10000); };
+            using (new SyncErrno(p => {
+                if (p != file.Log) return 0;
+                if (Thread.CurrentThread != writer) { syncs++; return 0; }
+                close = new Thread(() => Record.Exception(e.Dispose)); close.Start();
+                SpinWait.SpinUntil(() => State(e).Disposed, 10000); Thread.Sleep(200);
+                at = TempFile.ReadAllBytesShared(file.Log); return 5; }))
+            {
+                var ex = Record.Exception(() => db.GetCollection("rows").Insert(Row(1))); done.Set();
+                close.Join(20000); var after = TempFile.ReadAllBytesShared(file.Log);
+                _o.WriteLine($"insert={ex?.GetType().Name}:{ex?.Message}\nlog {at.Length}->{after.Length} same={at.SequenceEqual(after)} closeSyncs={syncs} stages={string.Join(",", stages)}");
+            }
+            using var r = file.Open(ConnectionType.Direct); _o.WriteLine("rows " + string.Join(",", r.GetCollection("rows").FindAll().Select(x => x["_id"].AsInt32)));
+        }
+    }
+}

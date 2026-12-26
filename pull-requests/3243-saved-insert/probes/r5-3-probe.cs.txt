@@ -1,0 +1,76 @@
+using System;
+using System.Linq;
+using System.Threading;
+using LiteDB.Engine;
+using LiteDB.Tests.Engine;
+using Xunit;
+using Xunit.Abstractions;
+using static LiteDB.Tests.Issues.Issue2821SavedCommit_Tests;
+namespace LiteDB.Tests.Issues
+{
+    [Collection(NativeFileSyncCollection.Name)]
+    public class R53Probe_Tests
+    {
+        private readonly ITestOutputHelper _o;
+        public R53Probe_Tests(ITestOutputHelper o) => _o = o;
+        static void On(Action a) { Exception e = null; var t = new Thread(() => { try { a(); } catch (Exception x) { e = x; } }); t.Start(); t.Join(); if (e != null) throw e; }
+
+        [Theory]
+        [InlineData("write")]
+        [InlineData("explicit")]
+        public void LegacyClose(string kind)
+        {
+            using var file = new SeededFile(null);
+            using (var d = file.Open(ConnectionType.Direct)) d.GetCollection("rows").Insert(Row(0)); // CHECKPOINT stays 1000
+            using var ev = new CheckpointEvents(file.Filename);
+            var hits = 0;
+            using (var db = file.Open(ConnectionType.Shared, durable: false, oneFile: false))
+            using (new SyncErrno(p => p == file.Log && ++hits > 0 ? 5 : 0))
+            {
+                var e = Record.Exception(() =>
+                {
+                    if (kind == "explicit") db.BeginTrans();
+                    db.GetCollection("rows").Insert(Enumerable.Range(1, 80).Select(Row));
+                    if (kind == "explicit") db.Commit();
+                });
+                _o.WriteLine($"{kind} hits={hits} ex={e?.Message ?? "none"} events={string.Join("|", ev.Messages)}");
+                hits = 0;
+                e = Record.Exception(() => db.GetCollection("rows").FindById(1));
+                _o.WriteLine($"next read hits={hits} ex={e?.Message ?? "none"}");
+            }
+        }
+
+        [Theory]
+        [InlineData(ConnectionType.Direct, "noop", true)]
+        [InlineData(ConnectionType.Shared, "noop", true)]
+        [InlineData(ConnectionType.Shared, "noop", false)]
+        [InlineData(ConnectionType.Direct, "read", true)]
+        [InlineData(ConnectionType.Shared, "read", true)]
+        public void Noop(ConnectionType c, string kind, bool oneFile)
+        {
+            using var file = new SeededFile(null);
+            file.Seed();
+            using var ev = new CheckpointEvents(file.Filename);
+            using var db = file.Open(c, durable: false, oneFile: oneFile);
+            db.GetCollection("rows").Insert(Enumerable.Range(100, 5).Select(Row));
+            var reader = db.GetCollection("rows").FindAll().GetEnumerator();
+            reader.MoveNext();
+            for (var i = 1; i < 6; i++) { var k = i; On(() => db.GetCollection("rows").Insert(Row(k))); }
+            var armed = true; var hits = 0;
+            reader.Dispose();
+            _o.WriteLine("log " + new System.IO.FileInfo(file.Log).Length);
+            using (new SyncErrno(p => { if (!armed || p != file.Log) return 0; hits++; armed = false; return 5; }))
+            {
+                var e = Record.Exception(() =>
+                {
+                    if (kind == "noop") db.GetCollection("rows").Delete(4711);
+                    else { db.BeginTrans(); db.GetCollection("rows").Count(); db.Commit(); }
+                });
+                _o.WriteLine($"{c} {kind} hits={hits} ex={e?.Message}");
+                _o.WriteLine("events: " + string.Join("|", ev.Messages));
+                var n = Record.Exception(() => db.GetCollection("rows").Count());
+                _o.WriteLine("next: " + n?.Message);
+            }
+        }
+    }
+}
