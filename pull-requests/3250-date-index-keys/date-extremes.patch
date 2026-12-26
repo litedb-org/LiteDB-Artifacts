@@ -1,0 +1,2341 @@
+From 258522504c3ee639b18f84477fd6c64863dc2cf0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 08:20:52 +0000
+Subject: [PATCH] Make the index keys of DateTime.MinValue and MaxValue the
+ same in every time zone
+
+They mean "no date", but their keys were local times of the machine that wrote
+them. Files of revision 1 and 2 are corrected at their first writable open; until
+then queries do not use an index with wrong keys, and an _id is found under any.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .github/safety/markers.json                   |   4 +-
+ .../ComputedIndexMigrationFaults_Tests.cs     |   2 +-
+ .../RepeatedLocalHour_DateIndexes_Tests.cs    |   2 +-
+ .../RepeatedLocalHour_DateLimits_Tests.cs     | 189 ++++++++++
+ .../RepeatedLocalHour_OutdatedDates_Tests.cs  | 355 ++++++++++++++++++
+ .../RepeatedLocalHour_PendingDates_Tests.cs   | 175 +++++++++
+ .../RepeatedLocalHour_PendingIds_Tests.cs     | 230 ++++++++++++
+ .../RepeatedLocalHour_StaleKeys_Tests.cs      |   4 +-
+ LiteDB.Tests/Utils/LocalZone.cs               |   3 +
+ LiteDB/Document/BsonValue.DecodedDateTime.cs  |  23 +-
+ LiteDB/Document/DateText.cs                   |  30 +-
+ LiteDB/Document/Expression/Methods/Date.cs    |   2 +-
+ .../Parser/BsonExpressionOperators.cs         |   2 +-
+ LiteDB/Document/Json/JsonWriter.cs            |   2 +-
+ LiteDB/Engine/Engine/Collection.cs            |   2 +
+ LiteDB/Engine/Engine/Delete.cs                |  14 +-
+ LiteDB/Engine/Engine/Index.cs                 |   2 +
+ .../Engine/Engine/IndexMigration.Computed.cs  |  12 +-
+ LiteDB/Engine/Engine/IndexMigration.cs        |  11 +-
+ .../Engine/Engine/IndexMigrationStaleKeys.cs  |  69 ++--
+ LiteDB/Engine/Engine/Insert.cs                |   4 +
+ LiteDB/Engine/Engine/Update.cs                |   4 +-
+ LiteDB/Engine/Engine/Upsert.cs                |   2 +
+ LiteDB/Engine/EnginePragmas.cs                |  11 +-
+ .../Query/IndexQuery/IndexOutdatedPrimary.cs  |  31 ++
+ LiteDB/Engine/Query/Pipeline/BasePipe.cs      |   5 +-
+ LiteDB/Engine/Query/QueryExecutor.cs          |   2 +-
+ .../Engine/Query/QueryOptimization.Index.cs   |  22 ++
+ LiteDB/Engine/Query/QueryOptimization.cs      |  11 +-
+ LiteDB/Engine/Services/IndexDateKeys.cs       | 256 +++++++++++++
+ LiteDB/Engine/SystemCollections/SysFileCsv.cs |   2 +-
+ docs/collation-runtime-compatibility.md       |  45 ++-
+ docs/connection-string-parsing.md             |   2 +-
+ docs/release-notes.md                         |  52 +--
+ docs/rules/compatibility.md                   |   9 +-
+ docs/storage-stack-safety.md                  |   2 +-
+ 36 files changed, 1463 insertions(+), 130 deletions(-)
+ create mode 100644 LiteDB.Tests/Engine/RepeatedLocalHour_DateLimits_Tests.cs
+ create mode 100644 LiteDB.Tests/Engine/RepeatedLocalHour_OutdatedDates_Tests.cs
+ create mode 100644 LiteDB.Tests/Engine/RepeatedLocalHour_PendingDates_Tests.cs
+ create mode 100644 LiteDB.Tests/Engine/RepeatedLocalHour_PendingIds_Tests.cs
+ create mode 100644 LiteDB/Engine/Query/IndexQuery/IndexOutdatedPrimary.cs
+ create mode 100644 LiteDB/Engine/Services/IndexDateKeys.cs
+
+diff --git a/.github/safety/markers.json b/.github/safety/markers.json
+index 5c7749c..14492d4 100644
+--- a/.github/safety/markers.json
++++ b/.github/safety/markers.json
+@@ -405,7 +405,7 @@
+       "doc": "docs/collation-runtime-compatibility.md",
+       "gate": "advisory",
+       "gateReason": "No PR smoke target reaches it yet; reached by the listed xUnit tests, which do not record markers.",
+-      "reason": "A revision 1 file whose computed indexes cannot be rebuilt opens without using them instead of being refused."
++      "reason": "A revision 1 or 2 file whose indexes cannot be rebuilt opens without using outdated ones instead of being refused."
+     },
+     {
+       "name": "refusal:index-migration-duplicate-key",
+@@ -448,7 +448,7 @@
+       "doc": "docs/collation-runtime-compatibility.md",
+       "gate": "advisory",
+       "gateReason": "No PR smoke target reaches it yet; reached by the listed xUnit tests, which do not record markers.",
+-      "reason": "An index migration that would exceed LIMIT_SIZE is rejected without writing migration changes; a file of index revision 1 still opens."
++      "reason": "An index migration that would exceed LIMIT_SIZE is rejected without writing migration changes; a file of index revision 1 or 2 still opens."
+     },
+     {
+       "name": "refusal:legacy-tail-after-publication",
+diff --git a/LiteDB.Tests/Engine/ComputedIndexMigrationFaults_Tests.cs b/LiteDB.Tests/Engine/ComputedIndexMigrationFaults_Tests.cs
+index 1e7c5cf..5d3c6c0 100644
+--- a/LiteDB.Tests/Engine/ComputedIndexMigrationFaults_Tests.cs
++++ b/LiteDB.Tests/Engine/ComputedIndexMigrationFaults_Tests.cs
+@@ -46,7 +46,7 @@ namespace LiteDB.Tests.Engine
+                         var settings = new ConnectionString { Filename = file.Filename, Connection = shared };
+                         using (var other = new LiteDatabase(settings)) other.GetCollection("other").Insert(new BsonDocument());
+                         using var db = new LiteDatabase(settings);
+-                        try { reachable[revision - 1] += db.GetCollection("rows").FindAll().Count(); }
++                        try { reachable[revision == EnginePragmas.INDEX_ORDER_VERSION ? 0 : 1] += db.GetCollection("rows").FindAll().Count(); }
+                         catch (LiteException ex) when (ex.ErrorCode == LiteException.CHECKSUM_MISMATCH) { }
+                     }
+                 }
+diff --git a/LiteDB.Tests/Engine/RepeatedLocalHour_DateIndexes_Tests.cs b/LiteDB.Tests/Engine/RepeatedLocalHour_DateIndexes_Tests.cs
+index 9703220..321f888 100644
+--- a/LiteDB.Tests/Engine/RepeatedLocalHour_DateIndexes_Tests.cs
++++ b/LiteDB.Tests/Engine/RepeatedLocalHour_DateIndexes_Tests.cs
+@@ -9,7 +9,7 @@ using Xunit;
+ 
+ namespace LiteDB.Tests.Engine
+ {
+-    /// <summary>Index keys that depend on the local zone: DateTime.MinValue and MaxValue, and parts of dates.</summary>
++    /// <summary>Index keys of DateTime.MinValue and MaxValue, and of parts of dates, which depend on the local zone.</summary>
+     public partial class RepeatedLocalHour_Tests
+     {
+         /// <summary>A key kept the ticks of MaxValue in the file, but lost those below a millisecond when it was read east of UTC.</summary>
+diff --git a/LiteDB.Tests/Engine/RepeatedLocalHour_DateLimits_Tests.cs b/LiteDB.Tests/Engine/RepeatedLocalHour_DateLimits_Tests.cs
+new file mode 100644
+index 0000000..4cc007a
+--- /dev/null
++++ b/LiteDB.Tests/Engine/RepeatedLocalHour_DateLimits_Tests.cs
+@@ -0,0 +1,189 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using FluentAssertions;
++using LiteDB.Engine;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>DateTime.MinValue and MaxValue mean "no date" in every zone, so a file can move between machines.</summary>
++    public partial class RepeatedLocalHour_Tests
++    {
++        private static readonly DateTime[] _ends =
++        {
++            DateTime.MinValue, new DateTime(1, 1, 1, 3, 0, 0, DateTimeKind.Utc), new DateTime(1, 1, 1, 20, 0, 0, DateTimeKind.Utc),
++            new DateTime(2020, 7, 1, 0, 0, 0, DateTimeKind.Utc),
++            new DateTime(9999, 12, 31, 5, 0, 0, DateTimeKind.Utc), new DateTime(9999, 12, 31, 23, 30, 0, DateTimeKind.Utc), DateTime.MaxValue
++        };
++
++        /// <summary>The key under which an earlier revision stored a date of a machine with this UTC offset.</summary>
++        private static DateTime OldKey(DateTime date, int offset) =>
++            date == DateTime.MinValue ? offset < 0 ? DateTime.SpecifyKind(date, DateTimeKind.Utc).AddHours(-offset) : date :
++            date == DateTime.MaxValue ? offset > 0 ? new DateTime(9999, 12, 31, 23, 59, 59, 999, DateTimeKind.Utc).AddHours(-offset) : date : date;
++
++        private static BsonDocument EndRow(int id, DateTime date) => new BsonDocument
++        {
++            ["_id"] = id, ["t"] = date, ["doc"] = new BsonDocument { ["t"] = date }, ["list"] = new BsonArray { date },
++            ["a_long_member_name_for_the_compact_format"] = 1, ["another_long_member_name_for_the_compact_format"] = 1
++        };
++
++        private static readonly string[] _endPaths = { "$.t", "$.doc", "$.list", "$.doc.t" };
++
++        /// <summary>Writes the documents with the keys that an earlier revision gave them.</summary>
++        private static void CreateOldEnds(string filename, string password, byte revision, bool computed, params (DateTime Date, int Offset)[] rows)
++        {
++            using (var engine = new LiteEngine(new EngineSettings { Filename = filename, Password = password }))
++            {
++                foreach (var path in _endPaths) engine.EnsureIndex("rows", path.Substring(2).Replace('.', '_'), BsonExpression.Create(path), true);
++                engine.EnsureIndex("rows", "same", "$.another_long_member_name_for_the_compact_format", false);
++                if (computed) engine.EnsureIndex("rows", "computed", "[$.t]", false);
++                engine.Insert("rows", rows.Select((x, i) => EndRow(i, OldKey(x.Date, x.Offset))), BsonAutoId.Int32);
++                for (var i = 0; i < rows.Length; i++) OrderedIndexFixtures.ReplaceDocument(engine, "rows", EndRow(i, rows[i].Date));
++                engine.Checkpoint();
++            }
++            OrderedIndexFixtures.SetRevision(filename, password, revision);
++        }
++
++        /// <summary>Every query must see the dates in the order of <paramref name="expected"/>, by index or not.</summary>
++        private static void AssertEnds(LiteDatabase db, DateTime[] expected, string plan)
++        {
++            var rows = db.GetCollection("rows");
++            int[] Ids(IEnumerable<BsonDocument> found) => found.Select(x => x["_id"].AsInt32).ToArray();
++            var all = Enumerable.Range(0, expected.Length).Where(i => i == 0 || expected[i] != expected[i - 1]).ToArray();
++
++            foreach (var path in _endPaths)
++            {
++                BsonValue Key(DateTime date) => path == "$.doc" ? new BsonDocument { ["t"] = date } : path == "$.list" ? new BsonArray { date } : new BsonValue(date);
++                foreach (var i in all)
++                {
++                    var same = Enumerable.Range(0, expected.Length).Where(x => expected[x] == expected[i]).ToArray();
++                    var query = rows.Query().Where(BsonExpression.Create(path + " = @0", Key(expected[i])));
++                    if (plan != null) query.GetPlan()["index"]["name"].AsString.Should().Be(plan == "" ? path.Substring(2).Replace('.', '_') : plan);
++                    Ids(query.ToEnumerable()).Should().BeEquivalentTo(same, "{0} = {1:o}", path, expected[i]);
++                    Ids(rows.Find(BsonExpression.Create(path + " < @0", Key(expected[i])))).Should().BeEquivalentTo(Enumerable.Range(0, same[0]), "{0} < {1:o}", path, expected[i]);
++                    Ids(rows.Find(BsonExpression.Create(path + " >= @0", Key(expected[i])))).Should().BeEquivalentTo(Enumerable.Range(same[0], expected.Length - same[0]));
++                }
++                var ordered = Ids(rows.Query().OrderBy(path).ToEnumerable());
++                ordered.Select(x => expected[x]).Should().Equal(expected, path);
++                db.Execute("SELECT { c: COUNT(*) } FROM rows GROUP BY " + path).ToList().Should().HaveCount(all.Length);
++            }
++            var ends = db.Execute("SELECT { a: MIN(*.t), b: MAX(*.t) } FROM rows").Single();
++            ends["a"].Should().Be(new BsonValue(expected.First()));
++            ends["b"].Should().Be(new BsonValue(expected.Last()));
++        }
++
++        public static IEnumerable<object[]> OldEnds() =>
++            from x in new[] { ("UTC", 2, null, 1), ("UTC", -5, Password, 1), ("America/New_York", 2, null, 2), ("Europe/Moscow", -5, null, 1), ("Europe/Vienna", 11, null, 2) }
++            from computed in new[] { false, true }
++            select new object[] { x.Item1, x.Item2, x.Item3, x.Item4, computed };
++
++        [Theory]
++        [MemberData(nameof(OldEnds))]
++        public void Opening_an_earlier_revision_corrects_the_ends_of_the_range(string zone, int offset, string password, int revision, bool computed)
++        {
++            using var local = new LocalZone(zone);
++            using var file = new TempFile();
++            CreateOldEnds(file.Filename, password, (byte)revision, computed, _ends.Select(x => (x, offset)).ToArray());
++            var settings = new ConnectionString { Filename = file.Filename, Password = password };
++
++            // it still opens for reading, and does not trust these keys
++            using (var db = new LiteDatabase(new ConnectionString { Filename = file.Filename, Password = password, ReadOnly = true }))
++            {
++                OrderedIndexFixtures.Pending(db).Should().BeTrue();
++                AssertEnds(db, _ends, "_id");
++                db.GetCollection("rows").Query().Where("$.another_long_member_name_for_the_compact_format = 1").GetPlan()["index"]["name"].AsString.Should().Be("same");
++            }
++
++            for (var open = 0; open < 2; open++)
++            {
++                using var db = new LiteDatabase(settings);
++                OrderedIndexFixtures.Pending(db).Should().BeFalse();
++                AssertEnds(db, _ends, "");
++                var rows = db.GetCollection("rows");
++                foreach (var date in _ends) rows.Invoking(x => x.Insert(EndRow(100, date))).Should().Throw<LiteException>().Where(x => x.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++                rows.UpdateMany("{ n: 1 }", "1 = 1").Should().Be(_ends.Length);
++            }
++            OrderedIndexFixtures.Revision(file.Filename, password).Should().Be(EnginePragmas.INDEX_ORDER_VERSION);
++        }
++
++        /// <summary>Two machines could store "no date" twice in a unique index. The file must stay usable.</summary>
++        [Fact]
++        public void A_value_stored_twice_postpones_the_correction()
++        {
++            using var local = new LocalZone("Europe/Vienna");
++            using var file = new TempFile();
++            var dates = new[] { DateTime.MinValue, new DateTime(2020, 7, 1, 0, 0, 0, DateTimeKind.Utc), DateTime.MaxValue, DateTime.MaxValue };
++            CreateOldEnds(file.Filename, null, EnginePragmas.INDEX_ORDERED_VERSION, false, (dates[0], 0), (dates[1], 0), (dates[2], 1), (dates[3], 0));
++
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                OrderedIndexFixtures.Pending(db).Should().BeTrue();
++                AssertEnds(db, dates, "_id");
++                db.GetCollection("rows").Delete(3).Should().BeTrue();
++            }
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                OrderedIndexFixtures.Pending(db).Should().BeFalse();
++                AssertEnds(db, dates.Take(3).ToArray(), "");
++            }
++        }
++
++        [Fact]
++        public void A_file_and_its_json_can_move_between_zones()
++        {
++            using var file = new TempFile();
++            var json = "";
++            using (new LocalZone("Europe/Moscow"))
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                var rows = db.GetCollection("rows");
++                foreach (var path in _endPaths) rows.EnsureIndex(path.Substring(2).Replace('.', '_'), path, true);
++                rows.Insert(_ends.Select((x, i) => EndRow(i, x)));
++                db.GetCollection("ids").Insert(_ends.Select((x, i) => new BsonDocument { ["_id"] = x, ["n"] = i }));
++                json = JsonSerializer.Serialize(new BsonArray(_ends.Select(x => new BsonValue(x))));
++            }
++
++            foreach (var zone in new[] { "UTC", "America/New_York", "Europe/Vienna", "Australia/Lord_Howe", "Europe/Moscow" })
++            {
++                using var local = new LocalZone(zone);
++                using var db = new LiteDatabase(file.Filename);
++                AssertEnds(db, _ends, "");
++                var ids = db.GetCollection("ids");
++                ids.Query().OrderBy("_id").ToEnumerable().Select(x => x["n"].AsInt32).Should().Equal(Enumerable.Range(0, _ends.Length));
++                for (var i = 0; i < _ends.Length; i++)
++                {
++                    ids.FindById(_ends[i])["n"].AsInt32.Should().Be(i);
++                    ids.Update(new BsonDocument { ["_id"] = _ends[i], ["n"] = i }).Should().BeTrue();
++                }
++                BsonSerializer.Serialize(new BsonDocument { ["x"] = JsonSerializer.Deserialize(json) })
++                    .Should().Equal(BsonSerializer.Serialize(new BsonDocument { ["x"] = new BsonArray(_ends.Select(x => new BsonValue(x))) }));
++            }
++        }
++
++        /// <summary>Older versions wrote DateTime.MinValue as 05:00 in this zone. Only JSON can come from them.</summary>
++        [Fact]
++        public void A_query_does_not_take_the_first_local_time_for_no_date()
++        {
++            using var local = new LocalZone("UTC-5");
++            using var db = new LiteDatabase(":memory:");
++            var rows = db.GetCollection("rows");
++            var date = new DateTime(1, 1, 1, 5, 0, 0, DateTimeKind.Utc);
++            rows.Insert(new BsonDocument { ["_id"] = 1, ["t"] = DateTime.MinValue });
++            rows.Insert(new BsonDocument { ["_id"] = 2, ["t"] = date });
++
++            foreach (var index in new[] { false, true })
++            {
++                if (index) rows.EnsureIndex("t", "$.t", true);
++                foreach (var value in new[] { rows.FindById(2)["t"], new BsonValue(date) })
++                {
++                    rows.Find(Query.EQ("t", value)).Select(x => x["_id"].AsInt32).Should().Equal(2);
++                    rows.Find(Query.GTE("t", value)).Select(x => x["_id"].AsInt32).Should().Equal(2);
++                }
++                rows.Find(Query.EQ("t", DateTime.MinValue)).Select(x => x["_id"].AsInt32).Should().Equal(1);
++            }
++
++            JsonSerializer.Deserialize("{\"$date\":\"0001-01-01T05:00:00.0000000Z\"}").Should().Be(new BsonValue(DateTime.MinValue));
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/RepeatedLocalHour_OutdatedDates_Tests.cs b/LiteDB.Tests/Engine/RepeatedLocalHour_OutdatedDates_Tests.cs
+new file mode 100644
+index 0000000..2322d9d
+--- /dev/null
++++ b/LiteDB.Tests/Engine/RepeatedLocalHour_OutdatedDates_Tests.cs
+@@ -0,0 +1,355 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using FluentAssertions;
++using LiteDB.Engine;
++using LiteDB.Tests.Regressions;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>Files with date keys that earlier revisions took from local times, before and after the correction.</summary>
++    public partial class RepeatedLocalHour_Tests
++    {
++        private const string RowsByT = "t";
++
++        /// <summary>Stores <c>Document</c> under the keys that <c>Keys</c> has. Both have the same size.</summary>
++        private static void CreateOutdated(string filename, byte revision, Action<LiteEngine> indexes, params (BsonDocument Keys, BsonDocument Document)[] rows)
++        {
++            using (var engine = new LiteEngine(filename))
++            {
++                indexes(engine);
++                engine.Insert("rows", rows.Select(x => x.Keys), BsonAutoId.Int32);
++                foreach (var row in rows) IndexMigrationStaleKeys_Tests.RewriteDocument(engine, "rows", row.Keys["_id"], row.Document);
++                engine.Checkpoint();
++            }
++            OrderedIndexFixtures.SetRevision(filename, null, revision);
++        }
++
++        private static BsonDocument Row(BsonValue id, BsonValue t, int n) => new BsonDocument { ["_id"] = id, ["t"] = t, ["n"] = n };
++
++        private static LiteDatabase OpenReadOnly(TempFile file) =>
++            new LiteDatabase(new ConnectionString { Filename = file.Filename, ReadOnly = true });
++
++        private static int[] Numbers(IEnumerable<BsonDocument> rows) => rows.Select(x => x["n"].AsInt32).OrderBy(x => x).ToArray();
++
++        [Theory]
++        [InlineData(true, 1)]
++        [InlineData(true, 2)]
++        [InlineData(false, 1)]
++        public void A_single_end_of_the_range_is_corrected(bool max, byte revision)
++        {
++            using var local = new LocalZone("UTC");
++            foreach (var offset in max ? new[] { 1, 14 } : new[] { -1, -12 })
++            {
++                using var file = new TempFile();
++                var end = max ? DateTime.MaxValue : DateTime.MinValue;
++                CreateOutdated(file.Filename, revision, x => x.EnsureIndex("rows", RowsByT, "$.t", false), (Row(1, OldKey(end, offset), 1), Row(1, end, 1)));
++                using (var db = OpenReadOnly(file)) db.GetCollection("rows").Count("$.t = @0", end).Should().Be(1);
++                using (var db = new LiteDatabase(file.Filename)) CountByIndex(db.GetCollection("rows"), RowsByT, "$.t = @0", end).Should().Be(1);
++            }
++        }
++
++        /// <summary>
++        /// EnsureIndex of 6.0 prereleases gave both passes of a repeated hour the same key where .NET cannot tell them
++        /// apart. All indexes of a document with a wrong key are in order afterwards, not only the one of MaxValue.
++        /// </summary>
++        [Theory]
++        [InlineData(false)]
++        [InlineData(true)]
++        public void Wrong_keys_of_a_repeated_hour_are_corrected(bool maxValue)
++        {
++            using var local = new LocalZone("Europe/Moscow");
++            using var file = new TempFile();
++            DateTime At(int hour, int minute) => new DateTime(2014, 10, 25, hour, minute, 0, DateTimeKind.Utc);
++            BsonDocument Two(int id, DateTime u, DateTime t) => new BsonDocument { ["_id"] = id, ["u"] = u, ["t"] = t, ["n"] = id };
++            var other = maxValue ? DateTime.MaxValue : At(1, 0);
++            CreateOutdated(file.Filename, EnginePragmas.INDEX_ORDERED_VERSION, x =>
++                {
++                    x.EnsureIndex("rows", "u", "$.u", true);
++                    x.EnsureIndex("rows", RowsByT, "$.t", false);
++                },
++                (Two(1, At(21, 30), OldKey(other, 3)), Two(1, At(22, 30), other)),
++                (Two(2, At(21, 40), At(2, 0)), Two(2, At(21, 40), At(2, 0))),
++                (Two(3, At(22, 10), At(3, 0)), Two(3, At(22, 10), At(3, 0))));
++
++            void Check(LiteDatabase db, string index)
++            {
++                var rows = db.GetCollection("rows");
++                var query = rows.Query().Where("$.u = @0", At(22, 30));
++                query.GetPlan()["index"]["name"].AsString.Should().Be(index);
++                Numbers(query.ToEnumerable()).Should().Equal(1);
++                Numbers(rows.Find(BsonExpression.Create("$.u BETWEEN @0 AND @1", At(21, 30), At(22, 10)))).Should().Equal(2, 3);
++                rows.Query().OrderBy("$.u").ToList().Select(x => x["n"].AsInt32).Should().Equal(2, 3, 1);
++            }
++
++            using (var db = OpenReadOnly(file)) Check(db, "_id");
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                Check(db, "u");
++                var rows = db.GetCollection("rows");
++                rows.Invoking(x => x.Insert(Two(4, At(22, 30), other))).Should().Throw<LiteException>().Where(x => x.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++                rows.Insert(Two(5, At(21, 30), other));
++                rows.DeleteMany("$.u < @0", At(22, 0)).Should().Be(2);
++                Numbers(rows.FindAll()).Should().Equal(1, 3);
++            }
++        }
++
++        [Theory]
++        [InlineData(2, "UTC")]
++        [InlineData(-5, "UTC")]
++        [InlineData(11, "America/New_York")]
++        public void Dates_as_ids_are_found_before_and_after_the_correction(int offset, string zone)
++        {
++            using var local = new LocalZone(zone);
++            using var file = new TempFile();
++            CreateOutdated(file.Filename, 2, x => x.EnsureIndex("rows", "n", "$.n", true),
++                _ends.Select((x, i) => (Row(OldKey(x, offset), 1, i), Row(x, 1, i))).ToArray());
++
++            void Check(LiteDatabase db, bool pending)
++            {
++                OrderedIndexFixtures.Pending(db).Should().Be(pending);
++                var rows = db.GetCollection("rows");
++                rows.Query().OrderBy("_id").ToEnumerable().Select(x => x["n"].AsInt32).Should().Equal(Enumerable.Range(0, _ends.Length));
++                rows.Query().OrderByDescending("_id").Limit(1).Single()["n"].AsInt32.Should().Be(_ends.Length - 1);
++                rows.Query().Select("$._id").ToList().Select(x => x["_id"]).Should().Contain(new BsonValue(DateTime.MaxValue));
++                db.Execute("SELECT { c: COUNT(*) } FROM rows GROUP BY $._id").ToList().Should().HaveCount(_ends.Length);
++                for (var i = 0; i < _ends.Length; i++) rows.FindById(_ends[i])["n"].AsInt32.Should().Be(i);
++            }
++            using (var db = OpenReadOnly(file)) Check(db, true);
++
++            // a value stored twice elsewhere postpones the correction, and writes must still reach these rows
++            using var pending = new TempFile();
++            CreatePending(pending.Filename, x => x.EnsureIndex("rows", "n", "$.n", true),
++                _ends.Select((x, i) => (Row(OldKey(x, offset), 1, i), Row(x, 1, i))).ToArray());
++            using (var db = new LiteDatabase(pending.Filename))
++            {
++                Check(db, true);
++                var rows = db.GetCollection("rows");
++                rows.UpdateMany("{ m: 1 }", "1 = 1").Should().Be(_ends.Length);
++                rows.Count("$.m = 1").Should().Be(_ends.Length);
++                foreach (var x in _ends)
++                {
++                    rows.Invoking(y => y.Insert(Row(x, 100, 100))).Should().Throw<LiteException>().Where(y => y.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++                    rows.Upsert(rows.FindById(x)).Should().BeFalse();
++                }
++                db.GetCollection("refs").Insert(_ends.Select((x, i) => new BsonDocument { ["_id"] = i, ["r"] = new BsonDocument { ["$id"] = x, ["$ref"] = "rows" } }));
++                db.GetCollection("refs").Query().Include("$.r").OrderBy("_id").ToList().Select(x => x["r"]["n"].AsInt32).Should().Equal(Enumerable.Range(0, _ends.Length));
++                rows.Delete(_ends[0]).Should().BeTrue();
++                rows.DeleteMany("$.n >= 5").Should().Be(2);
++                Numbers(rows.FindAll()).Should().Equal(1, 2, 3, 4);
++                db.GetCollection("twice").Delete(2).Should().BeTrue();
++            }
++            using (var db = new LiteDatabase(pending.Filename))
++            {
++                OrderedIndexFixtures.Pending(db).Should().BeFalse();
++                Numbers(db.GetCollection("rows").Find(BsonExpression.Create("$._id > @0", DateTime.MinValue))).Should().Equal(1, 2, 3, 4);
++            }
++            using (var db = new LiteDatabase(file.Filename)) Check(db, false);
++        }
++
++        /// <summary>Two machines could give two documents the _id DateTime.MaxValue. Each must stay reachable.</summary>
++        [Theory]
++        [InlineData(3, 1)]
++        [InlineData(3, -5)]
++        [InlineData(-5, 3)]
++        public void An_id_stored_twice_can_be_resolved(int first, int second)
++        {
++            using var local = new LocalZone("Europe/Vienna");
++            foreach (var keep in new[] { 1, 2 })
++            {
++                using var file = new TempFile();
++                CreateOutdated(file.Filename, 2, x => { },
++                    (Row(OldKey(DateTime.MaxValue, first), 1, 1), Row(DateTime.MaxValue, 1, 1)),
++                    (Row(OldKey(DateTime.MaxValue, second), 2, 2), Row(DateTime.MaxValue, 2, 2)),
++                    (Row(3, 3, 3), Row(3, 3, 3)));
++                using (var db = new LiteDatabase(file.Filename))
++                {
++                    OrderedIndexFixtures.Pending(db).Should().BeTrue();
++                    var rows = db.GetCollection("rows");
++                    Numbers(rows.FindAll()).Should().Equal(1, 2, 3);
++                    // would write one document over the other
++                    rows.Invoking(x => x.UpdateMany("{ m: 1 }", "$.n < 3")).Should().Throw<LiteException>().Where(x => x.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++                    rows.DeleteMany("$.n = @0", 3 - keep).Should().Be(1);
++                    Numbers(rows.FindAll()).Should().Equal(keep, 3);
++                }
++                using (var db = new LiteDatabase(file.Filename))
++                {
++                    OrderedIndexFixtures.Pending(db).Should().BeFalse();
++                    db.GetCollection("rows").FindById(DateTime.MaxValue)["n"].AsInt32.Should().Be(keep);
++                    db.GetCollection("rows").DeleteAll().Should().Be(2);
++                }
++            }
++            using var both = new TempFile();
++            CreateOutdated(both.Filename, 2, x => x.EnsureIndex("rows", "n", "0 - $.n", false),
++                (Row(OldKey(DateTime.MaxValue, first), 1, 1), Row(DateTime.MaxValue, 1, 1)),
++                (Row(OldKey(DateTime.MaxValue, second), 2, 2), Row(DateTime.MaxValue, 2, 2)));
++            using (var db = new LiteDatabase(both.Filename))
++            {
++                db.GetCollection("rows").DeleteMany("$.n > 0").Should().Be(2);
++                db.GetCollection("rows").Count().Should().Be(0);
++            }
++        }
++
++        /// <summary>A file with a unique index in "twice" that holds DateTime.MaxValue twice, so that it stays uncorrected.</summary>
++        private static void CreatePending(string filename, Action<LiteEngine> indexes, params (BsonDocument Keys, BsonDocument Document)[] rows) =>
++            CreateOutdated(filename, 2, x =>
++            {
++                indexes(x);
++                x.EnsureIndex("twice", RowsByT, "$.t", true);
++                x.Insert("twice", new[] { Row(1, OldKey(DateTime.MaxValue, 5), 1), Row(2, DateTime.MaxValue, 2) }, BsonAutoId.Int32);
++                IndexMigrationStaleKeys_Tests.RewriteDocument(x, "twice", 1, Row(1, DateTime.MaxValue, 1));
++            }, rows);
++
++        /// <summary>Another zone could sort MaxValue before dates of its last day although every key is right.</summary>
++        [Fact]
++        public void Right_keys_in_a_wrong_order_are_put_in_order()
++        {
++            using var local = new LocalZone("Europe/Vienna");
++            using var file = new TempFile();
++            var last = new DateTime(9999, 12, 31, 23, 30, 0, DateTimeKind.Utc);
++            using (var engine = new LiteEngine(file.Filename))
++            {
++                engine.EnsureIndex("rows", RowsByT, "$.t", false);
++                engine.Insert("rows", new[] { Row(1, DateTime.MaxValue, 1), Row(2, last, 2) }, BsonAutoId.Int32);
++                InTransaction(engine, transaction =>
++                {
++                    var snapshot = transaction.CreateSnapshot(LockMode.Write, "rows", false);
++                    var indexer = new IndexService(snapshot, Collation.Binary, uint.MaxValue);
++                    var nodes = indexer.FindAll(snapshot.CollectionPage.GetCollectionIndex(RowsByT), Query.Ascending).ToArray();
++                    nodes.Should().HaveCount(2);
++                    nodes[0].SetKeyOfSameLength(DateTime.MaxValue);
++                    nodes[1].SetKeyOfSameLength(last);
++                    var data = new DataService(snapshot, uint.MaxValue);
++                    var blocks = nodes.Select(x => x.DataBlock).ToArray();
++                    data.Update(snapshot.CollectionPage, blocks[0], Row(2, DateTime.MaxValue, 1));
++                    data.Update(snapshot.CollectionPage, blocks[1], Row(1, last, 2));
++                    return true;
++                });
++                engine.Checkpoint();
++            }
++            OrderedIndexFixtures.SetRevision(file.Filename, null, 2);
++
++            using (var db = OpenReadOnly(file)) Check(db);
++            using (var db = new LiteDatabase(file.Filename)) Check(db);
++
++            void Check(LiteDatabase db)
++            {
++                var rows = db.GetCollection("rows");
++                rows.Query().OrderBy("$.t").ToList().Select(x => x["n"].AsInt32).Should().Equal(2, 1);
++                rows.Count("$.t < @0", DateTime.MaxValue).Should().Be(1);
++                rows.Count("$.t > @0", last).Should().Be(1);
++            }
++        }
++
++        /// <summary>
++        /// 6.0 prereleases compared dates inside documents and arrays as local times: the keys of a repeated hour are
++        /// right, but in a wrong order. No key is near an end of the range.
++        /// </summary>
++        [Theory]
++        [InlineData(1)]
++        [InlineData(2)]
++        public void Documents_with_dates_of_a_repeated_hour_are_put_in_order(byte revision)
++        {
++            using var local = new LocalZone("America/New_York");
++            using var file = new TempFile();
++            var dates = Enumerable.Range(0, 16).Select(i => new DateTime(2020, 11, 1, 4, 0, 0, DateTimeKind.Utc).AddMinutes(15 * i)).ToArray();
++            BsonDocument Id(DateTime date) => new BsonDocument { ["d"] = date };
++            BsonDocument Of(int i) => new BsonDocument { ["_id"] = Id(dates[i]), ["t"] = new BsonArray { dates[i] }, ["n"] = i };
++            using (var engine = new LiteEngine(file.Filename))
++            {
++                engine.EnsureIndex("rows", RowsByT, "$.t", true);
++                engine.Insert("rows", Enumerable.Range(0, dates.Length).Select(Of), BsonAutoId.Int32);
++                InTransaction(engine, transaction =>
++                {
++                    var snapshot = transaction.CreateSnapshot(LockMode.Write, "rows", false);
++                    var indexer = new IndexService(snapshot, Collation.Binary, uint.MaxValue);
++                    foreach (var name in new[] { "_id", RowsByT })
++                        LinkInOrder(indexer, snapshot.CollectionPage.GetCollectionIndex(name), key =>
++                            (key.IsArray ? key.AsArray[0] : key.AsDocument["d"]).AsDateTime.ToLocalTime().TimeOfDay.Ticks);
++                    return true;
++                });
++                engine.Checkpoint();
++            }
++            OrderedIndexFixtures.SetRevision(file.Filename, null, revision);
++
++            using (var db = OpenReadOnly(file)) Check(db, true);
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                Check(db, false);
++                foreach (var i in Enumerable.Range(0, dates.Length))
++                    db.GetCollection("rows").Invoking(x => x.Insert(Of(i))).Should().Throw<LiteException>().Where(x => x.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++            }
++
++            void Check(LiteDatabase db, bool pending)
++            {
++                OrderedIndexFixtures.Pending(db).Should().Be(pending);
++                var rows = db.GetCollection("rows");
++                rows.Query().OrderBy("$.t").ToList().Select(x => x["n"].AsInt32).Should().Equal(Enumerable.Range(0, dates.Length));
++                rows.Query().OrderBy("$._id").ToList().Select(x => x["n"].AsInt32).Should().Equal(Enumerable.Range(0, dates.Length));
++                for (var i = 0; i < dates.Length; i++)
++                {
++                    rows.FindById(Id(dates[i]))["n"].AsInt32.Should().Be(i);
++                    rows.Count("$.t = [@0]", dates[i]).Should().Be(1);
++                    rows.Count("$.t < [@0]", dates[i]).Should().Be(i);
++                }
++            }
++        }
++
++        /// <summary>Changes only the order of the nodes, on every level.</summary>
++        private static void LinkInOrder(IndexService indexer, CollectionIndex index, Func<BsonValue, long> order)
++        {
++            var nodes = indexer.FindAll(index, Query.Ascending).ToArray().OrderBy(x => order(x.Key)).ToArray();
++            for (byte level = 0; level < Constants.MAX_LEVEL_LENGTH; level++)
++            {
++                var previous = indexer.GetNode(index.Head);
++                foreach (var node in nodes.Where(x => x.Levels > level).Concat(new[] { indexer.GetNode(index.Tail) }))
++                {
++                    previous.SetNext(level, node.Position);
++                    node.SetPrev(level, previous.Position);
++                    previous = node;
++                }
++            }
++        }
++
++        private static T InTransaction<T>(LiteEngine engine, Func<TransactionService, T> action) =>
++            (T)typeof(LiteEngine).GetMethod("AutoTransaction", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
++                .MakeGenericMethod(typeof(T)).Invoke(engine, new object[] { action });
++
++        [Theory]
++        [InlineData(null, 1)]
++        [InlineData(null, 2)]
++        [InlineData(Password, 1)]
++        public void Losing_power_during_the_correction_loses_nothing(string password, byte revision)
++        {
++            using var local = new LocalZone("Europe/Vienna");
++            using var file = new TempFile();
++            CreateOldEnds(file.Filename, password, revision, true, _ends.Select(x => (x, 11)).ToArray());
++
++            void Correct(IndexMigrationCrashDevice device)
++            {
++                using var db = new LiteDatabase(new LiteEngine(ComputedIndexMigrationFaults_Tests.Settings(device.Data, device.Log, password)));
++                OrderedIndexFixtures.Pending(db).Should().BeFalse();
++                AssertEnds(db, _ends, "");
++                device.Stage = "checkpoint";
++                db.Checkpoint();
++                device.Armed = false;
++            }
++
++            using var first = new IndexMigrationCrashDevice(File.ReadAllBytes(file.Filename), Array.Empty<byte>());
++            Correct(first);
++            first.Events.Should().Contain(new[] { "migration:log.torn-write", "checkpoint:data.torn-write" });
++            foreach (var image in first.Images)
++            {
++                using var recovery = new IndexMigrationCrashDevice(image.Data, image.Log) { FirstEventOnly = true };
++                Correct(recovery);
++                foreach (var lost in recovery.Images)
++                {
++                    using var again = new IndexMigrationCrashDevice(lost.Data, lost.Log) { Armed = false };
++                    Correct(again);
++                }
++            }
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/RepeatedLocalHour_PendingDates_Tests.cs b/LiteDB.Tests/Engine/RepeatedLocalHour_PendingDates_Tests.cs
+new file mode 100644
+index 0000000..22ba529
+--- /dev/null
++++ b/LiteDB.Tests/Engine/RepeatedLocalHour_PendingDates_Tests.cs
+@@ -0,0 +1,175 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using FluentAssertions;
++using LiteDB.Engine;
++using LiteDB.Tests.Regressions;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>Queries and changes in a file whose wrong date keys cannot be corrected yet.</summary>
++    public partial class RepeatedLocalHour_Tests
++    {
++        /// <summary>What a transaction or a newer snapshot sees says nothing about the keys that others still see.</summary>
++        [Theory]
++        [InlineData("delete")]
++        [InlineData("update")]
++        [InlineData("upsert")]
++        [InlineData("drop index")]
++        [InlineData("drop collection")]
++        public void Wrong_keys_stay_known_after_a_rollback_and_for_older_readers(string change)
++        {
++            using var local = new LocalZone("UTC");
++            using var file = new TempFile();
++            CreatePending(file.Filename, x => x.EnsureIndex("rows", RowsByT, "$.t", false),
++                (Row(1, OldKey(DateTime.MaxValue, 3), 1), Row(1, DateTime.MaxValue, 1)), (Row(2, 2, 2), Row(2, 2, 2)));
++
++            void Change(LiteDatabase db)
++            {
++                var rows = db.GetCollection("rows");
++                if (change == "delete") rows.Delete(1).Should().BeTrue();
++                if (change == "update") rows.Update(Row(1, 5, 1)).Should().BeTrue();
++                if (change == "upsert") rows.Upsert(Row(1, 5, 1)).Should().BeFalse();
++                if (change == "drop index") rows.DropIndex(RowsByT).Should().BeTrue();
++                if (change == "drop index") rows.EnsureIndex(RowsByT, "$.t").Should().BeTrue();
++                if (change == "drop collection")
++                {
++                    db.DropCollection("rows").Should().BeTrue();
++                    rows.EnsureIndex(RowsByT, "$.t").Should().BeTrue();
++                    rows.Insert(Row(3, 3, 3));
++                    // indexes that can take over the pages of the old one
++                    foreach (var name in new[] { "a", "b", "c", "d" })
++                    {
++                        db.GetCollection(name).EnsureIndex(RowsByT, "$.t");
++                        db.GetCollection(name).Count("$.t = @0", DateTime.MaxValue).Should().Be(0);
++                    }
++                }
++                rows.Count("$.t = @0", DateTime.MaxValue).Should().Be(change == "drop index" ? 1 : 0);
++            }
++
++            if (change != "drop collection") using (var db = new LiteDatabase(file.Filename)) // not possible in a transaction
++            {
++                db.BeginTrans();
++                Change(db);
++                db.Rollback();
++                db.GetCollection("rows").Count("$.t = @0", DateTime.MaxValue).Should().Be(1);
++            }
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                db.BeginTrans();
++                db.GetCollection("rows").Count().Should().Be(2);
++                System.Threading.Tasks.Task.Factory.StartNew(() => Change(db), System.Threading.Tasks.TaskCreationOptions.LongRunning).GetAwaiter().GetResult();
++                db.GetCollection("rows").Count("$.t = @0", DateTime.MaxValue).Should().Be(1);
++                db.Commit();
++            }
++        }
++
++        /// <summary>The planner passes an index with wrong keys over, but still finds the others and impossible filters.</summary>
++        [Fact]
++        public void Another_index_is_used_instead_of_one_with_wrong_keys()
++        {
++            using var local = new LocalZone("UTC");
++            using var file = new TempFile();
++            CreatePending(file.Filename, x => { x.EnsureIndex("rows", RowsByT, "$.t", false); x.EnsureIndex("rows", "n", "$.n", false); },
++                (Row(OldKey(DateTime.MaxValue, 3), OldKey(DateTime.MaxValue, 3), 1), Row(DateTime.MaxValue, DateTime.MaxValue, 1)), (Row(2, 2, 2), Row(2, 2, 2)));
++            using var db = new LiteDatabase(file.Filename);
++            var rows = db.GetCollection("rows");
++            var query = rows.Query().Where("$.t = @0 AND $.n > 0", DateTime.MaxValue);
++            query.GetPlan()["index"]["name"].AsString.Should().Be("n");
++            query.Count().Should().Be(1);
++            foreach (var filter in new[] { "$.n = 1 AND $.n = 2", "$.n > 3 AND $.n < 2" })
++            {
++                rows.Count(filter).Should().Be(0);
++                rows.DeleteMany(filter).Should().Be(0);
++            }
++        }
++
++        /// <summary>Wrong keys anywhere in the primary key, also inside documents, with neighbours that look like them.</summary>
++        [Fact]
++        public void Ids_with_any_wrong_key_are_found_one_by_one()
++        {
++            using var local = new LocalZone("Europe/Moscow");
++            using var file = new TempFile();
++            DateTime At(int minute) => new DateTime(2014, 10, 25, 20, 0, 0, DateTimeKind.Utc).AddMinutes(minute);
++            BsonDocument Id(DateTime date) => new BsonDocument { ["d"] = date, ["x"] = 1 };
++            var ids = new List<(BsonValue Key, BsonValue Id)>
++            {
++                (At(60), At(0)), (At(61), At(61)), (At(62), At(122)), (At(200), At(200)),
++                (Id(At(60)), Id(At(0))), (Id(At(61)), Id(At(61))), (Id(OldKey(DateTime.MaxValue, 3)), Id(DateTime.MaxValue))
++            };
++            CreatePending(file.Filename, x => { }, ids.Select((x, i) => (Row(x.Key, 0, i), Row(x.Id, 0, i))).ToArray());
++            using var db = new LiteDatabase(file.Filename);
++            var rows = db.GetCollection("rows");
++            for (var i = 0; i < ids.Count; i++)
++            {
++                rows.Update(Row(ids[i].Id, 1, i)).Should().BeTrue();
++                rows.FindById(ids[i].Id)["n"].AsInt32.Should().Be(i);
++            }
++            rows.Count("$.t = 1").Should().Be(ids.Count);
++            // these are only keys of other documents
++            rows.Delete(At(60)).Should().BeFalse();
++            rows.Update(Row(Id(At(60)), 2, 100)).Should().BeFalse();
++            for (var i = 0; i < ids.Count; i++)
++            {
++                rows.Delete(ids[i].Id).Should().BeTrue();
++                Numbers(rows.FindAll()).Should().Equal(Enumerable.Range(i + 1, ids.Count - i - 1));
++            }
++        }
++
++        /// <summary>A damaged document keeps the file uncorrected, but only itself out of reach.</summary>
++        [Fact]
++        public void A_damaged_document_does_not_hide_others_with_dates()
++        {
++            using var file = new TempFile();
++            DateTime At(int i) => new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(i);
++            BsonDocument Wide(int i) => new BsonDocument { ["_id"] = At(i), ["t"] = At(i), ["n"] = i, ["text"] = new string('x', 500) };
++            CreateOutdated(file.Filename, 2, x => x.EnsureIndex("rows", RowsByT, "$.t", false), Enumerable.Range(1, 300).Select(i => (Wide(i), Wide(i))).ToArray());
++            uint page;
++            using (var engine = new LiteEngine(file.Filename))
++                page = InTransaction(engine, x =>
++                {
++                    var snapshot = x.CreateSnapshot(LockMode.Read, "rows", false);
++                    return new IndexService(snapshot, Collation.Binary, uint.MaxValue).Find(snapshot.CollectionPage.PK, At(250), false, Query.Ascending).DataBlock.PageID;
++                });
++            OrderedIndexFixtures.SetRevision(file.Filename, null, 2);
++            var bytes = File.ReadAllBytes(file.Filename);
++            bytes[page * Constants.PAGE_SIZE + 5000] ^= 1;
++            File.WriteAllBytes(file.Filename, bytes);
++
++            using var db = new LiteDatabase(file.Filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            var rows = db.GetCollection("rows");
++            rows.FindById(At(5))["n"].AsInt32.Should().Be(5);
++            rows.Count("$.t = @0", At(5)).Should().Be(1);
++            rows.Insert(Row(At(400), At(400), 400));
++            rows.Update(Row(At(5), At(5), 6)).Should().BeTrue();
++            rows.Delete(At(5)).Should().BeTrue();
++        }
++
++        [Fact]
++        public void A_damaged_date_index_does_not_break_queries_that_do_not_need_it()
++        {
++            using var file = new TempFile();
++            var rows = Enumerable.Range(1, 400).Select(i => (Row(i, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(i), i), Row(i, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(i), i))).ToArray();
++            CreateOutdated(file.Filename, EnginePragmas.INDEX_ORDERED_VERSION, x => x.EnsureIndex("rows", RowsByT, "$.t", false), rows);
++            uint page;
++            using (var engine = new LiteEngine(file.Filename))
++                page = InTransaction(engine, x => x.CreateSnapshot(LockMode.Read, "rows", false).CollectionPage.GetCollectionIndex(RowsByT).Tail.PageID);
++            OrderedIndexFixtures.SetRevision(file.Filename, null, EnginePragmas.INDEX_ORDERED_VERSION);
++            var bytes = File.ReadAllBytes(file.Filename);
++            bytes[page * Constants.PAGE_SIZE + 5000] ^= 1;
++            File.WriteAllBytes(file.Filename, bytes);
++
++            using var db = new LiteDatabase(file.Filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            db.Execute("SELECT { t: $.t } FROM rows WHERE $._id = 5").ToList().Should().HaveCount(1);
++            db.Execute("SELECT { t: $.t, n: $.n } FROM rows").ToList().Should().HaveCount(400);
++            db.Execute("SELECT $ FROM rows WHERE $._id = 5 AND $.t > 1").ToList().Should().HaveCount(1);
++            // and where it would be used, documents are read instead
++            db.GetCollection("rows").Count("$.t = @0", rows[199].Item1["t"]).Should().Be(1);
++            db.GetCollection("rows").Update(Row(300, rows[299].Item1["t"], 5)).Should().BeTrue();
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/RepeatedLocalHour_PendingIds_Tests.cs b/LiteDB.Tests/Engine/RepeatedLocalHour_PendingIds_Tests.cs
+new file mode 100644
+index 0000000..61ceb37
+--- /dev/null
++++ b/LiteDB.Tests/Engine/RepeatedLocalHour_PendingIds_Tests.cs
+@@ -0,0 +1,230 @@
++using System;
++using System.IO;
++using System.Linq;
++using FluentAssertions;
++using LiteDB.Engine;
++using LiteDB.Tests.Regressions;
++using Xunit;
++
++namespace LiteDB.Tests.Engine
++{
++    /// <summary>Documents found by _id in a file whose primary key is outdated, damaged or in a wrong order.</summary>
++    public partial class RepeatedLocalHour_Tests
++    {
++        /// <summary>A file that cannot be corrected yet, whose primary key has right keys in the given order.</summary>
++        private static void CreateUnordered(string filename, BsonValue[] ids, Func<BsonValue, long> order)
++        {
++            CreatePending(filename, x =>
++            {
++                x.Insert("rows", ids.Select((id, i) => Row(id, 0, i)), BsonAutoId.Int32);
++                InTransaction(x, transaction =>
++                {
++                    var snapshot = transaction.CreateSnapshot(LockMode.Write, "rows", false);
++                    LinkInOrder(new IndexService(snapshot, Collation.Binary, uint.MaxValue), snapshot.CollectionPage.PK, order);
++                    return true;
++                });
++            });
++        }
++
++        private static void UseEveryId(string filename, BsonValue[] ids)
++        {
++            using var db = new LiteDatabase(filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            var rows = db.GetCollection("rows");
++            for (var i = 0; i < ids.Length; i++)
++            {
++                rows.Update(Row(ids[i], 1, i)).Should().BeTrue();
++                rows.Invoking(x => x.Insert(Row(ids[i], 1, i))).Should().Throw<LiteException>().Where(x => x.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++            }
++            rows.Count("$.t = 1").Should().Be(ids.Length);
++            foreach (var id in ids)
++            {
++                rows.FindById(id)["_id"].Should().Be(id);
++                if (id.IsDateTime) rows.Query().Where("$._id = @0", id).Select("$._id").Single()["_id"].Should().Be(id);
++                rows.Query().Where(BsonExpression.Create("$._id = @0", new[] { id })).Select("{ id: $._id }").Single()["id"].Should().Be(id);
++            }
++            for (var i = 0; i < ids.Length; i++) rows.Delete(ids[i]).Should().BeTrue();
++            rows.Count().Should().Be(0);
++        }
++
++        [Fact]
++        public void Ids_with_dates_inside_are_found_in_a_wrong_order()
++        {
++            using var local = new LocalZone("America/New_York");
++            using var file = new TempFile();
++            var ids = Enumerable.Range(0, 16).Select(i => (BsonValue)new BsonDocument
++                { ["d"] = new DateTime(2020, 11, 1, 4, 0, 0, DateTimeKind.Utc).AddMinutes(15 * i) }).ToArray();
++            CreateUnordered(file.Filename, ids, x => x["d"].AsDateTime.ToLocalTime().TimeOfDay.Ticks);
++            UseEveryId(file.Filename, ids);
++        }
++
++        [Fact]
++        public void An_id_of_any_depth_does_not_end_the_process()
++        {
++            using var local = new LocalZone("America/New_York");
++            using var file = new TempFile();
++            CreatePending(file.Filename, x => x.Insert("rows", new[] { Row(1, 0, 1) }, BsonAutoId.Int32));
++
++            BsonValue id = new BsonDocument { ["d"] = new DateTime(2020, 11, 1, 5, 30, 0, DateTimeKind.Utc) };
++            for (var i = 0; i < 50_000; i++) id = new BsonArray { id };
++            IndexDateKeys.HasDate(id).Should().BeTrue();
++
++            using var db = new LiteDatabase(file.Filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            db.GetCollection("rows").Delete(id).Should().BeFalse();
++        }
++
++        [Theory]
++        [InlineData(true)]
++        [InlineData(false)]
++        public void Dates_near_an_end_of_the_range_are_found_in_a_wrong_order(bool max)
++        {
++            using var local = new LocalZone("UTC");
++            using var file = new TempFile();
++            var end = new BsonValue(max ? DateTime.MaxValue : DateTime.MinValue);
++            var near = max ? new DateTime(9999, 12, 31, 20, 0, 0, DateTimeKind.Utc) : new DateTime(1, 1, 1, 1, 0, 0, DateTimeKind.Utc);
++            var ids = Enumerable.Range(0, 16).Select(i => (BsonValue)near.AddMinutes(10 * i)).Concat(new[] { end }).ToArray();
++            CreateUnordered(file.Filename, ids, x => x == end ? max ? 0 : long.MaxValue : x.AsDateTime.Ticks);
++            UseEveryId(file.Filename, ids);
++        }
++
++        /// <summary>
++        /// Two documents with the same _id can become neighbours, with right keys in a right order. The file must not count as
++        /// corrected: an update would write one of them over the other.
++        /// </summary>
++        [Fact]
++        public void An_id_stored_twice_is_a_fault_also_between_neighbours()
++        {
++            using var local = new LocalZone("UTC");
++            using var file = new TempFile();
++            BsonDocument Id(int day) => new BsonDocument { ["d"] = new DateTime(2020, 1, day, 0, 0, 0, DateTimeKind.Utc) };
++            CreateOutdated(file.Filename, 2, x => { }, (Row(Id(1), 1, 1), Row(Id(1), 1, 1)), (Row(Id(2), 2, 2), Row(Id(1), 2, 2)), (Row(Id(3), 3, 3), Row(Id(3), 3, 3)));
++            using (var engine = new LiteEngine(file.Filename))
++            {
++                InTransaction(engine, transaction =>
++                {
++                    var snapshot = transaction.CreateSnapshot(LockMode.Write, "rows", false);
++                    var indexer = new IndexService(snapshot, Collation.Binary, uint.MaxValue);
++                    indexer.Find(snapshot.CollectionPage.PK, Id(2), false, Query.Ascending).SetKeyOfSameLength(Id(1));
++                    return true;
++                });
++                engine.Checkpoint();
++            }
++            for (var open = 0; open < 2; open++)
++            {
++                using var db = new LiteDatabase(file.Filename);
++                OrderedIndexFixtures.Pending(db).Should().BeTrue();
++                var rows = db.GetCollection("rows");
++                rows.Invoking(x => x.UpdateMany("{ m: 1 }", "1 = 1")).Should().Throw<LiteException>().Where(x => x.ErrorCode == LiteException.INDEX_DUPLICATE_KEY);
++                Numbers(rows.FindAll()).Should().Equal(1, 2, 3);
++                Numbers(rows.Find(BsonExpression.Create("$._id = @0", new BsonValue[] { Id(1) }))).Should().Equal(1, 2);
++                Numbers(rows.Find(Query.In("_id", Id(3), Id(1)))).Should().Equal(1, 2, 3);
++                if (open == 1) rows.DeleteMany("$.n = 1").Should().Be(1);
++            }
++            using (var db = new LiteDatabase(file.Filename))
++            {
++                OrderedIndexFixtures.Pending(db).Should().BeFalse();
++                Numbers(db.GetCollection("rows").FindAll()).Should().Equal(2, 3);
++            }
++        }
++
++        /// <summary>The condition decides between two documents as it did in the query.</summary>
++        [Theory]
++        [InlineData("SUBSTRING('abc', $.p) = 'abc' AND $.n = 2", 1)] // fails for the document that the index on n leaves out
++        [InlineData("HOUR($.u) = 11", 1)]
++        [InlineData("HOUR($.u) = 8", 2)]
++        [InlineData("$.n = 1", 2)]
++        public void The_condition_chooses_between_documents_with_the_same_id(string condition, int left)
++        {
++            using var local = new LocalZone("Europe/Moscow");
++            using var file = new TempFile();
++            BsonDocument Of(DateTime id, int n, int p, int hour) => new BsonDocument
++                { ["_id"] = id, ["n"] = n, ["p"] = p, ["u"] = new DateTime(2020, 1, 1, hour, 0, 0, DateTimeKind.Utc) };
++            CreateOutdated(file.Filename, 2, x => x.EnsureIndex("rows", "n", "$.n", false),
++                (Of(OldKey(DateTime.MaxValue, 3), 1, 99, 5), Of(DateTime.MaxValue, 1, 99, 5)),
++                (Of(OldKey(DateTime.MaxValue, 1), 2, 0, 8), Of(DateTime.MaxValue, 2, 0, 8)));
++            using var db = new LiteDatabase(file.Filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            db.GetCollection("rows").DeleteMany(condition).Should().Be(1);
++            Numbers(db.GetCollection("rows").FindAll()).Should().Equal(left);
++        }
++
++        private static DateTime Minute(int i) => new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(i);
++
++        [Fact]
++        public void A_damaged_page_of_the_primary_key_does_not_hide_the_others()
++        {
++            using var file = new TempFile();
++            CreatePending(file.Filename, x => { }, Enumerable.Range(1, 4000).Select(i => (Row(Minute(i), 0, i), Row(Minute(i), 0, i))).ToArray());
++            uint page;
++            using (var engine = new LiteEngine(file.Filename))
++                page = InTransaction(engine, x =>
++                {
++                    var snapshot = x.CreateSnapshot(LockMode.Read, "rows", false);
++                    var pk = snapshot.CollectionPage.PK;
++                    var indexer = new IndexService(snapshot, Collation.Binary, uint.MaxValue);
++                    var nodes = indexer.FindAll(pk, Query.Ascending).ToArray();
++                    // the pages that a search for one of the first rows can read
++                    var needed = nodes.Take(7).Concat(new[] { indexer.GetNode(pk.Head) })
++                        .SelectMany(n => n.Next.Select(next => next.PageID).Concat(new[] { n.Position.PageID })).ToArray();
++                    return nodes.Select(n => n.Position.PageID).Except(needed).Except(new[] { pk.Tail.PageID }).Last();
++                });
++            OrderedIndexFixtures.SetRevision(file.Filename, null, 2);
++            var bytes = File.ReadAllBytes(file.Filename);
++            bytes[page * Constants.PAGE_SIZE + 5000] ^= 1;
++            File.WriteAllBytes(file.Filename, bytes);
++
++            using var db = new LiteDatabase(file.Filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            db.GetCollection("rows").Update(Row(Minute(6), 1, 6)).Should().BeTrue();
++            db.GetCollection("rows").FindById(Minute(5))["n"].AsInt32.Should().Be(5);
++        }
++
++        /// <summary>Wrong contents under a right checksum, which the decoder refuses.</summary>
++        [Fact]
++        public void An_undecodable_document_does_not_hide_the_others()
++        {
++            using var file = new TempFile();
++            BsonDocument Text(int i) => new BsonDocument { ["_id"] = Minute(i), ["t"] = Minute(i), ["n"] = i, ["s"] = "abc" };
++            using (var engine = new LiteEngine(new EngineSettings { Filename = file.Filename, CompactStorage = CompactStorageMode.Legacy }))
++            {
++                engine.EnsureIndex("rows", RowsByT, "$.t", false);
++                engine.Insert("rows", Enumerable.Range(1, 20).Select(Text), BsonAutoId.Int32);
++                engine.Insert("rows", new[] { Row(OldKey(DateTime.MaxValue, 3), 1, 99), Row(7, 1, 100) }, BsonAutoId.Int32);
++                IndexMigrationStaleKeys_Tests.RewriteDocument(engine, "rows", OldKey(DateTime.MaxValue, 3), Row(DateTime.MaxValue, 1, 99));
++                InTransaction(engine, transaction =>
++                {
++                    var snapshot = transaction.CreateSnapshot(LockMode.Write, "rows", false);
++                    var node = new IndexService(snapshot, Collation.Binary, uint.MaxValue).Find(snapshot.CollectionPage.PK, Minute(5), false, Query.Ascending);
++                    var dataPage = snapshot.GetPage<DataPage>(node.DataBlock.PageID);
++                    var block = dataPage.GetBlock(node.DataBlock.Index);
++                    block.Buffer[6] = 0xFF; // in the name of the first field
++                    dataPage.IsDirty = true;
++                    return true;
++                });
++                engine.Checkpoint();
++            }
++            OrderedIndexFixtures.SetRevision(file.Filename, null, 2);
++
++            using var db = new LiteDatabase(file.Filename);
++            OrderedIndexFixtures.Pending(db).Should().BeTrue();
++            var rows = db.GetCollection("rows");
++            rows.Count("$.t = @0", Minute(7)).Should().Be(1);
++            rows.FindById(Minute(8))["n"].AsInt32.Should().Be(8);
++            rows.FindById(DateTime.MaxValue)["n"].AsInt32.Should().Be(99);
++            rows.FindById(7)["n"].AsInt32.Should().Be(100);
++            rows.Find(Query.In("_id", 7, 8)).Should().HaveCount(1);
++            Numbers(rows.Find(Query.In("_id", DateTime.MaxValue, 7, Minute(8), DateTime.MaxValue, BsonValue.MinValue, BsonValue.MaxValue)))
++                .Should().Equal(8, 99, 100);
++            rows.Query().Where(Query.In("_id", DateTime.MaxValue, Minute(8))).OrderByDescending("$._id").ToEnumerable()
++                .Select(x => x["n"].AsInt32).Should().Equal(99, 8);
++            Numbers(rows.Find(BsonExpression.Create("$._id = @0 OR $._id = @1", DateTime.MaxValue, Minute(8)))).Should().Equal(8, 99);
++            rows.Update(Row(DateTime.MaxValue, 2, 99)).Should().BeTrue();
++            rows.Update(Text(9)).Should().BeTrue();
++            rows.Insert(Text(30));
++            rows.Delete(Minute(10)).Should().BeTrue();
++            rows.Delete(Minute(5)).Should().BeTrue();
++            Numbers(rows.FindAll()).Should().Equal(Enumerable.Range(1, 20).Except(new[] { 5, 10 }).Concat(new[] { 30, 99, 100 }));
++        }
++    }
++}
+diff --git a/LiteDB.Tests/Engine/RepeatedLocalHour_StaleKeys_Tests.cs b/LiteDB.Tests/Engine/RepeatedLocalHour_StaleKeys_Tests.cs
+index 473cb10..4b1c7b4 100644
+--- a/LiteDB.Tests/Engine/RepeatedLocalHour_StaleKeys_Tests.cs
++++ b/LiteDB.Tests/Engine/RepeatedLocalHour_StaleKeys_Tests.cs
+@@ -133,8 +133,7 @@ namespace LiteDB.Tests.Engine
+         }
+ 
+         /// <summary>
+-        /// The keys of DateTime.MinValue and MaxValue carry the offset of the zone that wrote them. In another zone they
+-        /// must be corrected, and shifted dates always, even if LIMIT_SIZE leaves no room.
++        /// Shifted dates, and DateTime.MinValue and MaxValue, must be corrected even if LIMIT_SIZE leaves no room.
+         /// </summary>
+         [Theory]
+         [InlineData("Europe/Vienna", "Europe/Vienna", false)]
+@@ -184,7 +183,6 @@ namespace LiteDB.Tests.Engine
+                 Count("$.array = [@0, 0]", shifted.AddHours(1)).Should().Be(0);
+                 Count("$.t > @0", shifted).Should().Be(count / 2 - 1);
+                 Count("$.t < @0", shifted).Should().Be(count / 2);
+-                if (opened != "UTC") return; // elsewhere these two are never found
+ 
+                 Count("$.t = @0", DateTime.MaxValue).Should().Be(count / 2 - 1);
+                 Count("$.t = @0", DateTime.MinValue).Should().Be(count / 2);
+diff --git a/LiteDB.Tests/Utils/LocalZone.cs b/LiteDB.Tests/Utils/LocalZone.cs
+index 60506ea..c250656 100644
+--- a/LiteDB.Tests/Utils/LocalZone.cs
++++ b/LiteDB.Tests/Utils/LocalZone.cs
+@@ -51,6 +51,9 @@ namespace LiteDB.Tests
+             // TimeZoneInfo.Utc is not what a machine in UTC has: its local dates would get another kind
+             if (name == "UTC") return TimeZoneInfo.CreateCustomTimeZone("Local UTC", TimeSpan.Zero, "Local UTC", "Local UTC");
+ 
++            // Windows has only whole hours also for the first centuries
++            if (name == "UTC-5") return TimeZoneInfo.CreateCustomTimeZone(name, TimeSpan.FromHours(-5), name, name);
++
+             try
+             {
+                 return TimeZoneInfo.FindSystemTimeZoneById(name);
+diff --git a/LiteDB/Document/BsonValue.DecodedDateTime.cs b/LiteDB/Document/BsonValue.DecodedDateTime.cs
+index a131a81..c49a6c3 100644
+--- a/LiteDB/Document/BsonValue.DecodedDateTime.cs
++++ b/LiteDB/Document/BsonValue.DecodedDateTime.cs
+@@ -14,8 +14,8 @@ namespace LiteDB
+         private const int KnownInstant = 1 << 30;
+ 
+         /// <summary>
+-        /// A date from an index key, without the cut to milliseconds. Only DateTime.MaxValue has smaller ticks. East of UTC
+-        /// its key is an earlier time that nothing else marks as MaxValue, so the cut would make it another value.
++        /// A date from an index key, without the cut to milliseconds. Only DateTime.MaxValue has smaller ticks. Before
++        /// revision 3 its key east of UTC was an earlier time, which only these ticks tell from an ordinary date.
+         /// </summary>
+         internal static BsonValue FromDecodedDateTime(DateTime value) => new BsonValue(BsonType.DateTime, value);
+ 
+@@ -59,17 +59,12 @@ namespace LiteDB
+         /// </summary>
+         internal static DateTime ToInstant(DateTime date)
+         {
+-            // a document does not store the kind of min/max values, so their order must not depend on it
+-            if (IsMinOrMax(date)) return DateTime.SpecifyKind(date, DateTimeKind.Unspecified).ToUniversalTime();
++            // Min/max values mean "no date". They are the ends of the range in every zone, whatever their kind.
++            if (IsMinOrMax(date)) return DateTime.SpecifyKind(date, DateTimeKind.Utc);
+ 
+             return date.Kind == DateTimeKind.Utc ? date : date.ToUniversalTime();
+         }
+ 
+-        /// <summary>
+-        /// This date in UTC for text. One that is UTC already stays as it is, also a min/max value
+-        /// </summary>
+-        internal DateTime AsUtcDateTime => this.AsDateTime.Kind == DateTimeKind.Utc ? this.AsDateTime : this.UtcInstant;
+-
+         /// <summary>
+         /// The date to write into a document. Min/max date values are not converted to UTC - #19
+         /// </summary>
+@@ -88,16 +83,6 @@ namespace LiteDB
+ 
+         private static bool IsMinOrMax(DateTime date) => date == DateTime.MinValue || date == DateTime.MaxValue;
+ 
+-        /// <summary>
+-        /// This date as UTC. Min/max values mean "no date", and stay what they are
+-        /// </summary>
+-        internal BsonValue ToUtcDate()
+-        {
+-            var date = this.AsDateTime;
+-
+-            return _instant == 0 && IsMinOrMax(date) ? DateTime.SpecifyKind(date, DateTimeKind.Utc) : this.UtcInstant;
+-        }
+-
+         /// <summary>
+         /// This date as local time, without losing the instant if it is known. Min/max values stay what they are.
+         /// As in .NET, a date without a kind is taken as UTC here
+diff --git a/LiteDB/Document/DateText.cs b/LiteDB/Document/DateText.cs
+index e9b97f1..afc356e 100644
+--- a/LiteDB/Document/DateText.cs
++++ b/LiteDB/Document/DateText.cs
+@@ -11,7 +11,17 @@ namespace LiteDB
+         /// <summary>
+         /// Read a date. A text without an offset is UTC if <paramref name="assumeUtc"/> is set, and local time otherwise
+         /// </summary>
+-        public static bool TryParse(string text, IFormatProvider format, bool assumeUtc, out BsonValue value)
++        public static bool TryParse(string text, IFormatProvider format, bool assumeUtc, out BsonValue value) =>
++            TryParse(text, format, assumeUtc, FromOldText, out value);
++
++        /// <summary>
++        /// Read the date of a query text, such as Query.EQ writes: always the exact instant, also if an older version
++        /// wrote DateTime.MinValue like that
++        /// </summary>
++        public static bool TryParseLiteral(string text, IFormatProvider format, out BsonValue value) =>
++            TryParse(text, format, false, FromUtc, out value);
++
++        private static bool TryParse(string text, IFormatProvider format, bool assumeUtc, Func<DateTime, BsonValue> fromUtc, out BsonValue value)
+         {
+             value = null;
+ 
+@@ -23,8 +33,8 @@ namespace LiteDB
+                 // reads every instant that exists. If the offset leads out of the range, there is none.
+                 var isInside = isDate && date.Year > 1 && date.Year < 9999;
+ 
+-                if (isInside && DateTime.TryParse(text, format, DateTimeStyles.AdjustToUniversal, out var utc)) value = FromUtc(utc);
+-                else if (DateTimeOffset.TryParse(text, format, DateTimeStyles.AssumeUniversal, out var exact)) value = FromUtc(exact.UtcDateTime);
++                if (isInside && DateTime.TryParse(text, format, DateTimeStyles.AdjustToUniversal, out var utc)) value = fromUtc(utc);
++                else if (DateTimeOffset.TryParse(text, format, DateTimeStyles.AssumeUniversal, out var exact)) value = fromUtc(exact.UtcDateTime);
+                 else if (isDate) value = date;
+ 
+                 return value != null;
+@@ -32,21 +42,25 @@ namespace LiteDB
+ 
+             if (date.Kind == DateTimeKind.Unspecified)
+             {
+-                value = assumeUtc ? FromUtc(DateTime.SpecifyKind(date, DateTimeKind.Utc)) : date;
++                value = assumeUtc ? fromUtc(DateTime.SpecifyKind(date, DateTimeKind.Utc)) : date;
+             }
+             else
+             {
+-                value = FromUtc(date);
++                value = fromUtc(date);
+             }
+ 
+             return true;
+         }
+ 
++        // Older versions wrote DateTime.MinValue as a local time of the writer. That of another zone than this one cannot
++        // be told from an ordinary date.
++        private static BsonValue FromOldText(DateTime utc) =>
++            utc.Year == 1 && utc == DateTime.MinValue.ToUniversalTime() ? DateTime.MinValue : FromUtc(utc);
++
+         private static BsonValue FromUtc(DateTime utc)
+         {
+-            // DateTime.MinValue and MaxValue are no instants, but text shows them as UTC or as a local time of the writer.
+-            // Those of another zone than UTC and this one cannot be told from ordinary dates.
+-            if (utc.Year == 1 && (utc.Truncate() == DateTime.MinValue || utc == DateTime.MinValue.ToUniversalTime())) return DateTime.MinValue;
++            // No document can hold the ticks of DateTime.MaxValue, so also its old text names nothing else.
++            if (utc.Year == 1 && utc.Truncate() == DateTime.MinValue) return DateTime.MinValue;
+             if (utc.Year == 9999 && (utc == DateTime.MaxValue || utc == DateTime.MaxValue.ToUniversalTime())) return DateTime.MaxValue;
+ 
+             return BsonValue.FromStoredDate(utc.Truncate());
+diff --git a/LiteDB/Document/Expression/Methods/Date.cs b/LiteDB/Document/Expression/Methods/Date.cs
+index f0b1085..d821f0b 100644
+--- a/LiteDB/Document/Expression/Methods/Date.cs
++++ b/LiteDB/Document/Expression/Methods/Date.cs
+@@ -146,7 +146,7 @@ namespace LiteDB
+         {
+             if (date.IsDateTime)
+             {
+-                return date.ToUtcDate();
++                return date.UtcInstant;
+             }
+ 
+             return BsonValue.Null;
+diff --git a/LiteDB/Document/Expression/Parser/BsonExpressionOperators.cs b/LiteDB/Document/Expression/Parser/BsonExpressionOperators.cs
+index a3eb016..95a0420 100644
+--- a/LiteDB/Document/Expression/Parser/BsonExpressionOperators.cs
++++ b/LiteDB/Document/Expression/Parser/BsonExpressionOperators.cs
+@@ -356,7 +356,7 @@ namespace LiteDB
+                     case "$binary": return BsonExpressionMethods.BINARY(values[0]);
+                     case "$oid": return BsonExpressionMethods.OBJECTID(values[0]);
+                     case "$guid": return BsonExpressionMethods.GUID(values[0]);
+-                    case "$date": return BsonExpressionMethods.DATE(Collation.Binary, values[0]);
++                    case "$date": return DateText.TryParseLiteral(values[0].AsString, Collation.Binary.Culture.DateTimeFormat, out var date) ? date : BsonValue.Null;
+                     case "$numberLong": return BsonExpressionMethods.LONG(values[0]);
+                     case "$numberDecimal": return BsonExpressionMethods.DECIMAL(Collation.Binary, values[0]);
+                     case "$minValue": return BsonExpressionMethods.MINVALUE();
+diff --git a/LiteDB/Document/Json/JsonWriter.cs b/LiteDB/Document/Json/JsonWriter.cs
+index 406fba5..da3bcfd 100644
+--- a/LiteDB/Document/Json/JsonWriter.cs
++++ b/LiteDB/Document/Json/JsonWriter.cs
+@@ -121,7 +121,7 @@ namespace LiteDB
+                     break;
+ 
+                 case BsonType.DateTime:
+-                    this.WriteExtendDataType("$date", value.AsUtcDateTime.ToString("o"));
++                    this.WriteExtendDataType("$date", value.UtcInstant.ToString("o"));
+                     break;
+ 
+                 case BsonType.Int64:
+diff --git a/LiteDB/Engine/Engine/Collection.cs b/LiteDB/Engine/Engine/Collection.cs
+index 45addff..90b6274 100644
+--- a/LiteDB/Engine/Engine/Collection.cs
++++ b/LiteDB/Engine/Engine/Collection.cs
+@@ -37,6 +37,8 @@ namespace LiteDB.Engine
+ 
+                 LOG($"drop collection `{name}`", "COMMAND");
+ 
++                _header.Pragmas.DateKeys.Examine(snapshot);
++
+                 // call drop collection service
+                 snapshot.DropCollection(transaction.Safepoint);
+ 
+diff --git a/LiteDB/Engine/Engine/Delete.cs b/LiteDB/Engine/Engine/Delete.cs
+index c04e79e..6f7263b 100644
+--- a/LiteDB/Engine/Engine/Delete.cs
++++ b/LiteDB/Engine/Engine/Delete.cs
+@@ -10,7 +10,9 @@ namespace LiteDB.Engine
+         /// <summary>
+         /// Implements delete based on IDs enumerable
+         /// </summary>
+-        public int Delete(string collection, IEnumerable<BsonValue> ids)
++        public int Delete(string collection, IEnumerable<BsonValue> ids) => this.Delete(collection, ids, null);
++
++        private int Delete(string collection, IEnumerable<BsonValue> ids, BsonExpression predicate)
+         {
+             if (collection.IsNullOrWhiteSpace()) throw new ArgumentNullException(nameof(collection));
+             if (ids == null) throw new ArgumentNullException(nameof(ids));
+@@ -28,11 +30,15 @@ namespace LiteDB.Engine
+                 LOG($"delete `{collection}`", "COMMAND");
+ 
+                 var count = 0;
+-                var pk = collectionPage.PK;
++
++                _header.Pragmas.DateKeys.Examine(snapshot);
++
++                // With outdated keys an _id can stand for a later row of the query that still produces the ids.
++                if (this.ComputedIndexesOutdated) ids = ids.ToList();
+ 
+                 foreach (var id in ids)
+                 {
+-                    var pkNode = indexer.Find(pk, id, false, LiteDB.Query.Ascending);
++                    var pkNode = _header.Pragmas.DateKeys.FindPrimary(snapshot, indexer, id, predicate);
+ 
+                     // if pk not found, continue
+                     if (pkNode == null)
+@@ -112,7 +118,7 @@ namespace LiteDB.Engine
+                     }
+                 }
+ 
+-                return this.Delete(collection, getIds());
++                return this.Delete(collection, getIds(), predicate);
+             }
+         }
+     }
+diff --git a/LiteDB/Engine/Engine/Index.cs b/LiteDB/Engine/Engine/Index.cs
+index c2dac0d..0bbafee 100644
+--- a/LiteDB/Engine/Engine/Index.cs
++++ b/LiteDB/Engine/Engine/Index.cs
+@@ -255,6 +255,8 @@ namespace LiteDB.Engine
+                     return true;
+                 }
+ 
++                _header.Pragmas.DateKeys.Examine(snapshot);
++
+                 // delete all data pages + indexes pages
+                 indexer.DropIndex(index);
+ 
+diff --git a/LiteDB/Engine/Engine/IndexMigration.Computed.cs b/LiteDB/Engine/Engine/IndexMigration.Computed.cs
+index ae14be0..acdedb9 100644
+--- a/LiteDB/Engine/Engine/IndexMigration.Computed.cs
++++ b/LiteDB/Engine/Engine/IndexMigration.Computed.cs
+@@ -9,13 +9,13 @@ namespace LiteDB.Engine
+         private bool _committingComputedRebuild;
+         private bool _computedRebuildPostponed;
+ 
+-        /// <summary>Computed indexes may hold outdated keys, so queries do not use them.</summary>
++        /// <summary>Computed indexes and date keys may be outdated, so queries do not use them.</summary>
+         internal bool ComputedIndexesOutdated => !_header.Pragmas.ComputedKeysCurrent;
+ 
+         /// <summary>
+-        /// Files of revision 1 are ordered by the current comparer; only keys that an index expression
+-        /// computes can differ from what the engine computes now. The first writable open regenerates
+-        /// them. When it cannot, the file opens as it is: queries do not use computed indexes while
++        /// Files of revision 1 or 2 are ordered by the current comparer, except for some dates; only keys that an index expression
++        /// computes, and dates, can differ from what the engine computes now. The first writable open corrects them. When it
++        /// cannot, the file opens as it is: queries do not use computed indexes, nor indexes with wrong dates, while
+         /// <see cref="EnginePragmas.ComputedKeysCurrent"/> is false, and the next open tries again.
+         /// </summary>
+         private void RebuildComputedIndexes()
+@@ -115,7 +115,7 @@ namespace LiteDB.Engine
+         }
+ 
+         internal static void WarnComputedRebuildPostponed(Exception reason) =>
+-            EngineDiagnostics.Warn("The computed indexes of this database are outdated and could not be rebuilt; " +
+-                "queries scan documents instead of using them: " + reason.Message);
++            EngineDiagnostics.Warn("Indexes of this database can hold outdated keys and could not be rebuilt; " +
++                "queries scan documents instead of using such an index: " + reason.Message);
+     }
+ }
+diff --git a/LiteDB/Engine/Engine/IndexMigration.cs b/LiteDB/Engine/Engine/IndexMigration.cs
+index 9c100ef..cebf9ff 100644
+--- a/LiteDB/Engine/Engine/IndexMigration.cs
++++ b/LiteDB/Engine/Engine/IndexMigration.cs
+@@ -81,15 +81,18 @@ namespace LiteDB.Engine
+                 {
+                     var snapshot = validation.CreateSnapshot(LockMode.Read, collection.Key, false);
+                     var indexer = new IndexService(snapshot, _header.Pragmas.Collation, _disk.MAX_ITEMS_COUNT);
++                    // indexes on member paths need this only if they hold outdated dates
++                    var outdated = computedOnly ? this.FindStaleMemberPathKeys(snapshot, indexer, capacity, true).Indexes : null;
+                     if (computedOnly)
+                     {
+-                        if (snapshot.CollectionPage.GetCollectionIndexes().All(x => IndexExpressionIdentity.IsMemberPath(x.BsonExpr))) continue;
++                        if (outdated.Count == 0 && snapshot.CollectionPage.GetCollectionIndexes()
++                            .All(x => IndexExpressionIdentity.IsMemberPath(x.BsonExpr))) continue;
+                         this.PreflightComputedCollection(snapshot, indexer);
+                     }
+                     collections.Add(collection.Key);
+                     foreach (var index in snapshot.CollectionPage.GetCollectionIndexes())
+                     {
+-                        if (computedOnly && IndexExpressionIdentity.IsMemberPath(index.BsonExpr)) continue;
++                        if (computedOnly && IndexExpressionIdentity.IsMemberPath(index.BsonExpr) && !outdated.Contains(index.Name)) continue;
+                         if (index.IndexType != 0)
+                         {
+                             this.ValidateVectorMigration(snapshot, indexer, index, capacity);
+@@ -134,7 +137,7 @@ namespace LiteDB.Engine
+                             }
+                         }
+                     }
+-                    if (!computedOnly) this.FindStaleMemberPathDocuments(snapshot, indexer, capacity, null);
++                    if (!computedOnly) this.FindStaleMemberPathKeys(snapshot, indexer, capacity, false);
+                 }
+                 capacity.Validate(validation.CreateSnapshot(LockMode.Read, "$migration_capacity", false), _header);
+                 if (computedOnly && collections.Count != 0) this.RequireRepeatableCheckpoint(capacity.MaximumLength);
+@@ -156,7 +159,7 @@ namespace LiteDB.Engine
+                 {
+                     var snapshot = transaction.CreateSnapshot(LockMode.Write, collection, false);
+                     var indexer = new IndexService(snapshot, _header.Pragmas.Collation, _disk.MAX_ITEMS_COUNT);
+-                    if (!computedOnly) this.ReorderMemberPathIndexes(snapshot, indexer);
++                    this.ReorderMemberPathIndexes(snapshot, indexer, computedOnly);
+                     var indexes = snapshot.CollectionPage.GetCollectionIndexes()
+                         .Where(x => !IndexExpressionIdentity.IsMemberPath(x.BsonExpr))
+                         .Select(x => new
+diff --git a/LiteDB/Engine/Engine/IndexMigrationStaleKeys.cs b/LiteDB/Engine/Engine/IndexMigrationStaleKeys.cs
+index 66de61d..a3bed67 100644
+--- a/LiteDB/Engine/Engine/IndexMigrationStaleKeys.cs
++++ b/LiteDB/Engine/Engine/IndexMigrationStaleKeys.cs
+@@ -8,15 +8,27 @@ namespace LiteDB.Engine
+ {
+     public partial class LiteEngine
+     {
+-        private void ReorderMemberPathIndexes(Snapshot snapshot, IndexService indexer)
++        private sealed class StaleKeys
+         {
+-            var sameLength = new List<KeyValuePair<PageAddress, BsonValue>>();
+-            var stale = this.FindStaleMemberPathDocuments(snapshot, indexer, null, sameLength);
+-            this.RepairStaleMemberPathDocuments(snapshot, indexer, stale, sameLength);
++            /// <summary>Primary-key positions of documents whose nodes must be replaced.</summary>
++            public List<PageAddress> Documents { get; } = new List<PageAddress>();
++
++            /// <summary>Nodes whose key can be overwritten, with the right key.</summary>
++            public List<KeyValuePair<PageAddress, BsonValue>> SameLength { get; } = new List<KeyValuePair<PageAddress, BsonValue>>();
++
++            /// <summary>Indexes to put in order again.</summary>
++            public HashSet<string> Indexes { get; } = new HashSet<string>();
++        }
++
++        /// <summary>Corrects the keys of the indexes on member paths, and their order.</summary>
++        /// <param name="datesOnly">The file is of revision 1 or later: only dates can be wrong.</param>
++        private void ReorderMemberPathIndexes(Snapshot snapshot, IndexService indexer, bool datesOnly)
++        {
++            var stale = this.FindStaleMemberPathKeys(snapshot, indexer, null, datesOnly);
++            this.RepairStaleMemberPathDocuments(snapshot, indexer, stale);
+             foreach (var index in snapshot.CollectionPage.GetCollectionIndexes())
+             {
+-                if (index.IndexType == 0 && IndexExpressionIdentity.IsMemberPath(index.BsonExpr))
+-                    this.ReorderIndex(snapshot, indexer, index);
++                if (stale.Indexes.Contains(index.Name)) this.ReorderIndex(snapshot, indexer, index);
+             }
+         }
+ 
+@@ -33,23 +45,23 @@ namespace LiteDB.Engine
+         private static bool MayHoldStaleKey(BsonValue key) => key.IsNumber || key.IsDateTime || key.IsDocument || key.IsArray;
+ 
+         /// <summary>
+-        /// Primary-key positions of documents whose primary or member-path keys no longer
++        /// Finds documents whose primary or member-path keys no longer
+         /// equal their document under the current comparer. Migration reuses member-path
+         /// nodes by their stored keys, so these must be regenerated from the document.
+         /// If the right keys have the size of the stored ones, as with a wrong date,
+-        /// <paramref name="sameLength"/> gets the nodes and those keys instead: they are
+-        /// corrected in place and need no space.
++        /// they are corrected in place and need no space.
+         /// </summary>
+-        private List<PageAddress> FindStaleMemberPathDocuments(Snapshot snapshot, IndexService indexer, IndexMigrationCapacity capacity,
+-            List<KeyValuePair<PageAddress, BsonValue>> sameLength)
++        private StaleKeys FindStaleMemberPathKeys(Snapshot snapshot, IndexService indexer, IndexMigrationCapacity capacity, bool datesOnly)
+         {
+             var collation = _header.Pragmas.Collation;
+             var memberPaths = snapshot.CollectionPage.GetCollectionIndexes()
+-                .Where(x => x.IndexType == 0 && IndexExpressionIdentity.IsMemberPath(x.BsonExpr))
++                .Where(x => x.IndexType == 0 && IndexExpressionIdentity.IsMemberPath(x.BsonExpr) &&
++                    (!datesOnly || IndexDateKeys.MayHaveDates(indexer, x)))
+                 .ToArray();
++            var stale = new StaleKeys();
++            if (memberPaths.Length == 0) return stale;
+             var slots = new HashSet<byte>(memberPaths.Select(x => x.Slot));
+             var data = new DataService(snapshot, _disk.MAX_ITEMS_COUNT);
+-            var stale = new List<PageAddress>();
+             long repairBytes = 0;
+ 
+             foreach (var primary in indexer.FindAll(snapshot.CollectionPage.PK, LiteDB.Query.Ascending))
+@@ -57,17 +69,19 @@ namespace LiteDB.Engine
+                 // Read the nodes before any safepoint can release these nodes.
+                 var position = primary.Position;
+                 var stored = indexer.GetNodeList(position).Where(x => slots.Contains(x.Slot)).ToArray();
+-                if (stored.Any(x => MayHoldStaleKey(x.Key)))
++                if (stored.Any(x => datesOnly ? IndexDateKeys.HasDate(x.Key) : MayHoldStaleKey(x.Key)))
+                 {
+                     BsonDocument document;
+-                    using (var reader = new BufferReader(data.Read(primary.DataBlock), true) { AllowDeeperNesting = true })
+-                        document = reader.ReadDocument().GetValue();
++                    using (var reader = new BufferReader(data.Read(primary.DataBlock), true))
++                        document = data.ReadDocument(reader, null, true, primary.DataBlock).GetValue();
+                     var keys = memberPaths.Select(index => new KeyValuePair<CollectionIndex, BsonValue[]>(
+                         index, index.BsonExpr.GetIndexKeys(document, collation).ToArray())).ToArray();
+                     var changed = new List<KeyValuePair<PageAddress, BsonValue>>();
+                     if (keys.All(x => TryMatchKeys(stored.Where(s => s.Slot == x.Key.Slot).ToArray(), x.Value, collation, changed)))
+                     {
+-                        sameLength?.AddRange(changed);
++                        stale.SameLength.AddRange(changed);
++                        foreach (var item in changed)
++                            stale.Indexes.Add(memberPaths.First(x => x.Slot == stored.First(n => n.Position.Equals(item.Key)).Slot).Name);
+                     }
+                     else
+                     {
+@@ -80,11 +94,15 @@ namespace LiteDB.Engine
+                             }
+                             repairBytes += IndexNode.GetNodeLength(MAX_LEVEL_LENGTH, key, out _) + BasePage.SLOT_SIZE;
+                         }
+-                        stale.Add(position);
++                        stale.Documents.Add(position);
+                     }
+                 }
+                 snapshot.Safepoint();
+             }
++            var everyIndex = !datesOnly || stale.Documents.Count != 0;
++            stale.Indexes.UnionWith(memberPaths
++                .Where(x => everyIndex || !stale.Indexes.Contains(x.Name) && !IndexDateKeys.IsInOrder(snapshot, indexer, x, collation))
++                .Select(x => x.Name).ToArray());
+             capacity?.AddOrdinaryIndex(repairBytes, 0);
+             return stale;
+         }
+@@ -115,25 +133,24 @@ namespace LiteDB.Engine
+         /// generated from the document. Other indexes are regenerated later. Nodes are
+         /// linked into the still-unordered lists here; <see cref="ReorderIndex"/> orders them.
+         /// </summary>
+-        private void RepairStaleMemberPathDocuments(Snapshot snapshot, IndexService indexer, List<PageAddress> stale,
+-            List<KeyValuePair<PageAddress, BsonValue>> sameLength)
++        private void RepairStaleMemberPathDocuments(Snapshot snapshot, IndexService indexer, StaleKeys stale)
+         {
+-            foreach (var item in sameLength)
++            foreach (var item in stale.SameLength)
+             {
+                 indexer.GetNode(item.Key).SetKeyOfSameLength(item.Value);
+                 snapshot.Safepoint();
+             }
+-            if (stale.Count == 0) return;
++            if (stale.Documents.Count == 0) return;
+             var collation = _header.Pragmas.Collation;
+             var col = snapshot.CollectionPage;
+             var memberPaths = col.GetCollectionIndexes()
+                 .Where(x => x.IndexType == 0 && x.Name != "_id" && IndexExpressionIdentity.IsMemberPath(x.BsonExpr))
+                 .Select(x => x.Name).ToArray();
+-            var blocks = new List<PageAddress>(stale.Count);
++            var blocks = new List<PageAddress>(stale.Documents.Count);
+ 
+             // Remove every stale node first: a stored key may equal another document's
+             // corrected key, and unique inserts must only see validated document keys.
+-            foreach (var position in stale)
++            foreach (var position in stale.Documents)
+             {
+                 blocks.Add(indexer.GetNode(position).DataBlock);
+                 indexer.DeleteAll(position);
+@@ -144,8 +161,8 @@ namespace LiteDB.Engine
+             foreach (var dataBlock in blocks)
+             {
+                 BsonDocument document;
+-                using (var reader = new BufferReader(data.Read(dataBlock), true) { AllowDeeperNesting = true })
+-                    document = reader.ReadDocument().GetValue();
++                using (var reader = new BufferReader(data.Read(dataBlock), true))
++                    document = data.ReadDocument(reader, null, true, dataBlock).GetValue();
+                 var last = indexer.AddNode(col.PK, document["_id"], dataBlock, null);
+                 foreach (var name in memberPaths)
+                 {
+diff --git a/LiteDB/Engine/Engine/Insert.cs b/LiteDB/Engine/Engine/Insert.cs
+index 53ef84a..b044b3b 100644
+--- a/LiteDB/Engine/Engine/Insert.cs
++++ b/LiteDB/Engine/Engine/Insert.cs
+@@ -70,6 +70,10 @@ namespace LiteDB.Engine
+                 throw LiteException.InvalidDataType("_id", id);
+             }
+ 
++            // the primary key finds a duplicate only under its right key
++            if (this.ComputedIndexesOutdated && _header.Pragmas.DateKeys.FindPrimary(snapshot, indexer, id) != null)
++                throw LiteException.IndexDuplicateKey("_id", id);
++
+             // the new row does not belong to the result of a query that is already open in this transaction
+             snapshot.BeforeInsertOrDropIndex();
+ 
+diff --git a/LiteDB/Engine/Engine/Update.cs b/LiteDB/Engine/Engine/Update.cs
+index 65df468..87fe5a9 100644
+--- a/LiteDB/Engine/Engine/Update.cs
++++ b/LiteDB/Engine/Engine/Update.cs
+@@ -28,6 +28,8 @@ namespace LiteDB.Engine
+ 
+                 LOG($"update `{collection}`", "COMMAND");
+ 
++                _header.Pragmas.DateKeys.Examine(snapshot);
++
+                 foreach (var doc in docs)
+                 {
+                     _state.Validate();
+@@ -107,7 +109,7 @@ namespace LiteDB.Engine
+             }
+             
+             // find indexNode from pk index
+-            var pkNode = indexer.Find(col.PK, id, false, LiteDB.Query.Ascending);
++            var pkNode = _header.Pragmas.DateKeys.FindPrimary(snapshot, indexer, id, single: true);
+             
+             // if not found document, no updates
+             if (pkNode == null) return false;
+diff --git a/LiteDB/Engine/Engine/Upsert.cs b/LiteDB/Engine/Engine/Upsert.cs
+index 32f535f..e64bcd0 100644
+--- a/LiteDB/Engine/Engine/Upsert.cs
++++ b/LiteDB/Engine/Engine/Upsert.cs
+@@ -27,6 +27,8 @@ namespace LiteDB.Engine
+ 
+                 LOG($"upsert `{collection}`", "COMMAND");
+ 
++                _header.Pragmas.DateKeys.Examine(snapshot);
++
+                 foreach (var doc in docs)
+                 {
+                     _state.Validate();
+diff --git a/LiteDB/Engine/EnginePragmas.cs b/LiteDB/Engine/EnginePragmas.cs
+index 7873893..3f4bae0 100644
+--- a/LiteDB/Engine/EnginePragmas.cs
++++ b/LiteDB/Engine/EnginePragmas.cs
+@@ -29,8 +29,10 @@ namespace LiteDB.Engine
+         public const int P_LIMIT_SIZE = 101; // 101-108 (8 bytes)
+         public const int P_INDEX_ORDER_VERSION = 165; // 165 (1 byte)
+         // Raise this when stored keys no longer match what the engine computes. Revision 1 introduced the
+-        // current key order; revision 2 changed keys of some index expressions (#3191).
+-        internal const byte INDEX_ORDER_VERSION = 2;
++        // current key order; revision 2 changed keys of some index expressions (#3191);
++        // revision 3 made the keys of DateTime.MinValue and MaxValue independent of the time zone,
++        // and corrects date keys, and their order, that earlier revisions took from local times.
++        internal const byte INDEX_ORDER_VERSION = 3;
+         internal const byte INDEX_ORDERED_VERSION = 1;
+ 
+         /// <summary>
+@@ -78,10 +80,12 @@ namespace LiteDB.Engine
+ 
+         /// <summary>
+         /// False while indexes may hold keys that their expressions no longer compute. Queries then
+-        /// use only indexes on plain member paths.
++        /// use only indexes on plain member paths, and of these only the ones that <see cref="DateKeys"/> finds current.
+         /// </summary>
+         internal bool ComputedKeysCurrent => IndexOrderVersion == INDEX_ORDER_VERSION;
+ 
++        internal IndexDateKeys DateKeys { get; }
++
+         internal void CompleteIndexMigration()
+         {
+             IndexOrderVersion = INDEX_ORDER_VERSION;
+@@ -98,6 +102,7 @@ namespace LiteDB.Engine
+         public EnginePragmas(HeaderPage headerPage)
+         {
+             _headerPage = headerPage;
++            this.DateKeys = new IndexDateKeys(this);
+ 
+             _pragmas = new Dictionary<string, Pragma>(StringComparer.OrdinalIgnoreCase)
+             {
+diff --git a/LiteDB/Engine/Query/IndexQuery/IndexOutdatedPrimary.cs b/LiteDB/Engine/Query/IndexQuery/IndexOutdatedPrimary.cs
+new file mode 100644
+index 0000000..ff1239e
+--- /dev/null
++++ b/LiteDB/Engine/Query/IndexQuery/IndexOutdatedPrimary.cs
+@@ -0,0 +1,31 @@
++using System.Collections.Generic;
++using System.Linq;
++
++namespace LiteDB.Engine
++{
++    /// <summary>
++    /// _id = value, or _id IN values, in a file whose primary key can hold wrong date keys: finds every document with
++    /// such an _id under any key. The condition stays a filter
++    /// </summary>
++    internal sealed class IndexOutdatedPrimary : IndexIn
++    {
++        private readonly Snapshot _snapshot;
++        private readonly IndexDateKeys _dateKeys;
++
++        public IndexOutdatedPrimary(string name, BsonArray values, Snapshot snapshot, IndexDateKeys dateKeys)
++            : base(name, values, Query.Ascending)
++        {
++            _snapshot = snapshot;
++            _dateKeys = dateKeys;
++        }
++
++        public override IEnumerable<IndexNode> Execute(IndexService indexer, CollectionIndex index)
++        {
++            foreach (var value in new SortedSet<BsonValue>(this.Values.Where(x => !x.IsMinValue && !x.IsMaxValue), indexer.Collation))
++            {
++                foreach (var position in _dateKeys.FindAllPrimary(_snapshot, indexer, value)) yield return indexer.GetNode(position);
++                indexer.Safepoint();
++            }
++        }
++    }
++}
+diff --git a/LiteDB/Engine/Query/Pipeline/BasePipe.cs b/LiteDB/Engine/Query/Pipeline/BasePipe.cs
+index 601be53..92498ad 100644
+--- a/LiteDB/Engine/Query/Pipeline/BasePipe.cs
++++ b/LiteDB/Engine/Query/Pipeline/BasePipe.cs
+@@ -49,6 +49,7 @@ namespace LiteDB.Engine
+         {
+             // cached services
+             string last = null;
++            Snapshot snapshot = null;
+             IndexService indexer = null;
+             CollectionIndex index = null;
+             IDocumentLookup lookup = null;
+@@ -94,7 +95,7 @@ namespace LiteDB.Engine
+                 {
+                     last = refCol.AsString;
+ 
+-                    var snapshot = this.OpenIncluded(last);
++                    snapshot = this.OpenIncluded(last);
+                     indexer = new IndexService(snapshot, _pragmas.Collation, _maxItemsCount);
+                     lookup = new DatafileLookup(new DataService(snapshot, _maxItemsCount), _pragmas.UtcDate, null);
+ 
+@@ -109,7 +110,7 @@ namespace LiteDB.Engine
+                     try
+                     {
+                         refDoc = _pragmas.IndexesOrdered
+-                            ? LoadNode(lookup, indexer.Find(index, refId, false, Query.Ascending))
++                            ? LoadNode(lookup, _pragmas.DateKeys.FindPrimary(snapshot, indexer, refId))
+                             : this.ScanPrimaryKey(indexer, index, lookup, refId);
+                     }
+                     catch (Exception ex) when (ReadFailure.Mark(ex)) { throw; }
+diff --git a/LiteDB/Engine/Query/QueryExecutor.cs b/LiteDB/Engine/Query/QueryExecutor.cs
+index 2f7f81a..e50e952 100644
+--- a/LiteDB/Engine/Query/QueryExecutor.cs
++++ b/LiteDB/Engine/Query/QueryExecutor.cs
+@@ -103,7 +103,7 @@ namespace LiteDB.Engine
+                 }
+ 
+                 // execute optimization before run query (will fill missing _query properties instance)
+-                var optimizer = new QueryOptimization(snapshot, _query, _source, _pragmas.Collation, _pragmas.IndexesOrdered, _pragmas.ComputedKeysCurrent, _pragmas.UtcDate);
++                var optimizer = new QueryOptimization(snapshot, _query, _source, _pragmas.Collation, _pragmas.IndexesOrdered, _pragmas.ComputedKeysCurrent, _pragmas.UtcDate, _pragmas.DateKeys);
+ 
+                 var queryPlan = optimizer.ProcessQuery();
+ 
+diff --git a/LiteDB/Engine/Query/QueryOptimization.Index.cs b/LiteDB/Engine/Query/QueryOptimization.Index.cs
+index 174c5e7..2d886b0 100644
+--- a/LiteDB/Engine/Query/QueryOptimization.Index.cs
++++ b/LiteDB/Engine/Query/QueryOptimization.Index.cs
+@@ -26,6 +26,26 @@ namespace LiteDB.Engine
+                     !_query.Includes.Any(include => IncludeChangesIndex(include, x.BsonExpr)))
+                 .ToArray();
+ 
++            // Date keys can be outdated until the file is migrated. Only the index that the query would use is
++            // examined, so that a damaged one cannot break queries that do not need it.
++            while (true)
++            {
++                _booleanCoveredTerms = null;
++                var lowest = this.ChooseIndex(indexes, fields);
++                if (lowest == null || lowest.Index is IndexEmpty) return lowest;
++                var index = indexes.First(x => x.Name == lowest.Index.Name);
++                // wrong date keys do not affect a seek for an _id without dates
++                var ids = index.Name != "_id" ? null :
++                    lowest.Index is IndexEquals equals ? new BsonArray { equals.Value } : (lowest.Index as IndexIn)?.Values;
++                if (ids?.Any(IndexDateKeys.HasDate) == false) return lowest;
++                if (this.HasCurrentDates(index)) return lowest;
++                if (ids != null) return new IndexCost(index, null, new IndexOutdatedPrimary(index.Name, ids, _snapshot, _dateKeys));
++                indexes = indexes.Where(x => x != index).ToArray();
++            }
++        }
++
++        private IndexCost ChooseIndex(CollectionIndex[] indexes, HashSet<string> fields)
++        {
+             // if query contains a single field used, give preferred if this index exists
+             var preferred = fields.Count == 1 && !IsIncludedRootField(fields.First()) ? GetFieldIndexExpression(fields.First()) : null;
+ 
+@@ -141,6 +161,8 @@ namespace LiteDB.Engine
+             return zone.BaseUtcOffset == TimeSpan.Zero && zone.GetAdjustmentRules().Length == 0;
+         }
+ 
++        private bool HasCurrentDates(CollectionIndex index) => _dateKeys == null || _dateKeys.IsCurrent(_snapshot, index);
++
+         private CollectionIndex FindPredicateIndex(CollectionIndex[] indexes, BsonExpression expression, out BsonExpression value)
+         {
+             value = null;
+diff --git a/LiteDB/Engine/Query/QueryOptimization.cs b/LiteDB/Engine/Query/QueryOptimization.cs
+index ddc12aa..6677e29 100644
+--- a/LiteDB/Engine/Query/QueryOptimization.cs
++++ b/LiteDB/Engine/Query/QueryOptimization.cs
+@@ -16,13 +16,15 @@ namespace LiteDB.Engine
+         private readonly bool _indexesOrdered;
+         private readonly bool _computedKeysCurrent;
+         private readonly bool _utcDate;
++        private readonly IndexDateKeys _dateKeys;
+         private readonly QueryPlan _queryPlan;
+         private readonly List<BsonExpression> _terms = new List<BsonExpression>();
+         private bool _vectorOrderConsumed;
+         private bool _vectorPrimaryOrderMatched;
+ 
+         public QueryOptimization(Snapshot snapshot, Query query, IEnumerable<BsonDocument> source, Collation collation,
+-            bool indexesOrdered = true, bool computedKeysCurrent = true, bool utcDate = false)
++            bool indexesOrdered = true, bool computedKeysCurrent = true, bool utcDate = false,
++            IndexDateKeys dateKeys = null)
+         {
+             if (query.Select == null) throw new ArgumentNullException(nameof(query.Select));
+ 
+@@ -32,6 +34,7 @@ namespace LiteDB.Engine
+             _indexesOrdered = indexesOrdered;
+             _computedKeysCurrent = computedKeysCurrent;
+             _utcDate = utcDate;
++            _dateKeys = dateKeys;
+ 
+             _queryPlan = new QueryPlan(snapshot.CollectionName)
+             {
+@@ -224,7 +227,8 @@ namespace LiteDB.Engine
+                     {
+                         _queryPlan.Index = indexCost.Index;
+                         _queryPlan.IndexCost = indexCost.Cost;
+-                        _queryPlan.IndexExpression = indexCost.IndexExpression;
++                        // a wrong key must not be returned instead of the _id
++                        _queryPlan.IndexExpression = indexCost.Index is IndexOutdatedPrimary ? null : indexCost.IndexExpression;
+                     }
+                     else
+                     {
+@@ -233,7 +237,8 @@ namespace LiteDB.Engine
+ 
+                         _queryPlan.Index = new IndexAll("_id", Query.Ascending);
+                         _queryPlan.IndexCost = _queryPlan.Index.GetCost(pk);
+-                        _queryPlan.IndexExpression = "$._id";
++                        // without the expression, the order of its keys is not used
++                        _queryPlan.IndexExpression = this.HasCurrentDates(pk) ? "$._id" : null;
+                     }
+ 
+                     // get selected expression used as index
+diff --git a/LiteDB/Engine/Services/IndexDateKeys.cs b/LiteDB/Engine/Services/IndexDateKeys.cs
+new file mode 100644
+index 0000000..f813479
+--- /dev/null
++++ b/LiteDB/Engine/Services/IndexDateKeys.cs
+@@ -0,0 +1,256 @@
++using System;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++
++namespace LiteDB.Engine
++{
++    /// <summary>
++    /// Files before revision 3 can hold wrong date keys in indexes on member paths, and in the primary key:
++    /// DateTime.MinValue and MaxValue were local times of the machine that wrote them, and EnsureIndex of 6.0
++    /// prereleases took keys from local times, which mix the passes of a repeated hour up. Right keys can be in a wrong
++    /// order, because the same prereleases compared dates inside documents and arrays, and MaxValue, as local times.
++    /// This finds such indexes while the file still waits for the correction, and documents by an _id under a wrong key.
++    /// </summary>
++    internal class IndexDateKeys
++    {
++        private static readonly DateTime _low = new DateTime(1, 1, 2, 0, 0, 0, DateTimeKind.Utc);
++        private static readonly DateTime _high = new DateTime(9999, 12, 31, 0, 0, 0, DateTimeKind.Utc);
++
++        private sealed class State
++        {
++            /// <summary>All keys belong to their documents and are in order</summary>
++            public bool IsCurrent;
++
++            public bool InOrder;
++
++            /// <summary>For the primary key: the wrong keys of an _id. Null if the index is damaged</summary>
++            public SortedDictionary<BsonValue, List<BsonValue>> WrongKeys;
++
++            /// <summary>For a primary key in a wrong order: every _id that several documents have</summary>
++            public SortedSet<BsonValue> Repeated;
++        }
++
++        // By the head node, which an index keeps when its collection gets another name. An answer counts for every snapshot:
++        // this engine writes only right keys, and Examine runs before it removes the first wrong one.
++        private readonly ConcurrentDictionary<PageAddress, State> _states = new ConcurrentDictionary<PageAddress, State>();
++        private readonly EnginePragmas _pragmas;
++
++        public IndexDateKeys(EnginePragmas pragmas)
++        {
++            _pragmas = pragmas;
++        }
++
++        /// <summary>
++        /// The key is, or contains, a date
++        /// </summary>
++        internal static bool HasDate(BsonValue key)
++        {
++            if (key.IsDateTime) return true;
++            if (!key.IsDocument && !key.IsArray) return false;
++
++            // the _id of a caller can have any depth
++            var walk = new ContainerWalk(key);
++            do
++            {
++                while (walk.Next(out _, out var value))
++                {
++                    if (value.IsDateTime) return true;
++                    if (value.IsDocument || value.IsArray) walk.Enter(value);
++                }
++            }
++            while (walk.Leave());
++
++            return false;
++        }
++
++        /// <summary>
++        /// Walks the index. A seek can miss keys if this is false. Equal keys in a unique index are a fault too
++        /// </summary>
++        internal static bool IsInOrder(Snapshot snapshot, IndexService indexer, CollectionIndex index, Collation collation)
++        {
++            BsonValue previous = null;
++            foreach (var node in indexer.FindAll(index, Query.Ascending))
++            {
++                var key = node.Key;
++                if (previous != null && previous.CompareTo(key, collation) > (index.Unique ? -1 : 0)) return false;
++                previous = key;
++                snapshot.Safepoint();
++            }
++            return true;
++        }
++
++        /// <summary>
++        /// Two seeks: the index has dates, or documents or arrays that can contain them
++        /// </summary>
++        internal static bool MayHaveDates(IndexService indexer, CollectionIndex index)
++        {
++            var date = indexer.Find(index, DateTime.MinValue, true, Query.Ascending)?.Key;
++            if (date?.IsDateTime == true) return true;
++
++            var container = indexer.Find(index, new BsonDocument(), true, Query.Ascending)?.Key;
++            return container != null && (container.IsDocument || container.IsArray);
++        }
++
++        /// <summary>
++        /// Queries can use this index on a member path. Reads the documents behind its dates once
++        /// </summary>
++        internal bool IsCurrent(Snapshot snapshot, CollectionIndex index) =>
++            _pragmas.ComputedKeysCurrent || this.GetState(snapshot, index).IsCurrent;
++
++        /// <summary>
++        /// Must run before a transaction removes keys of the collection: afterwards a rollback or an older snapshot could
++        /// bring wrong keys back that nobody saw
++        /// </summary>
++        internal void Examine(Snapshot snapshot)
++        {
++            if (_pragmas.ComputedKeysCurrent || snapshot.CollectionPage == null) return;
++
++            foreach (var index in snapshot.CollectionPage.GetCollectionIndexes()
++                .Where(x => x.IndexType == 0 && IndexExpressionIdentity.IsMemberPath(x.BsonExpr)).ToArray())
++            {
++                this.GetState(snapshot, index);
++            }
++        }
++
++        private State GetState(Snapshot snapshot, CollectionIndex index) =>
++            _states.TryGetValue(index.Head, out var state) ? state : _states.GetOrAdd(index.Head, this.Check(snapshot, index));
++
++        private State Check(Snapshot snapshot, CollectionIndex index)
++        {
++            var primary = index.Name == "_id";
++            var state = new State { IsCurrent = true, InOrder = true, WrongKeys = new SortedDictionary<BsonValue, List<BsonValue>>(_pragmas.Collation) };
++            var indexer = new IndexService(snapshot, _pragmas.Collation, snapshot.MaxItemsCount);
++            try
++            {
++                if (!MayHaveDates(indexer, index)) return state;
++
++                state.IsCurrent = state.InOrder = IsInOrder(snapshot, indexer, index, _pragmas.Collation);
++                if (!state.IsCurrent && !primary) return state;
++
++                var seen = state.InOrder ? null : new SortedSet<BsonValue>(_pragmas.Collation);
++                state.Repeated = new SortedSet<BsonValue>(_pragmas.Collation);
++
++                var data = new DataService(snapshot, snapshot.MaxItemsCount);
++                foreach (var node in indexer.FindAll(index, Query.Ascending, HasDate))
++                {
++                    // a damaged document cannot be found by any index
++                    var key = node.Key;
++                    var document = TryReadDocument(data, node.DataBlock);
++                    if (document != null && seen?.Add(document["_id"]) == false) state.Repeated.Add(document["_id"]);
++                    if (document != null && !index.BsonExpr.GetIndexKeys(document, _pragmas.Collation)
++                        .Any(x => x.CompareTo(key, _pragmas.Collation) == 0))
++                    {
++                        state.IsCurrent = false;
++                        if (!primary) return state;
++                        if (!state.WrongKeys.TryGetValue(document["_id"], out var keys)) state.WrongKeys[document["_id"]] = keys = new List<BsonValue>();
++                        keys.Add(key);
++                    }
++                    snapshot.Safepoint();
++                }
++                return state;
++            }
++            catch (Exception ex) when (IsDamage(ex))
++            {
++                // Damaged: queries that can do without this index must not fail because of it. None can do without the
++                // primary key, which then serves as it is.
++                return new State { IsCurrent = primary };
++            }
++        }
++
++        /// <summary>
++        /// Finds a document by _id, also under a wrong key.
++        /// </summary>
++        /// <param name="predicate">Chooses among documents that have the same _id because their keys differed</param>
++        /// <param name="single">Refuse to choose among such documents</param>
++        internal IndexNode FindPrimary(Snapshot snapshot, IndexService indexer, BsonValue id, BsonExpression predicate = null, bool single = false)
++        {
++            var pk = snapshot.CollectionPage.PK;
++            var state = _pragmas.ComputedKeysCurrent || !HasDate(id) ? null : this.GetState(snapshot, pk);
++            if (state == null || state.IsCurrent) return indexer.Find(pk, id, false, Query.Ascending);
++
++            var found = this.FindAllPrimary(snapshot, indexer, id);
++            if (found.Count > 1 && single) throw LiteException.IndexDuplicateKey("_id", id);
++            var chosen = found.Count > 1 && predicate != null
++                ? found.Where(x => this.Matches(predicate, new DataService(snapshot, snapshot.MaxItemsCount), indexer.GetNode(x).DataBlock)).Take(1)
++                : found.Take(1);
++            return chosen.Select(indexer.GetNode).FirstOrDefault();
++        }
++
++        /// <summary>
++        /// Every document with this _id, in an outdated primary key
++        /// </summary>
++        internal List<PageAddress> FindAllPrimary(Snapshot snapshot, IndexService indexer, BsonValue id)
++        {
++            var pk = snapshot.CollectionPage.PK;
++            var state = this.GetState(snapshot, pk);
++            var keys = new List<BsonValue> { id };
++            if (state.WrongKeys.TryGetValue(id, out var wrong)) keys.AddRange(wrong);
++
++            var data = new DataService(snapshot, snapshot.MaxItemsCount);
++
++            // the key can be a wrong one of another document
++            bool HasId(PageAddress position)
++            {
++                var document = TryReadDocument(data, indexer.GetNode(position).DataBlock);
++                return document == null || document["_id"].CompareTo(id, _pragmas.Collation) == 0;
++            }
++
++            var found = Seek(indexer, pk, keys).Where(HasId).ToList();
++
++            // Seeks can miss keys in a wrong order. Dates themselves are in order except within a day of an end of the range.
++            var reliable = state.InOrder || !HasDate(id) || keys.All(x => x.IsDateTime && x.UtcInstant >= _low && x.UtcInstant < _high);
++            if (state.Repeated.Contains(id) || !reliable && found.Count == 0)
++                found = this.Walk(snapshot, indexer, pk, keys).Where(HasId).ToList();
++
++            return found;
++        }
++
++        private static IEnumerable<PageAddress> Seek(IndexService indexer, CollectionIndex pk, List<BsonValue> keys) =>
++            keys.Select(x => indexer.Find(pk, x, false, Query.Ascending)).Where(x => x != null).Select(x => x.Position);
++
++        private List<PageAddress> Walk(Snapshot snapshot, IndexService indexer, CollectionIndex pk, List<BsonValue> keys)
++        {
++            var positions = new List<PageAddress>();
++            foreach (var node in indexer.FindAll(pk, Query.Ascending, x => keys.Any(k => k.CompareTo(x, _pragmas.Collation) == 0)))
++            {
++                positions.Add(node.Position);
++                snapshot.Safepoint();
++            }
++            return positions;
++        }
++
++        private bool Matches(BsonExpression predicate, DataService data, PageAddress block)
++        {
++            var document = TryReadDocument(data, block, _pragmas.UtcDate);
++            if (document == null) return false;
++            try
++            {
++                var result = predicate.ExecuteScalar(document, _pragmas.Collation);
++                return result.IsBoolean && result.AsBoolean;
++            }
++            catch (Exception ex) when (!(ex is OutOfMemoryException))
++            {
++                // The query did not evaluate this condition for a document that it left out before.
++                return false;
++            }
++        }
++
++        // Damaged contents make the decoder fail in many ways.
++        private static bool IsDamage(Exception ex) => !(ex is OutOfMemoryException || ex is IOException);
++
++        private static BsonDocument TryReadDocument(DataService data, PageAddress block, bool utcDate = true)
++        {
++            try
++            {
++                using (var reader = new BufferReader(data.Read(block), utcDate))
++                    return data.ReadDocument(reader, null, utcDate, block).GetValue();
++            }
++            catch (Exception ex) when (IsDamage(ex))
++            {
++                return null;
++            }
++        }
++    }
++}
+diff --git a/LiteDB/Engine/SystemCollections/SysFileCsv.cs b/LiteDB/Engine/SystemCollections/SysFileCsv.cs
+index dad0d30..6b414ea 100644
+--- a/LiteDB/Engine/SystemCollections/SysFileCsv.cs
++++ b/LiteDB/Engine/SystemCollections/SysFileCsv.cs
+@@ -174,7 +174,7 @@ namespace LiteDB.Engine
+                     writer.Write($"\"{value.AsGuid.ToString()}\"");
+                     break;
+                 case BsonType.DateTime:
+-                    writer.Write($"\"{value.AsUtcDateTime.ToString("o")}\"");
++                    writer.Write($"\"{value.UtcInstant.ToString("o")}\"");
+                     break;
+                 default:
+                     writer.Write(value.ToString());
+diff --git a/docs/collation-runtime-compatibility.md b/docs/collation-runtime-compatibility.md
+index 255096b..871ec03 100644
+--- a/docs/collation-runtime-compatibility.md
++++ b/docs/collation-runtime-compatibility.md
+@@ -44,7 +44,7 @@ equality and need no document read. Unique checks and the page budget use the
+ document keys, so collisions exposed by regeneration reject before promotion.
+ 
+ All index changes and the completed ordering revision (header byte 165, currently
+-2) commit in one transaction. Documents, user version, collation, encryption and
++3) commit in one transaction. Documents, user version, collation, encryption and
+ other pragmas are retained. Revision zero means migration is still required,
+ including after interrupted promotion or an unconfirmed migration transaction.
+ Old WAL headers cannot lower the file version. Normal transaction WAL replay
+@@ -58,14 +58,14 @@ not create a whole-database backup. Subsequent opens use the revision and compar
+ stamp instead of repeating migration. Keep a backup before upgrading production
+ files, and rehearse large migrations and unique constraints on representative copies.
+ 
+-### Files of revision 1 (6.0 prereleases)
++### Files of revision 1 and 2 (6.0 prereleases)
+ 
+ 6.0 prereleases that write v11 or later write revision 1. Older prereleases, like 5.x, write
+ revision zero and take the migration above. It still refuses a file, without changing it,
+ when unique keys collide or a key is invalid (longer than 1023 bytes, for example). The changes
+ below can cause that too: drop the index with the version that wrote the file, or change the
+ documents. The indexes of a revision 1 file already follow the
+-current comparer, but an index expression can compute another key now. `FIRST`, `LAST` and
++current comparer, except for some dates (see below), but an index expression can compute another key now. `FIRST`, `LAST` and
+ `MATCH`, for example, returned a CLR null when they had no value, and `DISTINCT`, `UNION`
+ and `EXCEPT` told it apart from a BSON null. An index such as
+ `COUNT(DISTINCT(MAP($.L[*] => FIRST(@.T[*]))))` can therefore hold outdated keys, and
+@@ -73,12 +73,24 @@ and `EXCEPT` told it apart from a BSON null. An index such as
+ `KEYS($)`, lacks the keys of every document that existed before the index was created
+ ([#3191](https://github.com/litedb-org/LiteDB/issues/3191)).
+ 
++Until revision 3 the keys of `DateTime.MinValue` and `DateTime.MaxValue`, also inside documents and
++arrays, were local times of the machine that wrote them. In another time zone an index on a plain member,
++or the primary key, did not find them. Their key is now the end of the range itself. `EnsureIndex` of 6.0
++prereleases also took date keys from local times, so a date in a repeated local hour could get the key of
++the other pass, or a date near an end of the range a wrong one. The same prereleases compared dates inside
++documents and arrays as local times, so the documents of a repeated hour could be in a wrong order in an index
++on such a member, or in the primary key.
++
+ The first writable open regenerates every computed and multikey index, and every computed
+ vector index, from the documents. It uses the preflight, the single transaction and the
+-recovery described above. The file version does not change. Without such an index only the
+-header revision is written.
+-
+-Until that has happened, queries do not use these indexes. They use indexes on plain
++recovery described above. In the primary key and in indexes on plain members it compares every key that
++is or contains a date with its document, corrects wrong ones in place, and puts an index with a wrong key or a
++wrong order in order again. The file version does not change. If no index needs any of this, only the header revision is written.
++
++Until that has happened, queries do not use these indexes, nor one on a plain member with a wrong
++date key or a wrong order. To find that out, the first query that would use an index
++with dates, and the first change in a collection with such an index, read the documents behind them. This happens again
++each time the engine opens the file, which a Shared connection can do for every operation. Queries use other indexes on plain
+ member paths or scan documents, so results are correct but can be slower. This applies to:
+ 
+ - a read-only open, which needs no writable open first and no `legacy index scan`;
+@@ -92,7 +104,8 @@ member paths or scan documents, so results are correct but can be slower. This a
+   is a `MemoryStream` (not a derived class) that can grow, it is rebuilt. It reserves the
+   memory first, which can be several times what the rebuild needs.
+ 
+-Nothing of the rebuild is committed and the file opens anyway. What was damaged before stays
++Nothing of the rebuild is committed and the file opens anyway. A query that would use an outdated index reads
++documents instead, so a document that cannot be read makes it fail; `_id = value` and `_id IN values` do not. What was damaged before stays
+ unusable: operations that need a damaged page fail, and a collection with damaged vector
+ metadata refuses writes and vector queries.
+ 
+@@ -102,7 +115,9 @@ once in its lifetime, because every operation can open the file again. The remed
+ the reason:
+ 
+ - Colliding or invalid keys: change the documents or drop the index. `Rebuild()` fails for
+-  the same reason. That closes a Direct connection, but the file is unchanged.
++  the same reason. That closes a Direct connection, but the file is unchanged. If only an `_id` is stored
++  twice, `Rebuild()` can succeed and keep one of the documents; the other is then only in the backup, and
++  `_rebuild_errors` names its `_id`. So delete the one you do not need first.
+ - No room: raise `LIMIT_SIZE`, use `index migration limit size`, or free disk space.
+ - Opened from a stream: open the file once by its name, or pass a log stream that is stored
+   like the data. Keep that log and pass both again until closing the database has emptied
+@@ -120,12 +135,16 @@ the reason:
+ A failed write (other than a full disk or a missing permission) or a failed sync still fails
+ the open. So does a caller's data or log stream with a buffer of its own on a full disk, because
+ it keeps trying to write what was refused. Until the rebuild has happened, a
+-unique computed index checks new keys against its outdated ones: it can reject a key that is
+-free or accept a duplicate, which then makes the rebuild collide.
++unique index checks new keys against its outdated ones: it can reject a key that is
++free or accept a duplicate, which then makes the rebuild collide. An `_id` with a wrong key or in a wrong order is still found, if need be by a walk through the primary key (unless one of
++its pages is damaged), but blocks
++inserting the `_id` that this key stands for.
++If two documents have the same `_id` because two machines gave it different keys, `Delete` removes one of them,
++`DeleteMany` the ones that meet its condition (only one if that is just `$._id = value`), and an update of either is refused with a duplicate key error.
+ 
+ An `index migration limit size` that does not exceed the stored limit, or is smaller than
+-the file, is ignored here. Prereleases that only know revision 1 refuse the file once it
+-carries revision 2; they report that its index ordering or collation differs. Open such a
++the file, is ignored here. Prereleases that only know an older revision refuse the file once it
++carries revision 3; they report that its index ordering or collation differs. Open such a
+ file with the newer version.
+ 
+ Raise the revision again when a change alters stored keys of files a published
+diff --git a/docs/connection-string-parsing.md b/docs/connection-string-parsing.md
+index e1bb705..92ce120 100644
+--- a/docs/connection-string-parsing.md
++++ b/docs/connection-string-parsing.md
+@@ -121,7 +121,7 @@ impossible, for example for a database shipped on read-only media, add
+ - Vector indexes on a plain field do not depend on key order and remain usable; one on a
+   computed expression is answered by a scan.
+ - Writable opens ignore the option and migrate as usual; files that need no
+-  migration, or only a rebuild of computed indexes (6.0 prereleases), are unaffected.
++  migration, or only a rebuild of computed indexes and a correction of date keys (6.0 prereleases), are unaffected.
+ 
+ ## Integration with pending parser and serializer changes
+ 
+diff --git a/docs/release-notes.md b/docs/release-notes.md
+index 4c0c87f..46e9bde 100644
+--- a/docs/release-notes.md
++++ b/docs/release-notes.md
+@@ -14,12 +14,9 @@ duplicate. Migration now also repairs such keys that 5.0.21 left in a 5.x file.
+ such as `$.items[*]` lacks keys because of this, a file close to its `LIMIT_SIZE` can be refused. It
+ stays unchanged, and the message names the `index migration limit size` that lets it open.
+ 
+-**If you used a 6.0 prerelease** on a machine that is not in UTC, and dates are indexed or are part
+-of a document `_id`, run `Rebuild()` once. Those files are not migrated again, and their
+-indexes can contain wrong keys or a wrong order. `Rebuild()` does nothing for a database opened
+-from a stream: close it, save the stream as a file (and a log stream that is not empty as the
+-`-log` file next to it), run `Rebuild()` on that file, and use its content from then on. After
+-the rebuild, do not open the file in an older prerelease.
++Files of 6.0 prereleases, which had these faults too, get their date keys corrected in the same way at their
++first writable open. Older prereleases cannot open the file afterwards. For a database opened from a stream, see
++[when the correction is postponed](collation-runtime-compatibility.md#files-of-revision-1-and-2-60-prereleases).
+ 
+ Without `UtcDate`, documents are read with local dates, and local time cannot name every instant. So
+ `DeleteMany` could delete, and `Update` could overwrite, the document of the other pass if the `_id` was
+@@ -48,20 +45,25 @@ upload date of a file in `FileStorage`, which `SetMetadata` writes back.
+ ## Indexes on dates agree with queries without an index
+ 
+ - An index did not find `DateTime.MaxValue` east of UTC, and a unique index accepted it twice. Both work now,
+-  also in existing files, with the exceptions in the next point. A 5.x file with a unique index that
++  also in existing files, which their first writable open corrects. A 5.x file with a unique index that
+   already holds `MaxValue` twice is still refused at its first writable open, with a duplicate key error. If a 6.0
+-  prerelease already stored it twice, the file opens, but `Rebuild()` needs one of the documents deleted first.
+-- **Files of a 6.0 prerelease can hold index keys that no longer fit.** Computed indexes over dates, such as
+-  `STRING($.t)`, `TO_UTC($.t)`, `TO_LOCAL($.t)` or `HOUR($.t)`, are rebuilt once at the first writable open. If a unique
+-  index would then hold a key twice, for example `FORMAT($.t, 'yyyy-MM-dd HH:mm')` in a repeated hour, the file opens
+-  without using such indexes until you drop that index. **Run `Rebuild()` once** if you stored `DateTimeOffset.MinValue` or
+-  `MaxValue` in an indexed field together with dates within a day of them: until then the index can miss documents.
+-  Files of 5.x are corrected at their first open. A 5.x file with a unique index as above is refused at its first
+-  writable open and stays unchanged: drop the index with 5.x.
++  prerelease already stored it twice, the file opens uncorrected until one of the documents is deleted.
++- **Files of 5.x and of 6.0 prereleases can hold index keys that no longer fit.** Their first writable open corrects
++  the keys of dates and their order, and rebuilds computed indexes, such as `STRING($.t)` or `HOUR($.t)`. Before, such an index could
++  miss documents, or find the one of the other pass of a repeated hour. If a unique index would then hold a key twice,
++  for example `FORMAT($.t, 'yyyy-MM-dd HH:mm')` in a repeated hour, a 5.x file is refused and stays unchanged: drop that
++  index with 5.x. A file of a 6.0 prerelease opens uncorrected: drop the index and open it again.
+ - `DateTimeOffset.MaxValue`, `DateTimeOffset.MinValue` and `default` in a query did not match the same value in a
+   document, east or west of UTC. East of UTC, `DeleteMany(x => x.Expires < DateTimeOffset.MaxValue)` also deleted the documents
+-  that never expire. Such values are now equal, whatever their `Kind`, and sort as local times: dates within one UTC
+-  offset of the end of the range can still lie beyond them.
++  that never expire. Such values are now equal, whatever their `Kind`.
++- `DateTime.MinValue` and `DateTime.MaxValue` mean "no date". They are now the first and the last date in every time
++  zone. Before, their index keys were local times: after moving a file to a machine in another zone, an index did not
++  find them, and dates within one UTC offset of the end of the range could sort beyond them. **Existing files are
++  corrected at their first writable open.** If two machines stored such a value twice in a unique index, or as `_id`, a
++  file of a 6.0 prerelease opens uncorrected: delete one of the two documents (`DeleteMany` with a condition that only
++  one of them meets chooses between two with the same `_id`) and open it again. Until the correction, queries do not use
++  an index with wrong keys, but another unique index than `_id` can accept such a value again. Exported JSON and CSV now name these values the
++  same way in every zone (`9999-12-31T23:59:59.9999999Z`).
+ - `TO_UTC` and `TO_LOCAL` (`ToUniversalTime()` and `ToLocalTime()` in LINQ) no longer move `DateTime.MinValue` and
+   `DateTime.MaxValue`. They became ordinary dates, so a filter such as `TO_UTC($.t) < @0` with `MaxValue` also found
+   the documents that hold it.
+@@ -77,9 +79,10 @@ upload date of a file in `FileStorage`, which `SetMetadata` writes back.
+   only left out if the query compares it with a date or groups by it. Around a change of summer time, sorting by
+   such an index can still place a date one hour off, and an index on something made from the sum, such as
+   `STRING($.t + 1)`, can miss a document. `TO_UTC($.t) + 1` has no such limits.
+-- Keys of `DateTime.MinValue`, `DateTime.MaxValue` and date parts still belong to the time zone that wrote them.
+-  After moving a file to a machine in another zone, run `Rebuild()`. In exported JSON, `DateTime.MinValue` and
+-  `MaxValue` are recognized only by a machine in UTC or in the zone that wrote them, unless they were UTC dates.
++- Keys of date parts, such as `HOUR($.t)`, still belong to the time zone that wrote them. After moving a file with such an
++  index to a machine in another zone, run `Rebuild()`. JSON that an older version exported in another zone can hold
++  `DateTime.MinValue` and `MaxValue` as local times of that zone; they are then read as ordinary dates.
++  JSON of the same zone is read right, also in `INSERT ... VALUES`. In a query or an `UPDATE`, `$date` always names the exact instant.
+ 
+ ## Shared mode excludes processes with different named mutexes on Unix
+ 
+@@ -207,17 +210,18 @@ file; insufficient budgets leave legacy files unchanged. Computed-index pages ar
+ a successful migration and allows retrying previously interrupted v11 migrations.
+ 
+ Files from 6.0 prereleases that already use v11 or later rebuild their computed, multikey
+-and computed vector indexes once, on the first writable open. `FIRST`, `LAST` and `MATCH`
++and computed vector indexes once, on the first writable open. The same open corrects wrong date keys and their order in
++all other indexes, which needs no room in the data file: see [dates](#indexes-on-dates-agree-with-queries-without-an-index). `FIRST`, `LAST` and `MATCH`
+ now give null when they have no value, so an index over `DISTINCT`, `UNION` or `EXCEPT` of
+ their results can hold outdated keys (#3191). An index over the whole document, such as
+ `KEYS($)`, held the keys of empty documents for everything inserted before the index was
+ created; files from 5.x and older prereleases get it repaired by the migration above. That
+ migration still refuses a file, unchanged, when unique keys collide or a key is invalid, and
+-these changes can cause that: drop the index with the version that wrote the file, or change the documents. Files without such an index only get a new
++these changes can cause that: drop the index with the version that wrote the file, or change the documents. Files that need neither only get a new
+ revision in the header. Until the rebuild has happened, or when it cannot succeed, the file
+-opens as usual and queries do not use these indexes; `$database.indexRebuildPending` tells.
++opens as usual and queries do not use indexes with wrong keys; `$database.indexRebuildPending` tells.
+ That includes a database opened from a stream other than a `MemoryStream` without a stored log
+-stream. [Reasons and remedies](collation-runtime-compatibility.md#files-of-revision-1-60-prereleases).
++stream. [Reasons and remedies](collation-runtime-compatibility.md#files-of-revision-1-and-2-60-prereleases).
+ Earlier prereleases refuse the file afterwards with "Database index ordering/collation
+ differs from this comparer or runtime"; open it with the newer version.
+ 
+diff --git a/docs/rules/compatibility.md b/docs/rules/compatibility.md
+index 026cddb..3200dbd 100644
+--- a/docs/rules/compatibility.md
++++ b/docs/rules/compatibility.md
+@@ -76,9 +76,12 @@ Run `python3 scripts/test-index-migration-recovery.py` for real process-death an
+ partial encrypted I/O recovery. Cross-runtime CI must exchange legacy fixtures
+ between Windows/NLS and Linux/ICU; same-host tests do not cover that transition.
+ A change to what an index expression computes needs a raised ordering revision as well:
+-revision 2 regenerates only computed, multikey and computed vector indexes of revision 1
+-files (#3191). Queries must not use these indexes while the revision is behind, and a
+-revision 1 file whose rebuild fails must still open.
++files of revision 1 or 2 regenerate only computed, multikey and computed vector
++indexes (revision 2, #3191) and correct date keys and their order in indexes on member
++paths (revision 3). Queries must not use an index with outdated keys while the revision is behind
++(`IndexDateKeys`), writes must find an `_id` through `IndexDateKeys.FindPrimary` and call
++`IndexDateKeys.Examine` before they remove keys, and a
++revision 1 or 2 file whose rebuild fails must still open.
+ See `docs/collation-runtime-compatibility.md` and `docs/vector-query-compatibility.md`.
+ 
+ Format v10 introduced data-page and WAL checksums; v11/v12 retain their layout.
+diff --git a/docs/storage-stack-safety.md b/docs/storage-stack-safety.md
+index f0de218..496c6af 100644
+--- a/docs/storage-stack-safety.md
++++ b/docs/storage-stack-safety.md
+@@ -53,7 +53,7 @@ Design: [index migration and runtime compatibility](collation-runtime-compatibil
+ | Migration preserves documents and regenerates affected expression/multikey results under the current comparer. Unique collisions, invalid keys and insufficient capacity reject before publication. | [IndexMigration_Tests](../LiteDB.Tests/Engine/IndexMigration_Tests.cs), [IndexMigrationPreflight_Tests](../LiteDB.Tests/Engine/IndexMigrationPreflight_Tests.cs), [IndexMigrationCapacity_Tests](../LiteDB.Tests/Engine/IndexMigrationCapacity_Tests.cs), [IndexMigrationVectorCapacity_Tests](../LiteDB.Tests/Engine/IndexMigrationVectorCapacity_Tests.cs); `index` and the separate-process compatibility probes below. |
+ | The version barrier precedes migration WAL, and all indexes plus the completed ordering revision commit together. Retrying a migration after another power loss preserves the original logical database. | [IndexMigrationPowerLoss_Tests](../LiteDB.Tests/Engine/IndexMigrationPowerLoss_Tests.cs) uses the checked-in [LiteDB 5.0.21 fixture](../LiteDB.Tests/Resources/IndexMigration_5_0_21.zip), not a current file with only its version byte changed. It captures migration/checkpoint fault images and interrupts recovery again, with plaintext/encryption, complete payloads, independently ordered ObjectIds, computed/multikey index plans and an untouched collection. |
+ | Process termination and I/O failure during real-file migration remain recoverable. Pending migration is not silently treated as read-only success. | [IndexMigrationRecovery_Tests](../LiteDB.Tests/Engine/IndexMigrationRecovery_Tests.cs), [IndexMigrationPowerLoss_Tests](../LiteDB.Tests/Engine/IndexMigrationPowerLoss_Tests.cs), [test-index-migration-recovery.py](../scripts/test-index-migration-recovery.py). |
+-| Files of ordering revision 1 (6.0 prereleases) regenerate only computed indexes, once. Before that, and when it cannot succeed, nothing of it is committed, the file opens and queries do not use these indexes. A read-only open changes no byte. Power loss at any write leaves every document and a recoverable migration. | [ComputedIndexMigration_Tests](../LiteDB.Tests/Engine/ComputedIndexMigration_Tests.cs), [ComputedIndexMigrationFaults_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationFaults_Tests.cs), [ComputedIndexMigrationStorage_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationStorage_Tests.cs), [ComputedIndexMigrationStreams_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationStreams_Tests.cs), [ComputedIndexMigrationRefusal_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationRefusal_Tests.cs): v11/v12/v13, plaintext/encryption, clean and outstanding WAL, Direct and Shared, damaged pages, colliding keys, full databases and disks, refused writes and failed syncs, caller streams. |
++| Files of ordering revision 1 or 2 (6.0 prereleases) regenerate only computed indexes and correct date keys and their order in the others, once. Before that, and when it cannot succeed, nothing of it is committed, the file opens and queries do not use outdated indexes. A read-only open changes no byte. Power loss at any write leaves every document and a recoverable migration. | [ComputedIndexMigration_Tests](../LiteDB.Tests/Engine/ComputedIndexMigration_Tests.cs), [ComputedIndexMigrationFaults_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationFaults_Tests.cs), [ComputedIndexMigrationStorage_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationStorage_Tests.cs), [ComputedIndexMigrationStreams_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationStreams_Tests.cs), [ComputedIndexMigrationRefusal_Tests](../LiteDB.Tests/Engine/ComputedIndexMigrationRefusal_Tests.cs), [RepeatedLocalHour_OutdatedDates_Tests](../LiteDB.Tests/Engine/RepeatedLocalHour_OutdatedDates_Tests.cs), [RepeatedLocalHour_PendingDates_Tests](../LiteDB.Tests/Engine/RepeatedLocalHour_PendingDates_Tests.cs), [RepeatedLocalHour_PendingIds_Tests](../LiteDB.Tests/Engine/RepeatedLocalHour_PendingIds_Tests.cs), [RepeatedLocalHour_DateLimits_Tests](../LiteDB.Tests/Engine/RepeatedLocalHour_DateLimits_Tests.cs): v11/v12/v13, plaintext/encryption, clean and outstanding WAL, Direct and Shared, damaged pages, colliding keys, full databases and disks, refused writes and failed syncs, caller streams. |
+ 
+ Migration may rewrite indexes and require temporary sort/WAL capacity; it does not
+ require rewriting all documents. Read-only access can reject a pending migration
+-- 
+2.43.0
+
