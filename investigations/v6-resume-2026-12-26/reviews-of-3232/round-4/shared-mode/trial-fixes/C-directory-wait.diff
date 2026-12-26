@@ -1,0 +1,36 @@
+diff --git a/LiteDB/Client/Shared/AdmissionDirectory.cs b/LiteDB/Client/Shared/AdmissionDirectory.cs
+index b3800a4c..20475cf5 100644
+--- a/LiteDB/Client/Shared/AdmissionDirectory.cs
++++ b/LiteDB/Client/Shared/AdmissionDirectory.cs
+@@ -83,6 +83,19 @@ namespace LiteDB.Client.Shared
+             for (var attempt = 0; !TryCreateLockFile(path, mayRetry: attempt < 100 && IsNewAndEmpty(parent)); attempt++) System.Threading.Thread.Sleep(5);
+         }
+ 
++        /// <summary>The same for a directory that this account may not even search yet: its creator had umask 077, or another group.</summary>
++        internal static void AwaitRights(string directory)
++        {
++            var info = new DirectoryInfo(directory);
++            for (var attempt = 0; attempt < 100; attempt++)
++            {
++                info.Refresh();
++                if (!info.Exists || !DatabaseFileRights.IsNew(info)) return;
++                try { info.GetFileSystemInfos(); return; }
++                catch (UnauthorizedAccessException) { System.Threading.Thread.Sleep(5); }
++            }
++        }
++
+         private static bool IsNewAndEmpty(DirectoryInfo directory)
+         {
+             directory.Refresh();
+diff --git a/LiteDB/Client/Shared/SharedLockFile.cs b/LiteDB/Client/Shared/SharedLockFile.cs
+index 58130710..b9e07cac 100644
+--- a/LiteDB/Client/Shared/SharedLockFile.cs
++++ b/LiteDB/Client/Shared/SharedLockFile.cs
+@@ -181,6 +181,7 @@ namespace LiteDB.Client.Shared
+                 if (errno == AccessDenied && !awaited)
+                 {
+                     awaited = true;
++                    if (_strict) AdmissionDirectory.AwaitRights(System.IO.Path.GetDirectoryName(_path));
+                     DatabaseFileRights.AwaitRights(_path);
+                     continue;
+                 }

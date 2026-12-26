@@ -1,0 +1,20 @@
+diff --git a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+index f4bb4ec4..f9e3a31e 100644
+--- a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
++++ b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+@@ -28,6 +28,7 @@ namespace LiteDB.Engine
+         private HashSet<long> _groupSlots;
+ 
+         private bool _dataHeaderUnproven;
++        internal static Action<string, long, int> Rewritten; // REVIEW ONLY: observer, changes nothing
+ 
+         private void SlotWritten(long position)
+         {
+@@ -187,6 +188,7 @@ namespace LiteDB.Engine
+                     if (count == 0) break;
+                     stored.Position = start;
+                     stored.Write(buffer, 0, count);
++                    if (stored is FileStream observed) { observed.Flush(); Rewritten?.Invoke(observed.Name, start, count); }
+                     start += count;
+                 }
+             }

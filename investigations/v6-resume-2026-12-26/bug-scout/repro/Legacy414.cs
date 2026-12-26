@@ -1,0 +1,1 @@
+using LiteDB; using(var db=new LiteDatabase(args[0]+"/v4.db")){ db.GetCollection("own").Insert(new BsonDocument{["_id"]=1,["p"]=new string('x',20000)}); db.GetCollection("own").Insert(new BsonDocument{["_id"]=2,["p"]="ok"}); db.GetCollection("c").Insert(new BsonDocument{["_id"]="azAZ09"}); db.GetCollection("c").Insert(new BsonDocument{["_id"]="azaz09"}); }

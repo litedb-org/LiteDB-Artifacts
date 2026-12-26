@@ -1,0 +1,2 @@
+F='FullyQualifiedName~AwaitedRights_Tests'; R=/tmp/r5c/run-41001; mkdir -p $R/tr; chown -R 41001:41001 $R; chmod -R a+rX /work/rev-c/LiteDB.Tests/bin; cd /work/rev-c
+for m in none dir lockretry dir,lockretry create lock shm links marker; do echo "== $m"; setpriv --reuid=41001 --regid=41001 --clear-groups env REVIEW_MUT=$m HOME=$R TMPDIR=$R DOTNET_CLI_HOME=$R timeout 60 dotnet vstest LiteDB.Tests/bin/Release/net10.0/LiteDB.Tests.dll --TestCaseFilter:"$F" --ResultsDirectory:$R/tr 2>&1 | grep -E "^\s+Failed |Passed:|Total|Passed!|Failed!|error"; done

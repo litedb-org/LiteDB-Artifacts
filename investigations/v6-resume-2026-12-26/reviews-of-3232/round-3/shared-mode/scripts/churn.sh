@@ -1,0 +1,3 @@
+. /work/out3/a/lib.sh; D=$T/churn; rm -rf $D; mkdir -p $D; chmod 755 $D
+for c in "660|shared linger=0|shared linger=0" "660|shared linger=0|readonly=true;shared linger=0" "644|shared linger=0|readonly=true;shared linger=0" "660|shared linger=0;shared one file=false|shared one file=false;readonly=true"; do IFS='|' read m a b <<<"$c"; echo "=== $c"; rm -rf $D/a; new churn/a 41001:41000 2775; as 41001 41000 dwrite $D/a/t.db; chmod $m $D/a/t.db; as 41001 41000 write $D/a/t.db "$a"
+as 41001 41000 churn $D/a/t.db "$a" 10 > $T/c1 & as 41002 41000 churn $D/a/t.db "$b" 10 >$T/c2 & wait; echo owner; cat $T/c1; echo second; cat $T/c2; done

@@ -1,0 +1,42 @@
+diff -r -u head/LiteDB/Client/Shared/SharedEngine.Query.cs headfix/LiteDB/Client/Shared/SharedEngine.Query.cs
+--- head/LiteDB/Client/Shared/SharedEngine.Query.cs	2026-12-25 10:38:09.000000000 +0000
++++ headfix/LiteDB/Client/Shared/SharedEngine.Query.cs	2026-12-25 11:15:31.753483314 +0000
+@@ -281,7 +281,7 @@
+                     if (buffered != null)
+                     {
+                         this.ProbeLeases(snapshot.ReadVersion);
+-                        snapshot = this.ParkLingerSnapshot(snapshot);
++                        if (use == null) snapshot = this.ParkLingerSnapshot(snapshot);
+                         return buffered;
+                     }
+                 }
+diff -r -u head/LiteDB/Client/Shared/SharedEngine.Waiters.cs headfix/LiteDB/Client/Shared/SharedEngine.Waiters.cs
+--- head/LiteDB/Client/Shared/SharedEngine.Waiters.cs	2026-12-25 10:38:09.000000000 +0000
++++ headfix/LiteDB/Client/Shared/SharedEngine.Waiters.cs	2026-12-25 11:14:23.749380872 +0000
+@@ -8,7 +8,7 @@
+     {
+         // Threads of this instance blocked on the mutex. A pin ends for them and no new
+         // pin starts: a one-shot release request is lost when the owner re-pins first.
+-        private int _mutexWaiters;
++        private int _mutexWaiters; private long _departed;
+         private readonly object _waitersLock = new object();
+ #if NET8_0_OR_GREATER
+         private long _writerRequest;
+@@ -131,7 +131,7 @@
+         {
+             using (UninterruptedLock.Enter(_waitersLock))
+             {
+-                if (--_mutexWaiters == 0) Monitor.PulseAll(_waitersLock);
++                --_mutexWaiters; _departed++; Monitor.PulseAll(_waitersLock);
+             }
+         }
+ 
+@@ -140,7 +140,7 @@
+         {
+             using (UninterruptedLock.Enter(_waitersLock))
+             {
+-                while (_mutexWaiters > 0)
++                var goal = _departed + _mutexWaiters; while (_mutexWaiters > 0 && _departed < goal)
+                 {
+                     var remaining = Engine.TransactionWaitBudget.Remaining(System.TimeSpan.FromDays(20));
+                     if (remaining <= System.TimeSpan.Zero) throw LiteException.LockTimeout("Shared pin waiters", Engine.TransactionWaitBudget.Timeout(System.TimeSpan.FromSeconds(60)));

@@ -1,0 +1,3 @@
+# three accounts and two processes of A race: usage race3.sh umask extra n [B-extra]
+. /work/out5/c/lib.sh; N=${3:-150}; export UM=$1; new r3 41001:41000 2775; as 41001 41000 dwrite $T/r3/s.db >/dev/null; for i in $(seq 0 $((N-1))); do cp $T/r3/s.db $T/r3/$i.db; done; aside $T/r3/s.db; chown 41001:41000 $T/r3/*.db; chmod 660 $T/r3/*.db
+t0=$(( $(date +%s%3N) + 3500 )); k=0; for u in 41001 41001 41002 41003; do k=$((k+1)); [ $k -gt 2 ] && x="${4-$2}" || x="$2"; (as $u 41000 race "$T/r3/{0}.db" "$x" $N $t0 120 > $T/out-r$k 2>&1) & [ $k = 1 ] && sleep .3; done; wait; for k in 1 2 3 4; do echo "umask $1 [$2] [${4-$2}] p$k: $(cut -c1-330 $T/out-r$k | tr '\n' '|')"; done

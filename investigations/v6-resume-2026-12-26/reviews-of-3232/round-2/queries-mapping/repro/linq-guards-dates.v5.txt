@@ -1,0 +1,23 @@
+db.BeginTrans(); var r=q.DeleteMany(x=>x.K.Max(y=>y.At.Date)<utc.Date); db.Rollback(); return r;}|2
+(x=>x.K.Select(y=>y.At.Date).Any(y=>y==utc.Date))|OK 3
+(x=>x.K.Select(y=>y.At.Date).Contains(utc.Date))|OK 3
+(x=>Enumerable.Contains(new[]{utc.Date},x.At.Date))|OK 3
+(x=>l==null||x.L==l)|OK 2,5
+(x=>l==null||x.L==l)|OK 1,2,3,4,5
+(x=>x.Ln==l)|OK 1
+using var d2=new LiteDatabase(":memory:",new BsonMapper{EnumAsInteger=true}); var c2=d2.GetCollection<R>("r"); c2.Insert(all); return c2.Count(x=>l==null||x.L==l); }|5
+(x=>to==null||x.At.Date<=to.Value.Date)|OK 1,2,3
+(x=>to==null||x.At.Date<=to.Value.Date)|OK 1,2,3,4,5
+(x=>to==null||x.At<to.Value.Date.AddDays(1))|OK 1,2,3,4,5
+(x=>s==null||x.At.Date>=DateTime.Parse(s).Date)|OK 1,2,3,4,5
+(x=>ids==null||x.I<=ids.Max())|OK 1,2,3,4,5
+(x=>c==null||x.C==c.Value)|OK 2
+(x=>c==null||x.C==c.Value)|OK 1,2,3,4,5
+(x=>c!=null&&x.C==c.Value)|OK 
+(x=>to==null||x.Sp>to.Value-st)|OK 1,2,3,4,5
+(x=>n==null||x.I==(n.Value&3))|!InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.Boolean'.
+(x=>n==null||x.I==(n.Value&3))|OK 1,2,3,4,5
+(x=>d==null||x.I>(short)d.Value)|OK 3,4,5
+(x=>d==null||x.I>(short)d.Value)|OK 1,2,3,4,5
+(x=>n==null||x.B==Convert.ToBoolean(n.Value))|OK 1,2,3,4,5
+(x=>l==null||x.I==Convert.ToInt32(l.Value))|OK 1,2,3,4,5

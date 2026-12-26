@@ -1,0 +1,65 @@
+diff --git a/LiteDB/Client/Direct/DirectProcessHost.cs b/LiteDB/Client/Direct/DirectProcessHost.cs
+index 55180a77..d5ff9430 100644
+--- a/LiteDB/Client/Direct/DirectProcessHost.cs
++++ b/LiteDB/Client/Direct/DirectProcessHost.cs
+@@ -337,7 +337,7 @@ namespace LiteDB.Client.Direct
+             {
+                 if (facade != null) facade.Ending = true;
+                 // Only the last facade maintains, so the call is one of this facade.
+-                if (_maintaining) Engine.RefuseExclusiveWait(true);
++                if (_maintaining && facade?.Released != true) Engine.RefuseExclusiveWait(true);
+             }
+         }
+ 
+diff --git a/LiteDB/Client/Shared/AdmissionDirectory.cs b/LiteDB/Client/Shared/AdmissionDirectory.cs
+index 62e9bad3..e7cb18e9 100644
+--- a/LiteDB/Client/Shared/AdmissionDirectory.cs
++++ b/LiteDB/Client/Shared/AdmissionDirectory.cs
+@@ -104,7 +104,10 @@ namespace LiteDB.Client.Shared
+         {
+             // Another account can have created the directory just now, and it has its rights only a moment later.
+             var parent = new DirectoryInfo(Path.GetDirectoryName(path));
+-            for (var attempt = 0; !TryCreateLockFile(path, mayRetry: () => attempt < 100 && IsNewAndEmpty(parent)); attempt++) System.Threading.Thread.Sleep(5);
++            // An entry in it means that it has its rights: maybe only since the attempt, so one more attempt decides.
++            var decided = false;
++            for (var attempt = 0; !TryCreateLockFile(path, mayRetry: () => { if (decided) return false; decided = attempt >= 100 || !IsNewAndEmpty(parent); return true; }); attempt++)
++                if (!decided) System.Threading.Thread.Sleep(5);
+         }
+ 
+         private static bool IsNewAndEmpty(DirectoryInfo directory)
+diff --git a/LiteDB/Client/Shared/SharedEngine.Disposal.cs b/LiteDB/Client/Shared/SharedEngine.Disposal.cs
+index c1e6570f..048c8e70 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Disposal.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Disposal.cs
+@@ -28,6 +28,7 @@ namespace LiteDB
+         private void RefuseBesideStoppedRead(SharedMutexPin pin)
+         {
+             if (pin == null || !pin.Forced || !this.InRetainedRead()) return;
++            if (System.Threading.Volatile.Read(ref _disposed) != 0) throw RefusedAfterDispose();
+             _engine?.ThrowIfHandleUnavailable();
+             throw LiteException.EngineDisposed();
+         }
+diff --git a/LiteDB/Client/Shared/SharedEngine.Transactions.cs b/LiteDB/Client/Shared/SharedEngine.Transactions.cs
+index 8047153a..7c0d854d 100644
+--- a/LiteDB/Client/Shared/SharedEngine.Transactions.cs
++++ b/LiteDB/Client/Shared/SharedEngine.Transactions.cs
+@@ -18,6 +18,7 @@ namespace LiteDB
+         {
+             this.ThrowIfForeignLocalTransaction(writing: true);
+             this.ThrowIfCallerRetainsOwnership();
++            this.RefuseBesideStoppedRead(_pin);
+             // A pending admission belongs to this call, not to the old native
+             // ownership. Dead-owner cleanup must never release the successor's lease.
+             SharedLocalTransactionOwner.Lease pending = null;
+diff --git a/LiteDB/Client/Shared/SharedEngine.cs b/LiteDB/Client/Shared/SharedEngine.cs
+index 5be5936d..51e15e53 100644
+--- a/LiteDB/Client/Shared/SharedEngine.cs
++++ b/LiteDB/Client/Shared/SharedEngine.cs
+@@ -170,6 +170,7 @@ namespace LiteDB
+ 
+             if (this.UsesMappedTenure && !_owner.IsOwnedByCurrentThread && !_transactionRunning)
+                 return this.StartPin();
++            this.RefuseBesideStoppedRead(pin);
+ 
+             // A write uses this connection's participant from here until it is admitted. Dispose, which
+             // detaches the participant, waits for it as for a starting pin.

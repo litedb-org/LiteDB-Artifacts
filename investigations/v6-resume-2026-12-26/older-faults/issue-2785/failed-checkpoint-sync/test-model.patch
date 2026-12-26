@@ -1,0 +1,22 @@
+diff --git a/LiteDB.Tests/Internals/FailedSyncReopen_Tests.cs b/LiteDB.Tests/Internals/FailedSyncReopen_Tests.cs
+index c5727778..6f265800 100644
+--- a/LiteDB.Tests/Internals/FailedSyncReopen_Tests.cs
++++ b/LiteDB.Tests/Internals/FailedSyncReopen_Tests.cs
+@@ -20,6 +20,8 @@ namespace LiteDB.Internals
+         private sealed class Device : MemoryStream, IDurableStream
+         {
+             private readonly List<(long Position, int Count)> _dirty = new List<(long, int)>();
++            private long _cut = long.MaxValue;
++            public override void SetLength(long value) { _cut = Math.Min(_cut, value); base.SetLength(value); }
+             private byte[] _durable = Array.Empty<byte>();
+             internal Func<bool> Fail = () => false;
+             internal Action BeforeSync = () => { };
+@@ -29,7 +31,7 @@ namespace LiteDB.Internals
+                 this.BeforeSync();
+                 var fail = this.Fail();
+                 var image = new byte[this.Length];
+-                Buffer.BlockCopy(_durable, 0, image, 0, (int)Math.Min(_durable.Length, image.Length));
++                Buffer.BlockCopy(_durable, 0, image, 0, (int)Math.Min(_cut, Math.Min(_durable.Length, image.Length))); _cut = long.MaxValue;
+                 if (!fail)
+                 {
+                     foreach (var (position, count) in _dirty.Where(x => x.Position < image.Length))

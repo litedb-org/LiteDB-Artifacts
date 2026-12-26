@@ -1,0 +1,24 @@
+diff --git a/LiteDB/Engine/EngineState.cs b/LiteDB/Engine/EngineState.cs
+index 48be3f1d3..e3224319b 100644
+--- a/LiteDB/Engine/EngineState.cs
++++ b/LiteDB/Engine/EngineState.cs
+@@ -32,6 +32,7 @@ namespace LiteDB.Engine
+         public void Validate()
+         {
+             if (this.Disposed) throw _exception ?? LiteException.EngineDisposed();
++            if (Logging.IsDispatching) throw new InvalidOperationException("A log subscriber cannot use a database on the thread that delivers the message");
+         }
+ 
+         public bool Handle(Exception ex)
+diff --git a/LiteDB/Utils/Logging.cs b/LiteDB/Utils/Logging.cs
+index 166220cfa..f792a647d 100644
+--- a/LiteDB/Utils/Logging.cs
++++ b/LiteDB/Utils/Logging.cs
+@@ -33,6 +33,7 @@ namespace LiteDB
+         /// <summary>
+         /// Gets whether a message can be dispatched on the current thread.
+         /// </summary>
++        internal static bool IsDispatching => _isDispatching;
+         internal static bool IsEnabled => LogCallback != null && _isDispatching == false;
+ 
+         /// <summary>

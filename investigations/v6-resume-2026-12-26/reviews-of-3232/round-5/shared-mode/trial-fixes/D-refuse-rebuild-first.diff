@@ -1,0 +1,45 @@
+diff --git a/LiteDB/Engine/Engine/TransactionHandle.cs b/LiteDB/Engine/Engine/TransactionHandle.cs
+index fc0c542b..17fbef58 100644
+--- a/LiteDB/Engine/Engine/TransactionHandle.cs
++++ b/LiteDB/Engine/Engine/TransactionHandle.cs
+@@ -45,7 +45,11 @@ namespace LiteDB.Engine
+         /// <summary>
+         /// The database is closing: see <see cref="TransactionMonitor.EndOrdinaryTransactions"/>.
+         /// </summary>
+-        internal void EndOrdinaryTransactions() => _monitor.EndOrdinaryTransactions();
++        internal void EndOrdinaryTransactions()
++        {
++            _host?.BeginDispose(_lifetime);
++            _monitor.EndOrdinaryTransactions();
++        }
+ 
+         internal TimeSpan HandleTimeout => _header.Pragmas.Timeout;
+ 
+diff --git a/LiteDB/Engine/LiteEngine.cs b/LiteDB/Engine/LiteEngine.cs
+index d4bd7870..a88305a3 100644
+--- a/LiteDB/Engine/LiteEngine.cs
++++ b/LiteDB/Engine/LiteEngine.cs
+@@ -488,8 +488,9 @@ namespace LiteDB.Engine
+ 
+         protected virtual void Dispose(bool disposing)
+         {
+-            if (disposing) _monitor?.DrainHandleCalls();
++            // First: a handle call can wait for a thread that waits behind the Rebuild.
+             if (disposing) _host?.BeginDispose(_lifetime);
++            if (disposing) _monitor?.DrainHandleCalls();
+             if (_host == null) this.Close();
+             else _lifetime?.Dispose();
+         }
+diff --git a/LiteDB/Engine/Services/TransactionGate.cs b/LiteDB/Engine/Services/TransactionGate.cs
+index 59eaa596..ee558ccb 100644
+--- a/LiteDB/Engine/Services/TransactionGate.cs
++++ b/LiteDB/Engine/Services/TransactionGate.cs
+@@ -153,6 +153,8 @@ namespace LiteDB.Engine
+                         if (refusable && _writerWaitRefused) throw LiteException.EngineDisposed();
+                         if (!Wait(timeout, elapsed)) return false;
+                     }
++                    // Also when the last lease was given back before this thread woke up.
++                    if (refusable && _writerWaitRefused) throw LiteException.EngineDisposed();
+                     _writer = thread;
+                     return true;
+                 }

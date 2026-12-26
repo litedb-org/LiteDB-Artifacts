@@ -1,0 +1,7 @@
+. /work/out3/a/lib.sh; D=$T/s1; rm -rf $D; mkdir -p $D; chmod 755 $D; T0=$T
+n() { new s1/$1 $2 $3; }
+echo "== H5 reader first (0644, group dir)"; n a 41001:41000 2775; as 41001 41000 dwrite $D/a/t.db; as 41002 41000 read $D/a/t.db; acl $D/a/* $D/a/.lit*; as 41001 41000 write $D/a/t.db; as 41002 41000 read $D/a/t.db; acl $D/a/t.db-shm
+echo "== H5 through symlink dir/file"; n b 41001:41000 2775; as 41001 41000 dwrite $D/b/t.db; ln -s t.db $D/b/l.db; as 41002 41000 read $D/b/l.db; acl $D/b/*;as 41001 41000 write $D/b/t.db
+echo "== reader opens writable first"; n c 41001:41000 2775; as 41001 41000 dwrite $D/c/t.db; as 41002 41000 write $D/c/t.db; acl $D/c/*; as 41001 41000 write $D/c/t.db
+echo "== reader stays open, writer beside"; n d 41001:41000 2775; as 41001 41000 dwrite $D/d/t.db; mkfifo $T/f; (as 41002 41000 roloop $D/d/t.db <$T/f >$T/ro.out 2>&1 &) ; exec 9>$T/f; sleep 1.5; as 41001 41000 write $D/d/t.db; echo r1 >&9; sleep .5; as 41001 41000 write $D/d/t.db; echo r2 >&9; sleep .7; as 41001 41000 rebuild $D/d/t.db; echo r3 >&9; sleep .7;  exec 9>&-; cat $T/ro.out; rm $T/f; acl $D/d/*
+echo "== M1 T2"; n e 41001:41000 2770; as 41001 41000 dwrite $D/e/t.db; rm -rf $D/e/.lit*; chmod 660 $D/e/t.db; as 41002 41000 write $D/e/t.db; acl $D/e/* $D/e/.lit* $D/e/.lit*/*; as 41001 41001 write $D/e/t.db; as 41002 41000 rebuild $D/e/t.db; as 41001 41001 write $D/e/t.db; as 41001 41001 rebuild $D/e/t.db;  acl $D/e/* ; as 41002 41000 write $D/e/t.db

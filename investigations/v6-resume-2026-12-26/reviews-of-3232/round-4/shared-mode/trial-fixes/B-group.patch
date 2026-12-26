@@ -1,0 +1,68 @@
+diff --git a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+index f4bb4ec4..23e9ed92 100644
+--- a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
++++ b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+@@ -26,32 +26,35 @@ namespace LiteDB.Engine
+         // What the running grouped sync covers (its fields change under the WAL writer lock).
+         private long _groupConfirmation = -PAGE_SIZE;
+         private HashSet<long> _groupSlots;
++        private long _groupBase;
+ 
+         private bool _dataHeaderUnproven;
++        internal static Action<string, long, int> Rewritten; // REVIEW ONLY: observer, changes nothing
+ 
+         private void SlotWritten(long position)
+         {
+-            if (position <= _syncedConfirmation) _unsyncedSlots.Add(position);
++            if (position <= _syncedConfirmation || (_groupSlots != null && position <= _groupConfirmation)) _unsyncedSlots.Add(position);
+         }
+ 
+         private void LogSynced()
+         {
+             _syncedConfirmation = _checksums.LastConfirmedPosition;
+             _unsyncedSlots.Clear();
+-            _groupSlots = null;
+         }
+ 
+         /// <summary>The log was cut: a grouped sync that is still running says nothing about what follows.</summary>
+         private void LogCut(long length)
+         {
+             if (_syncedConfirmation >= length) _syncedConfirmation = length - PAGE_SIZE;
+-            _groupSlots = null;
++            _groupBase = Math.Min(_groupBase, length - PAGE_SIZE);
++            _groupConfirmation = Math.Min(_groupConfirmation, length - PAGE_SIZE);
+         }
+ 
+         private void GroupSyncStarts()
+         {
+             _groupConfirmation = _checksums.LastConfirmedPosition;
+             _groupSlots = _unsyncedSlots;
++            _groupBase = _syncedConfirmation;
+             _unsyncedSlots = new HashSet<long>();
+         }
+ 
+@@ -64,7 +67,7 @@ namespace LiteDB.Engine
+             }
+             else
+             {
+-                if (_groupSlots != null) _unsyncedSlots.UnionWith(_groupSlots);
++                _syncedConfirmation = Math.Min(_syncedConfirmation, _groupBase);
+                 this.RewriteUnsyncedLog();
+             }
+             _groupSlots = null;
+@@ -78,6 +81,7 @@ namespace LiteDB.Engine
+         {
+             try
+             {
++                if (_groupSlots != null) _unsyncedSlots.UnionWith(_groupSlots);
+                 var log = ((ChecksummedWalStream)this.WalWriter).RawStream;
+                 var hidden = log is AesStream ? PAGE_SIZE : 0;
+                 var frame = ChecksumsEnabled ? WalChecksum.FrameSize : PAGE_SIZE;
+@@ -187,6 +191,7 @@ namespace LiteDB.Engine
+                     if (count == 0) break;
+                     stored.Position = start;
+                     stored.Write(buffer, 0, count);
++                    if (stored is FileStream observed) { observed.Flush(); Rewritten?.Invoke(observed.Name, start, count); }
+                     start += count;
+                 }
+             }

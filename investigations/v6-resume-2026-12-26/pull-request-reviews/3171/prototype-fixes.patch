@@ -1,0 +1,117 @@
+diff --git a/LiteDB/Engine/Disk/StreamFactory/StreamPool.cs b/LiteDB/Engine/Disk/StreamFactory/StreamPool.cs
+index 0a3610d3..a9956c57 100644
+--- a/LiteDB/Engine/Disk/StreamFactory/StreamPool.cs
++++ b/LiteDB/Engine/Disk/StreamFactory/StreamPool.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.IO;
+@@ -43,7 +43,7 @@ namespace LiteDB.Engine
+             {
+                 return opening.Value;
+             }
+-            catch (IOException)
++            catch (Exception)
+             {
+                 // Only replace the failed generation. Other callers may already
+                 // be initializing or using its replacement.
+diff --git a/LiteDB/Engine/Disk/Streams/TempStream.cs b/LiteDB/Engine/Disk/Streams/TempStream.cs
+index cc167e04..3b158ef9 100644
+--- a/LiteDB/Engine/Disk/Streams/TempStream.cs
++++ b/LiteDB/Engine/Disk/Streams/TempStream.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.IO;
+ using static LiteDB.Constants;
+ 
+@@ -77,8 +77,17 @@ namespace LiteDB.Engine
+                 var file = new FileStream(_filename, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, PAGE_SIZE, FileOptions.RandomAccess);
+ 
+                 // copy data from memory to disk
+-                _stream.Position = 0;
+-                _stream.CopyTo(file);
++                try
++                {
++                    _stream.Position = 0;
++                    _stream.CopyTo(file);
++                }
++                catch
++                {
++                    try { file.Dispose(); } catch (IOException) { }
++                    File.Delete(_filename);
++                    throw;
++                }
+ 
+                 // dispose MemoryStream
+                 _stream.Dispose();
+diff --git a/LiteDB/Engine/Sort/SortDisk.cs b/LiteDB/Engine/Sort/SortDisk.cs
+index b735d231..ee49b9f4 100644
+--- a/LiteDB/Engine/Sort/SortDisk.cs
++++ b/LiteDB/Engine/Sort/SortDisk.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.IO;
+@@ -21,6 +21,9 @@ namespace LiteDB.Engine
+         private readonly StreamPool _pool;
+         private readonly ConcurrentBag<long> _freePositions = new ConcurrentBag<long>();
+         private long _lastContainerPosition = 0;
++        private readonly object _positions = new object();
++        private int _inUse;
++        private bool _reclaim;
+         private readonly int _containerSize;
+         private readonly EnginePragmas _pragmas;
+ 
+@@ -71,7 +74,15 @@ namespace LiteDB.Engine
+         /// </summary>
+         public void Return(long position)
+         {
+-            _freePositions.Add(position);
++            lock (_positions)
++            {
++                _freePositions.Add(position);
++                if (--_inUse > 0 || !_reclaim) return;
++                _reclaim = false;
++                while (_freePositions.TryTake(out _)) { }
++                _lastContainerPosition = -_containerSize;
++                if (_pool.Writer.IsValueCreated) _pool.Writer.Value.SetLength(0);
++            }
+         }
+ 
+         /// <summary>
+@@ -80,6 +91,9 @@ namespace LiteDB.Engine
+         /// </summary>
+         public long GetContainerPosition()
+         {
++            lock (_positions)
++            {
++            _inUse++;
+             if (_freePositions.TryTake(out var position))
+             {
+                 return position;
+@@ -88,6 +102,7 @@ namespace LiteDB.Engine
+             position = Interlocked.Add(ref _lastContainerPosition, _containerSize);
+ 
+             return position;
++            }
+         }
+ 
+         /// <summary>
+@@ -114,10 +129,12 @@ namespace LiteDB.Engine
+                         writer.Position = position + i * PAGE_SIZE;
+                         writer.Write(buffer.Array, buffer.Offset + i * PAGE_SIZE, PAGE_SIZE);
+                     }
++                    writer.Flush();
+                 }
+             }
+             catch (IOException ex)
+             {
++                lock (_positions) _reclaim = true;
+                 EngineState.MarkSortScratchFailure(ex);
+                 throw;
+             }

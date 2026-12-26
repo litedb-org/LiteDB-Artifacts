@@ -1,0 +1,4 @@
+. /work/out3/a/lib.sh; D=$T/s7; rm -rf $D; mkdir -p $D; chmod 755 $D
+n() { new s7/$1 $2 $3; }; L="shared one file=false"
+echo "== legacy: A holds open, B writes"; n a 41001:41000 2770; as 41001 41000 dwrite $D/a/t.db; chmod 660 $D/a/t.db; mkfifo $T/f; (as 41001 41000 hold $D/a/t.db "$L" <$T/f >$T/ro.out 2>&1 &) ; exec 9>$T/f; sleep 1.5; acl $D/a/*; as 41002 41000 write $D/a/t.db "$L"; as 41002 41000 read $D/a/t.db "$L";  echo >&9; exec 9>&-; sleep .7; rm $T/f; acl $D/a/*;  as 41002 41000 write $D/a/t.db "$L"
+echo "== legacy: A killed, then B one-file and legacy"; n b 41001:41000 2770; as 41001 41000 dwrite $D/b/t.db; chmod 660 $D/b/t.db; as 41001 41000 kill $D/b/t.db "$L" 3 2>/dev/null; acl $D/b/*; as 41002 41000 write $D/b/t.db "$L"; as 41002 41000 write $D/b/t.db; as 41002 41000 dwrite $D/b/t.db; as 41001 41000 write $D/b/t.db;  as 41002 41000 write $D/b/t.db

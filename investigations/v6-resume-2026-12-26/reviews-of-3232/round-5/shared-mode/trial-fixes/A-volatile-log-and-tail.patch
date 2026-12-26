@@ -1,0 +1,145 @@
+diff --git a/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs b/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs
+index 753b7071..e355dd0b 100644
+--- a/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs
++++ b/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs
+@@ -116,10 +116,10 @@ namespace LiteDB.Engine
+                 // Repair and sync the header before removing its recovery copy.
+                 // Legacy redo stays until checkpoint also repairs converted pages.
+                 var data = _dataPool.Writer.Value;
+-                if (_recoveredHeader != null || published)
++                if (_recoveredHeader != null || (published && !Has("recover")))
+                 {
+                     // Make an OS-cached recovery copy durable before repairing its primary.
+-                    SyncLogBarrier(((ChecksummedWalStream)this.WalWriter).RawStream);
++                    if (!Has("journalsync") || _recoveredHeader != null) SyncLogBarrier(((ChecksummedWalStream)this.WalWriter).RawStream);
+                     SyncLogDirectory();
+                     this.CrashPoint("promotion-recovery-before-header-write");
+                     data.Position = 0;
+diff --git a/LiteDB/Engine/Disk/DiskService.TrailingPages.cs b/LiteDB/Engine/Disk/DiskService.TrailingPages.cs
+index 9ed1a98b..af73ab15 100644
+--- a/LiteDB/Engine/Disk/DiskService.TrailingPages.cs
++++ b/LiteDB/Engine/Disk/DiskService.TrailingPages.cs
+@@ -33,7 +33,8 @@ namespace LiteDB.Engine
+             var stream = pool.Writer.Value;
+             this.CrashPoint("startup-before-tail-trim");
+             stream.SetLength(length);
+-            stream.FlushToDisk();
++            try { stream.FlushToDisk(); }
++            catch (System.Exception) when (Has("fix")) { RewriteQuietly(stream is ChecksummedWalStream w ? w.RawStream : stream, 0, long.MaxValue); throw; }
+             this.CrashPoint("startup-after-tail-trim");
+             trailingLength = 0;
+         }
+diff --git a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+index d1f6ec6e..7e74fb2e 100644
+--- a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
++++ b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+@@ -17,6 +17,8 @@ namespace LiteDB.Engine
+     internal partial class DiskService
+     {
+         private const int REWRITE_CHUNK = 16 * PAGE_SIZE;
++        internal static readonly string Mut = Environment.GetEnvironmentVariable("REVIEW_MUT") ?? "";
++        internal static bool Has(string x) => Array.IndexOf(Mut.Split((char)44), x) >= 0;
+ 
+         // Protected by the WAL writer lock, except during single-threaded open. The last confirmation that a sync of
+         // this engine covered, and the slots before it that were written since.
+@@ -42,6 +44,7 @@ namespace LiteDB.Engine
+ 
+         private void SlotWritten(long position)
+         {
++            if (Has("slot")) return;
+             // The running grouped sync does not cover it, and its end moves the confirmation over it.
+             if (position <= _syncedConfirmation || (_groupSlots != null && position <= _groupConfirmation)) _unsyncedSlots.Add(position);
+         }
+@@ -118,6 +121,7 @@ namespace LiteDB.Engine
+         /// </summary>
+         private void RewriteUnsyncedLog()
+         {
++            if (Has("log")) return;
+             try
+             {
+                 // A grouped sync beside this one can have succeeded only because this one got the error.
+@@ -153,7 +157,7 @@ namespace LiteDB.Engine
+         /// <summary>Caller holds the log writer lock, or opens the engine.</summary>
+         private void SyncCreatedHeader()
+         {
+-            if (!_dataHeaderUnproven) return;
++            if (!_dataHeaderUnproven || Has("created")) return;
+             var data = _dataPool.Writer.Value;
+             using (UninterruptedLock.Enter(data)) this.SyncCreation(data);
+             _dataHeaderUnproven = false;
+@@ -172,7 +176,7 @@ namespace LiteDB.Engine
+             }
+             catch (Exception)
+             {
+-                RewriteQuietly(data, 0, data is AesStream ? 2 * PAGE_SIZE : PAGE_SIZE);
++                if (!Has("creation")) RewriteQuietly(data, 0, data is AesStream ? 2 * PAGE_SIZE : PAGE_SIZE);
+                 throw;
+             }
+         }
+@@ -192,7 +196,7 @@ namespace LiteDB.Engine
+             catch (Exception)
+             {
+                 var hidden = data is AesStream ? PAGE_SIZE : 0;
+-                RewriteQuietly(data, hidden, hidden + PAGE_SIZE);
++                if (!Has("header")) RewriteQuietly(data, hidden, hidden + PAGE_SIZE);
+                 throw;
+             }
+         }
+@@ -202,7 +206,7 @@ namespace LiteDB.Engine
+         /// </summary>
+         private static void ResumeEncryptedCreation(Stream data)
+         {
+-            if (data is AesStream && Rewrite(data, 0, PAGE_SIZE)) data.FlushToDisk();
++            if (!Has("resume") && data is AesStream && Rewrite(data, 0, PAGE_SIZE)) data.FlushToDisk();
+         }
+ 
+         internal static void RewriteQuietly(Stream stream, long start, long end)
+diff --git a/LiteDB/Engine/Disk/DiskService.cs b/LiteDB/Engine/Disk/DiskService.cs
+index 21a04b20..57154386 100644
+--- a/LiteDB/Engine/Disk/DiskService.cs
++++ b/LiteDB/Engine/Disk/DiskService.cs
+@@ -365,7 +365,8 @@ namespace LiteDB.Engine
+                 else this.WriteDataPages(stream, pages);
+ 
+                 this.CrashPoint("checkpoint-before-data-flush");
+-                SyncPublishedHeader(stream);
++                try { if (Has("datadisk")) stream.FlushToDisk(); else SyncPublishedHeader(stream); }
++                catch (Exception) when (LogIsVolatile && Has("fix")) { RewriteQuietly(stream, 0, long.MaxValue); throw; }
+                 this.CrashPoint("checkpoint-after-data-flush");
+                 this.CheckpointStage("data-flushed");
+             }
+diff --git a/LiteDB/Engine/Disk/Streams/AesStream.cs b/LiteDB/Engine/Disk/Streams/AesStream.cs
+index 977bcc6d..5b3d765a 100644
+--- a/LiteDB/Engine/Disk/Streams/AesStream.cs
++++ b/LiteDB/Engine/Disk/Streams/AesStream.cs
+@@ -164,7 +164,7 @@ namespace LiteDB.Engine
+                 _stream.Position = PAGE_SIZE;
+                 // Only what this constructor wrote. A reader that syncs the writes of another engine takes the error of
+                 // a failing device, and nobody writes them again (see DiskService.UnsyncedFiles.cs).
+-                if (written) _stream.FlushToDisk();
++                if (written || DiskService.Has("aes")) _stream.FlushToDisk();
+                 // Rented buffers are not zero-initialized. Derive the blank-page
+                 // sentinel from exactly one zero ciphertext block.
+                 Array.Clear(msBuffer, 0, 16);
+diff --git a/LiteDB/Engine/Disk/Streams/EncryptedLogPreamble.cs b/LiteDB/Engine/Disk/Streams/EncryptedLogPreamble.cs
+index 68756407..0c302f39 100644
+--- a/LiteDB/Engine/Disk/Streams/EncryptedLogPreamble.cs
++++ b/LiteDB/Engine/Disk/Streams/EncryptedLogPreamble.cs
+@@ -24,7 +24,7 @@ namespace LiteDB.Engine
+                 stream.Position = 0;
+                 stream.ReadRequired(bytes, 0, bytes.Length);
+                 // A power loss can keep the length of the first write without its bytes.
+-                if (Array.TrueForAll(bytes, x => x == 0)) bytes = Array.Empty<byte>();
++                if (!DiskService.Has("zeros") && Array.TrueForAll(bytes, x => x == 0)) bytes = Array.Empty<byte>();
+                 if (bytes.Length == PAGE_SIZE) return new AesStream(password, stream, allowRecovery: false);
+                 if (bytes.Length != 0 && bytes[0] != 1)
+                 {
+@@ -94,7 +94,7 @@ namespace LiteDB.Engine
+             {
+                 // A failed sync here can leave the salt, and frames of an engine that ended without a sync, in the
+                 // cache only (see DiskService.UnsyncedFiles.cs).
+-                if (ex is IOException && !(ex is EndOfStreamException) && stream.CanWrite)
++                if (!DiskService.Has("preamble") && ex is IOException && !(ex is EndOfStreamException) && stream.CanWrite)
+                     DiskService.RewriteQuietly(stream, 0, long.MaxValue);
+                 try { stream.Dispose(); } catch { }
+                 throw;

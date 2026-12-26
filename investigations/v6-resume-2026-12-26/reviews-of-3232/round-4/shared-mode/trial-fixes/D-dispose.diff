@@ -1,0 +1,36 @@
+diff --git a/LiteDB/Engine/Engine/DirectHost.cs b/LiteDB/Engine/Engine/DirectHost.cs
+index be96b7f4..db220dac 100644
+--- a/LiteDB/Engine/Engine/DirectHost.cs
++++ b/LiteDB/Engine/Engine/DirectHost.cs
+@@ -18,7 +18,10 @@ namespace LiteDB.Engine
+             _sortDisk = core._sortDisk;
+             _state = core._state;
+             _sequences = core._sequences;
+-            _monitor = core._monitor.CreateOwner();
++            var monitor = core._monitor.CreateOwner();
++            // Dispose has ended the transactions of the monitor that this one replaces.
++            if (_lifetime?.Ending == true) monitor.EndOrdinaryTransactions();
++            _monitor = monitor;
+             if (_lifetime != null) _lifetime.Owner = _monitor;
+             _systemCollections = new Lazy<System.Collections.Generic.Dictionary<string, SystemCollection>>(this.CreateSystemCollections);
+         }
+diff --git a/LiteDB/Engine/LiteEngine.cs b/LiteDB/Engine/LiteEngine.cs
+index c73bd918..da0916b4 100644
+--- a/LiteDB/Engine/LiteEngine.cs
++++ b/LiteDB/Engine/LiteEngine.cs
+@@ -490,9 +490,12 @@ namespace LiteDB.Engine
+         {
+             if (disposing) _monitor?.DrainHandleCalls();
+             // A Rebuild that waits for these transactions keeps this facade attached until it ends.
+-            if (disposing && _host?.BeginDispose(_lifetime) == true) _monitor?.EndOrdinaryTransactions();
+-            if (_host == null) this.Close();
+-            else _lifetime?.Dispose();
++            try { if (disposing && _host?.BeginDispose(_lifetime) == true) _monitor?.EndOrdinaryTransactions(); }
++            finally
++            {
++                if (_host == null) this.Close();
++                else _lifetime?.Dispose();
++            }
+         }
+     }
+ }

@@ -1,0 +1,24 @@
+diff --git a/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs b/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs
+index 5e1724cd..43a87a01 100644
+--- a/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs
++++ b/LiteDB/Engine/Disk/DiskService.HeaderJournal.cs
+@@ -127,6 +127,7 @@ namespace LiteDB.Engine
+                     data.Write(header, 0, header.Length);
+                     this.CrashPoint("promotion-recovery-after-header-write");
+                 }
++                else { var hidden = data is AesStream ? PAGE_SIZE : 0; Rewrite(data, hidden, hidden + PAGE_SIZE); }
+                 SyncPublishedHeader(data);
+                 this.CrashPoint("promotion-recovery-after-header-flush");
+                 if (journal.Legacy && !published) return;
+diff --git a/LiteDB/Engine/Disk/DiskService.WalWrite.cs b/LiteDB/Engine/Disk/DiskService.WalWrite.cs
+index b9697c84..f6107849 100644
+--- a/LiteDB/Engine/Disk/DiskService.WalWrite.cs
++++ b/LiteDB/Engine/Disk/DiskService.WalWrite.cs
+@@ -64,6 +64,7 @@ namespace LiteDB.Engine
+                 var uncertain = false;
+                 try
+                 {
++                    this.SyncCreatedHeader();
+                     using (var iterator = pages.GetEnumerator())
+                     {
+                         if (!iterator.MoveNext()) return 0;

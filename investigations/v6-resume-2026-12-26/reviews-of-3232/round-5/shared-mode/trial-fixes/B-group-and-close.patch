@@ -1,0 +1,78 @@
+diff --git a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+index d1f6ec6e..74679bbf 100644
+--- a/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
++++ b/LiteDB/Engine/Disk/DiskService.UnsyncedFiles.cs
+@@ -34,6 +34,7 @@ namespace LiteDB.Engine
+         private volatile GroupSync _groupSync;
+ 
+         private bool _dataHeaderUnproven;
++        internal bool LogSyncFailed;
+ 
+ #if DEBUG || TESTING
+         /// <summary>Observer: a file, and the position and count of bytes that were written to it again.</summary>
+@@ -51,10 +52,13 @@ namespace LiteDB.Engine
+         {
+             if (_groupSlots != null)
+             {
++                // The device call needs no lock and has the same blocks to wait for as the sync that just ended.
++                while (_groupSync == GroupSync.Running) UninterruptedLock.Finish(() => { System.Threading.Thread.Sleep(0); return 0; });
+                 var group = _groupSync;
+                 if (group == GroupSync.Failed) throw new IOException("The device sync of a commit that ran beside this one failed.");
+                 // Its result says whether this success holds: until then everything that it can have lost is remembered.
+-                if (group == GroupSync.Running) _groupSlots.UnionWith(_unsyncedSlots);
++                // Captured: this sync covered its frames, but its call can still take the error of a later one.
++                if (group == GroupSync.Captured) { _groupSlots.Clear(); _groupBase = _checksums.LastConfirmedPosition; }
+                 else _groupSlots = null;
+             }
+             _syncedConfirmation = _checksums.LastConfirmedPosition;
+@@ -118,6 +122,7 @@ namespace LiteDB.Engine
+         /// </summary>
+         private void RewriteUnsyncedLog()
+         {
++            LogSyncFailed = true;
+             try
+             {
+                 // A grouped sync beside this one can have succeeded only because this one got the error.
+diff --git a/LiteDB/Engine/Services/WalCommitGroup.cs b/LiteDB/Engine/Services/WalCommitGroup.cs
+index 39be0b2d..6e52afba 100644
+--- a/LiteDB/Engine/Services/WalCommitGroup.cs
++++ b/LiteDB/Engine/Services/WalCommitGroup.cs
+@@ -149,6 +149,8 @@ namespace LiteDB.Engine
+                         // From here only a failure counts: the frames are on the device, also when a Dispose
+                         // closed the engine during the sync. It waits for this commit (WaitForSync).
+                         _state.ThrowIfStopped();
++                        // A closing engine is not stopped by a failed sync.
++                        if (_disk.LogSyncFailed) throw new IOException("Another sync of the log failed beside this one.");
+                         _disk.GroupSyncEnded();
+                         _durable = target;
+                         var remove = 0;
+diff --git a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+index c3ee69ee..31e27cfe 100644
+--- a/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
++++ b/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs
+@@ -113,7 +113,7 @@ namespace LiteDB.Engine
+             var stopBegun = false;
+             var stopOwned = false;
+             var refused = false;
+-            try { return TryCheckpointCore(rationed, drain, soleParticipant, closing && _disk.LogIsVolatile, ref refused, ref stopBegun, ref stopOwned); }
++            try { return TryCheckpointCore(rationed, drain, soleParticipant, closing && _disk.LogIsVolatile, closing || drain, ref refused, ref stopBegun, ref stopOwned); }
+             catch (Exception error)
+             {
+                 if (!refused) _disk.StopAfterCheckpointFailure(error, stopBegun, stopOwned);
+@@ -135,7 +135,7 @@ namespace LiteDB.Engine
+             return entered;
+         }
+ 
+-        private int TryCheckpointCore(bool rationed, bool drain, bool soleParticipant, bool last, ref bool refused, ref bool stopBegun, ref bool stopOwned)
++        private int TryCheckpointCore(bool rationed, bool drain, bool soleParticipant, bool last, bool closing, ref bool refused, ref bool stopBegun, ref bool stopOwned)
+         {
+             // A commit that passed its last check may be writing its first frame just now. A log file would
+             // keep it, but this is the last look at a log that goes with the engine: wait for the commit.
+@@ -229,6 +229,7 @@ namespace LiteDB.Engine
+                 writer = UninterruptedLock.Enter(_disk.WalWriterLock);
+                 // Admission may have passed before a failing WAL writer published its stop.
+                 _disk.RequireNoWriteFailure();
++                if (!closing && _disk.EngineClosing) throw LiteException.EngineDisposed();
+                 if (last && _disk.GetFileLength(FileOrigin.Log) == 0) { outcome = "nothing:empty"; return 0; }
+                 var live = last ? Array.Empty<int>() : this.LiveVersions(shared);
+                 var target = live.Length == 0 ? _currentReadVersion : live[0];

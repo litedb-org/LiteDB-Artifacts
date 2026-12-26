@@ -1,0 +1,111 @@
+5.0.21 file: 608 KB
+=== 0 KB free: open through a FileStream
+System.IO.IOException: No space left on device : '/tmp/tmp.YCjVOZ7FNO/m/a.db'
+   at System.IO.RandomAccess.WriteAtOffset(SafeFileHandle handle, ReadOnlySpan`1 buffer, Int64 fileOffset)
+   at System.IO.Strategies.OSFileStreamStrategy.Write(ReadOnlySpan`1 buffer)
+   at System.IO.Strategies.BufferedFileStreamStrategy.WriteSpan(ReadOnlySpan`1 source, ArraySegment`1 arraySegment)
+   at System.IO.Strategies.BufferedFileStreamStrategy.Write(Byte[] buffer, Int32 offset, Int32 count)
+   at LiteDB.Engine.ConcurrentStream.Write(Byte[] buffer, Int32 offset, Int32 count) in /home/user/LiteDB/LiteDB/Engine/Disk/Streams/ConcurrentStream.cs:line 139
+   at LiteDB.Engine.DiskService.WriteDataDisk(IEnumerable`1 pages) in /home/user/LiteDB/LiteDB/Engine/Disk/DiskService.cs:line 335
+   at LiteDB.Engine.WalIndexService.TryCheckpointCore(Boolean rationed, Boolean drain, Boolean& stopBegun, Boolean& stopOwned) in /home/user/LiteDB/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs:line 186
+   at LiteDB.Engine.WalIndexService.TryCheckpoint(Boolean rationed, Boolean drain) in /home/user/LiteDB/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs:line 98
+   at LiteDB.Engine.WalIndexService.TryAutoCheckpoint() in /home/user/LiteDB/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs:line 82
+   at LiteDB.Engine.LiteEngine.CommitAndReleaseTransaction(TransactionService transaction) in /home/user/LiteDB/LiteDB/Engine/Engine/Transaction.cs:line 169
+   at LiteDB.Engine.LiteEngine.Commit() in /home/user/LiteDB/LiteDB/Engine/Engine/Transaction.cs:line 62
+   at LiteDB.Engine.LiteEngine.CommitIndexMigration(Nullable`1 limitSize, List`1 collections) in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 189
+   at LiteDB.Engine.LiteEngine.MigrateIndexOrdering() in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 66
+   at LiteDB.Engine.LiteEngine.Open() in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 206
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 87
+   at LiteDB.LiteDatabase..ctor(Stream stream, BsonMapper mapper, Stream logStream) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 81
+   at Program.<Main>$(String[] args) in /tmp/tmp.YCjVOZ7FNO/reader/Program.cs:line 6
+--- file CHANGED
+--- space freed: open by name
+LiteDB.LiteException: request page must be less or equals lastest page in data file
+   at LiteDB.Constants.ENSURE(Boolean conditional, String message) in /home/user/LiteDB/LiteDB/Utils/Constants.cs:line 148
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, FileOrigin& origin, Int64& position, Int32& walVersion, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 194
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 184
+   at LiteDB.Engine.IndexService.GetNode(PageAddress address) in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 236
+   at LiteDB.Engine.IndexService.FindAll(CollectionIndex index, Int32 order, Func`2 match)+MoveNext() in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 410
+   at LiteDB.Engine.LiteEngine.ValidateLegacyCollation(Boolean migrating) in /home/user/LiteDB/LiteDB/Engine/Engine/CollationValidation.cs:line 44
+   at LiteDB.Engine.LiteEngine.MigrateIndexOrdering() in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 45
+   at LiteDB.Engine.LiteEngine.Open() in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 206
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 87
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in /home/user/LiteDB/LiteDB/Client/Structures/ConnectionString.cs:line 299
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 53
+   at LiteDB.LiteDatabase..ctor(String connectionString, BsonMapper mapper) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 38
+   at Program.<Main>$(String[] args) in /tmp/tmp.YCjVOZ7FNO/reader/Program.cs:line 6
+--- space freed: open through a FileStream
+LiteDB.LiteException: request page must be less or equals lastest page in data file
+   at LiteDB.Constants.ENSURE(Boolean conditional, String message) in /home/user/LiteDB/LiteDB/Utils/Constants.cs:line 148
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, FileOrigin& origin, Int64& position, Int32& walVersion, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 194
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 184
+   at LiteDB.Engine.IndexService.GetNode(PageAddress address) in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 236
+   at LiteDB.Engine.IndexService.FindAll(CollectionIndex index, Int32 order, Func`2 match)+MoveNext() in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 410
+   at LiteDB.Engine.LiteEngine.ValidateLegacyCollation(Boolean migrating) in /home/user/LiteDB/LiteDB/Engine/Engine/CollationValidation.cs:line 44
+   at LiteDB.Engine.LiteEngine.MigrateIndexOrdering() in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 45
+   at LiteDB.Engine.LiteEngine.Open() in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 206
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 87
+   at LiteDB.LiteDatabase..ctor(Stream stream, BsonMapper mapper, Stream logStream) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 81
+   at Program.<Main>$(String[] args) in /tmp/tmp.YCjVOZ7FNO/reader/Program.cs:line 6
+=== 200 KB free: open through a FileStream
+System.IO.IOException: No space left on device : '/tmp/tmp.YCjVOZ7FNO/m/a.db'
+   at System.IO.RandomAccess.WriteAtOffset(SafeFileHandle handle, ReadOnlySpan`1 buffer, Int64 fileOffset)
+   at System.IO.Strategies.OSFileStreamStrategy.Write(ReadOnlySpan`1 buffer)
+   at System.IO.Strategies.BufferedFileStreamStrategy.WriteSpan(ReadOnlySpan`1 source, ArraySegment`1 arraySegment)
+   at System.IO.Strategies.BufferedFileStreamStrategy.Write(Byte[] buffer, Int32 offset, Int32 count)
+   at LiteDB.Engine.ConcurrentStream.Write(Byte[] buffer, Int32 offset, Int32 count) in /home/user/LiteDB/LiteDB/Engine/Disk/Streams/ConcurrentStream.cs:line 139
+   at LiteDB.Engine.DiskService.WriteDataDisk(IEnumerable`1 pages) in /home/user/LiteDB/LiteDB/Engine/Disk/DiskService.cs:line 335
+   at LiteDB.Engine.WalIndexService.TryCheckpointCore(Boolean rationed, Boolean drain, Boolean& stopBegun, Boolean& stopOwned) in /home/user/LiteDB/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs:line 186
+   at LiteDB.Engine.WalIndexService.TryCheckpoint(Boolean rationed, Boolean drain) in /home/user/LiteDB/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs:line 98
+   at LiteDB.Engine.WalIndexService.TryAutoCheckpoint() in /home/user/LiteDB/LiteDB/Engine/Services/WalIndexService.Checkpoint.cs:line 82
+   at LiteDB.Engine.LiteEngine.CommitAndReleaseTransaction(TransactionService transaction) in /home/user/LiteDB/LiteDB/Engine/Engine/Transaction.cs:line 169
+   at LiteDB.Engine.LiteEngine.Commit() in /home/user/LiteDB/LiteDB/Engine/Engine/Transaction.cs:line 62
+   at LiteDB.Engine.LiteEngine.CommitIndexMigration(Nullable`1 limitSize, List`1 collections) in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 189
+   at LiteDB.Engine.LiteEngine.MigrateIndexOrdering() in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 66
+   at LiteDB.Engine.LiteEngine.Open() in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 206
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 87
+   at LiteDB.LiteDatabase..ctor(Stream stream, BsonMapper mapper, Stream logStream) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 81
+   at Program.<Main>$(String[] args) in /tmp/tmp.YCjVOZ7FNO/reader/Program.cs:line 6
+--- file CHANGED
+--- space freed: open by name
+LiteDB.LiteException: request page must be less or equals lastest page in data file
+   at LiteDB.Constants.ENSURE(Boolean conditional, String message) in /home/user/LiteDB/LiteDB/Utils/Constants.cs:line 148
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, FileOrigin& origin, Int64& position, Int32& walVersion, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 194
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 184
+   at LiteDB.Engine.IndexService.GetNode(PageAddress address) in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 236
+   at LiteDB.Engine.IndexService.FindAll(CollectionIndex index, Int32 order, Func`2 match)+MoveNext() in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 410
+   at LiteDB.Engine.LiteEngine.ValidateLegacyCollation(Boolean migrating) in /home/user/LiteDB/LiteDB/Engine/Engine/CollationValidation.cs:line 44
+   at LiteDB.Engine.LiteEngine.MigrateIndexOrdering() in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 45
+   at LiteDB.Engine.LiteEngine.Open() in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 206
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 87
+   at LiteDB.ConnectionString.CreateEngine(Action`1 engineSettingsAction) in /home/user/LiteDB/LiteDB/Client/Structures/ConnectionString.cs:line 299
+   at LiteDB.LiteDatabase..ctor(ConnectionString connectionString, BsonMapper mapper) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 53
+   at LiteDB.LiteDatabase..ctor(String connectionString, BsonMapper mapper) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 38
+   at Program.<Main>$(String[] args) in /tmp/tmp.YCjVOZ7FNO/reader/Program.cs:line 6
+--- space freed: open through a FileStream
+LiteDB.LiteException: request page must be less or equals lastest page in data file
+   at LiteDB.Constants.ENSURE(Boolean conditional, String message) in /home/user/LiteDB/LiteDB/Utils/Constants.cs:line 148
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, FileOrigin& origin, Int64& position, Int32& walVersion, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 194
+   at LiteDB.Engine.Snapshot.GetPage[T](UInt32 pageID, Boolean useLatestVersion) in /home/user/LiteDB/LiteDB/Engine/Services/SnapShot.cs:line 184
+   at LiteDB.Engine.IndexService.GetNode(PageAddress address) in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 236
+   at LiteDB.Engine.IndexService.FindAll(CollectionIndex index, Int32 order, Func`2 match)+MoveNext() in /home/user/LiteDB/LiteDB/Engine/Services/IndexService.cs:line 410
+   at LiteDB.Engine.LiteEngine.ValidateLegacyCollation(Boolean migrating) in /home/user/LiteDB/LiteDB/Engine/Engine/CollationValidation.cs:line 44
+   at LiteDB.Engine.LiteEngine.MigrateIndexOrdering() in /home/user/LiteDB/LiteDB/Engine/Engine/IndexMigration.cs:line 45
+   at LiteDB.Engine.LiteEngine.Open() in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 206
+   at LiteDB.Engine.LiteEngine..ctor(EngineSettings settings) in /home/user/LiteDB/LiteDB/Engine/LiteEngine.cs:line 87
+   at LiteDB.LiteDatabase..ctor(Stream stream, BsonMapper mapper, Stream logStream) in /home/user/LiteDB/LiteDB/Client/Database/LiteDatabase.cs:line 81
+   at Program.<Main>$(String[] args) in /tmp/tmp.YCjVOZ7FNO/reader/Program.cs:line 6
+=== 400 KB free: open through a FileStream
+opened, 1500 documents
+--- file CHANGED
+--- space freed: open by name
+opened, 1500 documents
+--- space freed: open through a FileStream
+opened, 1500 documents
+=== 4000 KB free: open through a FileStream
+opened, 1500 documents
+--- file CHANGED
+--- space freed: open by name
+opened, 1500 documents
+--- space freed: open through a FileStream
+opened, 1500 documents

@@ -1,0 +1,5 @@
+export H=/tmp/r5c-build/htest/harness.dll; . /work/out5/c/lib.sh; eval "$(sed -n '/^w()/,/^ setpriv/p' /work/out5/c/cut.sh)"
+echo "== Direct rebuild cut, others open"; for s in after-source-backup after-temp-install; do new md 41001:41000 770; w 41001 dwrite $T/md/t.db; chown :41000 $T/md/t.db; chmod 660 $T/md/t.db; w 41001 cut $T/md/t.db direct $s >/dev/null
+for x in "" "readonly=true" "shared one file=false"; do echo "B [$x] $(w 41002 write $T/md/t.db "$x" | cut -c1-120)"; done; echo "B direct $(w 41002 dwrite $T/md/t.db | cut -c1-120)"; ls -A $T/md | tr '\n' ' '
+( cd $T/md; mv t.db t-temp.db 2>/dev/null; mv t-backup.db t.db; [ -e t-log-backup.db ] && mv t-log-backup.db t-log.db; mv t-rebuild.db saved-marker ); echo "repaired by hand: C $(w 41003 write $T/md/t.db | cut -c1-200) A $(w 41001 write $T/md/t.db| cut -c1-200) B $(w 41002 dwrite $T/md/t.db| cut -c1-200)"; ls -l $T/md; done
+echo "== hard-linked data file"; new hl 41001:41000 770; w 41001 dwrite $T/hl/t.db; ln $T/hl/t.db $T/hl/copy.db; w 41001 dwrite $T/hl/t.db | cut -c1-200; w 41001 write $T/hl/t.db | cut -c1-200; w 41001 rebuild $T/hl/t.db | cut -c1-200

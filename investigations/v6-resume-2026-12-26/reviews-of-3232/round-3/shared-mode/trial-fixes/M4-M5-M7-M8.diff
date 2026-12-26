@@ -1,0 +1,96 @@
+diff --git a/LiteDB/Engine/LiteEngine.cs b/LiteDB/Engine/LiteEngine.cs
+index 02643951..ee377803 100644
+--- a/LiteDB/Engine/LiteEngine.cs
++++ b/LiteDB/Engine/LiteEngine.cs
+@@ -489,6 +489,7 @@ namespace LiteDB.Engine
+         protected virtual void Dispose(bool disposing)
+         {
+             if (disposing) _monitor?.DrainHandleCalls();
++            if (disposing && _host != null) _monitor.EndOrdinaryTransactions();
+             if (_host == null) this.Close();
+             else _lifetime?.Dispose();
+         }
+diff --git a/LiteDB/Engine/Query/IndexQuery/IndexIn.cs b/LiteDB/Engine/Query/IndexQuery/IndexIn.cs
+index a60072ad..fa7e7594 100644
+--- a/LiteDB/Engine/Query/IndexQuery/IndexIn.cs
++++ b/LiteDB/Engine/Query/IndexQuery/IndexIn.cs
+@@ -34,10 +34,13 @@ namespace LiteDB.Engine
+             var values = this.Order == Query.Ascending ?
+                 _values.OrderBy(x => x, indexer.Collation) : _values.OrderByDescending(x => x, indexer.Collation);
+             BsonValue previous = null;
++            // Between two values no scan is open: this one only learns that the index was dropped.
++            using var place = indexer.OpenScan(index, this.Order, PageAddress.Empty);
+             foreach (var value in values)
+             {
+                 if (previous != null && previous.CompareTo(value, indexer.Collation) == 0) continue;
+                 previous = value;
++                _ = place.Next;
+                 var idx = new IndexEquals(this.Name, value) { Order = this.Order };
+ 
+                 foreach (var node in idx.Execute(indexer, index))
+diff --git a/LiteDB/Engine/Query/IndexQuery/IndexNotEquals.cs b/LiteDB/Engine/Query/IndexQuery/IndexNotEquals.cs
+index 5e737338..75dcd42f 100644
+--- a/LiteDB/Engine/Query/IndexQuery/IndexNotEquals.cs
++++ b/LiteDB/Engine/Query/IndexQuery/IndexNotEquals.cs
+@@ -25,6 +25,7 @@ namespace LiteDB.Engine
+             var counter = 0ul;
+             while (!scan.Next.IsEmpty)
+             {
++                if (scan.TakeChanged()) counter = 0;
+                 if (counter++ >= 2 * indexer.MaxTraversalItemsCount)
+                 {
+                     ENSURE(false, "Detected loop in exclusion scan({0})", this.Name);
+diff --git a/LiteDB/Engine/Services/IndexService.cs b/LiteDB/Engine/Services/IndexService.cs
+index 065a06d6..3a8fbba2 100644
+--- a/LiteDB/Engine/Services/IndexService.cs
++++ b/LiteDB/Engine/Services/IndexService.cs
+@@ -378,6 +378,7 @@ namespace LiteDB.Engine
+ 
+             while (!scan.Next.IsEmpty)
+             {
++                if (scan.TakeChanged()) counter = 0;
+                 // The consumer can change a document between two rows: the limit grows with the new pages, and the
+                 // scan can pass the old nodes of a document that it returns later and then its new nodes.
+                 ENSURE(counter++ < 2 * this.MaxTraversalItemsCount, "Detected loop in FindAll({0})", index.Name);
+diff --git a/LiteDB/Engine/Services/Snapshot.Scans.cs b/LiteDB/Engine/Services/Snapshot.Scans.cs
+index a30600aa..19efc702 100644
+--- a/LiteDB/Engine/Services/Snapshot.Scans.cs
++++ b/LiteDB/Engine/Services/Snapshot.Scans.cs
+@@ -70,7 +70,10 @@ namespace LiteDB.Engine
+         private readonly CollectionIndex _index;
+         private readonly int _order;
+         private PageAddress _next;
+-        private bool _dropped;
++        private bool _dropped, _changed;
++
++        /// <summary>True once after the index lost nodes: old and new nodes of one document can both be passed.</summary>
++        internal bool TakeChanged() { var changed = _changed; _changed = false; return changed; }
+ 
+         internal IndexScanPosition(List<IndexScanPosition> open, CollectionIndex index, int order)
+         {
+@@ -87,6 +90,7 @@ namespace LiteDB.Engine
+ 
+         internal void OnRemovingNode(IndexNode node)
+         {
++            _changed = true;
+             if (node.Position == _next) _next = node.GetNextPrev(0, _order);
+         }
+ 
+diff --git a/LiteDB/Engine/SystemCollections/SysIndexes.cs b/LiteDB/Engine/SystemCollections/SysIndexes.cs
+index 06edd24a..03fadb95 100644
+--- a/LiteDB/Engine/SystemCollections/SysIndexes.cs
++++ b/LiteDB/Engine/SystemCollections/SysIndexes.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Linq;
+ using System.Text;
+@@ -13,6 +13,7 @@ namespace LiteDB.Engine
+             foreach (var collection in _header.GetCollections())
+             {
+                 var snapshot = transaction.CreateSnapshot(LockMode.Read, collection.Key, false);
++                if (snapshot.CollectionPage == null) continue;
+ 
+                 foreach(var index in snapshot.CollectionPage.GetCollectionIndexes())
+                 {

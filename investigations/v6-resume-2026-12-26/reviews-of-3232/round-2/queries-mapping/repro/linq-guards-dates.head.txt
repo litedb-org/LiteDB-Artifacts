@@ -1,0 +1,23 @@
+db.BeginTrans(); var r=q.DeleteMany(x=>x.K.Max(y=>y.At.Date)<utc.Date); db.Rollback(); return r;}|3
+(x=>x.K.Select(y=>y.At.Date).Any(y=>y==utc.Date))|WRONG exp 3 got 
+(x=>x.K.Select(y=>y.At.Date).Contains(utc.Date))|WRONG exp 3 got 
+(x=>Enumerable.Contains(new[]{utc.Date},x.At.Date))|WRONG exp 3 got 
+(x=>l==null||x.L==l)|OK 2,5
+(x=>l==null||x.L==l)|!NotSupportedException: Invalid BsonExpr...lable`1) == Convert(value(P+<>c__DisplayClass2_0).l, Nullable`1))) - Value cannot be null. (Parameter 'value')
+(x=>x.Ln==l)|!NotSupportedException: Invalid BsonExpression when converted from Linq expression: x => (Convert(x.Ln, Nullable`1) == Convert(value(P+<>c__DisplayClass2_0).l, Nullable`1)) - Value cannot be null. (Parameter 'value')
+using var d2=new LiteDatabase(":memory:",new BsonMapper{EnumAsInteger=true}); var c2=d2.GetCollection<R>("r"); c2.Insert(all); return c2.Count(x=>l==null||x.L==l); }|5
+(x=>to==null||x.At.Date<=to.Value.Date)|OK 1,2,3
+(x=>to==null||x.At.Date<=to.Value.Date)|!NotSupportedException: Invalid BsonExpr...ull) OrElse (x.At.Date <= value(P+<>c__DisplayClass2_0).to.Value.Date)) - Non-static method requires a target.
+(x=>to==null||x.At<to.Value.Date.AddDays(1))|!NotSupportedException: Invalid BsonExpr...OrElse (x.At < value(P+<>c__DisplayClass2_0).to.Value.Date.AddDays(1))) - Non-static method requires a target.
+(x=>s==null||x.At.Date>=DateTime.Parse(s).Date)|!NotSupportedException: Invalid BsonExpr...e >= Parse(value(P+<>c__DisplayClass2_0).s).Date)) - Exception has been thrown by the target of an invocation.
+(x=>ids==null||x.I<=ids.Max())|!NotSupportedException: Invalid BsonExpr... (x.I <= value(P+<>c__DisplayClass2_0).ids.Max())) - Exception has been thrown by the target of an invocation.
+(x=>c==null||x.C==c.Value)|OK 2
+(x=>c==null||x.C==c.Value)|!NotSupportedException: Invalid BsonExpr...rt(value(P+<>c__DisplayClass2_0).c.Value, Int32))) - Exception has been thrown by the target of an invocation.
+(x=>c!=null&&x.C==c.Value)|!NotSupportedException: Invalid BsonExpr...rt(value(P+<>c__DisplayClass2_0).c.Value, Int32))) - Exception has been thrown by the target of an invocation.
+(x=>to==null||x.Sp>to.Value-st)|!NotSupportedException: Invalid BsonExpr..._0).to.Value - value(P+<>c__DisplayClass2_0).st))) - Exception has been thrown by the target of an invocation.
+(x=>n==null||x.I==(n.Value&3))|OK 2
+(x=>n==null||x.I==(n.Value&3))|!NotSupportedException: Invalid BsonExpr...I == (value(P+<>c__DisplayClass2_0).n.Value & 3))) - Exception has been thrown by the target of an invocation.
+(x=>d==null||x.I>(short)d.Value)|OK 3,4,5
+(x=>d==null||x.I>(short)d.Value)|!NotSupportedException: Invalid BsonExpr...(P+<>c__DisplayClass2_0).d.Value, Int16), Int32))) - Exception has been thrown by the target of an invocation.
+(x=>n==null||x.B==Convert.ToBoolean(n.Value))|!NotSupportedException: Invalid BsonExpr...ToBoolean(value(P+<>c__DisplayClass2_0).n.Value))) - Exception has been thrown by the target of an invocation.
+(x=>l==null||x.I==Convert.ToInt32(l.Value))|!NotSupportedException: Invalid BsonExpr...(value(P+<>c__DisplayClass2_0).l.Value, Object)))) - Exception has been thrown by the target of an invocation.

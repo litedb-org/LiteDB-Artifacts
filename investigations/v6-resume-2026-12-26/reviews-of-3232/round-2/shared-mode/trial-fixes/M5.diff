@@ -1,0 +1,13 @@
+diff --git a/LiteDB/Engine/Disk/DiskService.CommitGroup.cs b/LiteDB/Engine/Disk/DiskService.CommitGroup.cs
+index e1b6c069..3ec27083 100644
+--- a/LiteDB/Engine/Disk/DiskService.CommitGroup.cs
++++ b/LiteDB/Engine/Disk/DiskService.CommitGroup.cs
+@@ -39,7 +39,7 @@ namespace LiteDB.Engine
+                 if (_durableCommits && ChecksumsEnabled &&
+                     ((!_sharedMode && _signals == null) || _durableCommitPublication != null) && !_logFlushDegraded &&
+                     !LogSyncUnverified && ((ChecksummedWalFactory)_logFactory).IsFile &&
+-                    ((ChecksummedWalStream)_writer.Value).RawStream.IsPlainFile())
++                    ((ChecksummedWalStream)this.WalWriter).RawStream.IsPlainFile())
+                 {
+                     var group = Volatile.Read(ref _commitGroup);
+                     if (group == null)

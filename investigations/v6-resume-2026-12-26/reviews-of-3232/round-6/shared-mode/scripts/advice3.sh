@@ -1,0 +1,3 @@
+# does a clean close of the two-file mode leave x.db-readers? and: does the correct chmod heal what the advice did?
+. /work/out6/b/lib.sh; L="shared one file=false"; new ad 41001:41000 2770; as 41001 41000 dwrite $T/ad/x.db >/dev/null; chmod 660 $T/ad/x.db; as 41001 41000 write $T/ad/x.db "$L"; echo "clean close: $(ls $T/ad | tr '\n' ' ')"; as 41001 41000 killread $T/ad/x.db "$L" r 2>/dev/null;  sh -c "chmod 660 '$T/ad/x.db'*"
+as 41002 41000 write $T/ad/x.db | cut -c1-150; echo "chmod ug+x of the directory"; chmod ug+x $T/ad/x.db-readers;  as 41002 41000 ckpt $T/ad/x.db "$L"; as 41002 41000 write $T/ad/x.db
