@@ -1,0 +1,13 @@
+using System.Reflection; using System.Runtime.Loader;
+var dir=Environment.GetEnvironmentVariable("LITEDB_REPO")+"/LiteDB.Tests/bin/Release/net10.0/"; AssemblyLoadContext.Default.Resolving+=(c,n)=>File.Exists(dir+n.Name+".dll")?c.LoadFromAssemblyPath(dir+n.Name+".dll"):null;
+var asm=AssemblyLoadContext.Default.LoadFromAssemblyPath(dir+"LiteDB.Tests.dll"); var all=BindingFlags.Static|BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+var t=asm.GetType("LiteDB.Tests.Regressions.ForeignWal_Tests"); var conv=asm.GetTypes().First(x=>x.Name=="ConvertedWalFiles");
+const string pw="wal-secret"; dynamic drained=t.GetMethod("Drain",all).Invoke(null,new object[]{pw}); (byte[] Data,byte[] Wal) before=drained.Item1; 
+var plainM=conv.GetMethod("Plaintext",all); var litedb=AssemblyLoadContext.Default.LoadFromAssemblyPath(dir+"LiteDB.dll"); var ct=(int)litedb.GetType("LiteDB.Engine.HeaderPage").GetField("P_CREATION_TIME",all).GetRawConstantValue();
+var pairT=t.GetNestedType("Pair",all); var pair=Activator.CreateInstance(pairT,all,null,pairT.GetConstructors(all)[0].GetParameters().Select((p,i)=>i==0?(object)pw:p.DefaultValue).ToArray(),null);
+var inst=pairT.GetMethod("Install",all); var open=pairT.GetMethod("Open",all); int opened=0,refused=0,inRange=0,shown=0; var block=(8192+ct)/16*16; var r=new Random(1);
+var foo=new Dictionary<int,(int,string)>(); int N=int.Parse(args[0]); for(int i=0;i<N;i++){ var d=(byte[])before.Data.Clone(); r.NextBytes(d.AsSpan(8192+ct,8)); // tail of a block as another write left it
+ long v=BitConverter.ToInt64((byte[])plainM.Invoke(null,new object[]{d,pw}),ct); bool plausible=v>=new DateTime(2000,1,1).Ticks&&v<new DateTime(2200,1,1).Ticks;
+ if(args.Length>2){ var q=(byte[])plainM.Invoke(null,new object[]{d,pw}); var o=(byte[])plainM.Invoke(null,new object[]{before.Data,pw}); int same=0; for(int k=64;k<80;k++) if(q[k]==o[k]) same++; if(i<2||false) Console.WriteLine("orig block "+Convert.ToHexString(o,64,16)); foo[i]=(same,Convert.ToHexString(q,64,16)); }
+ if(!plausible&&i>=int.Parse(args[1])) continue; if(plausible) inRange++; inst.Invoke(pair,new object[]{d,before.Wal}); var e=(Exception)open.Invoke(pair,new object[]{"direct"}); if(e==null) opened++; else refused++; if(plausible&&shown++<4||!plausible&&e!=null) Console.WriteLine($"i={i} created={(plausible?new DateTime(v).ToString("yyyy-MM-dd"):v)} same bytes+block={(foo.TryGetValue(i,out var z)?z.ToString():"")} -> {(e==null?"opens":e.Message[..90])}"); }
+Console.WriteLine($"P_CREATION_TIME={ct} images={N} garbage in 2000..2200={inRange} ({100.0*inRange/N:F2} %), opened={opened}, refused={refused}");

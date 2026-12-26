@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <!-- A checkout of LiteDB, built with: dotnet build LiteDB.Tests -c Release -f net10.0 -p:TestingEnabled=true -->
+    <LiteDBRepo Condition="'$(LiteDBRepo)'==''">$(LITEDB_REPO)</LiteDBRepo>
+    <!-- The engine under test. Set it to the LiteDB.dll of another commit to compare the two. -->
+    <Lib Condition="'$(Lib)'==''">$(LiteDBRepo)/LiteDB/bin/Release/net10.0/LiteDB.dll</Lib>
+  </PropertyGroup>
+</Project>
