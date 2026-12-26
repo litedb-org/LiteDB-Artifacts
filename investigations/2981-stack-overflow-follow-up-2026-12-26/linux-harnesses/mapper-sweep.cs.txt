@@ -1,0 +1,26 @@
+using System;using System.Collections.Generic;using System.Linq;using System.Threading;using LiteDB;
+class Bad:System.Collections.IEnumerable{public System.Collections.IEnumerator GetEnumerator()=>throw new InvalidOperationException("e");}
+class Obj{public object o{get;set;}}
+class Node{public Node next{get;set;} public bool leaf{get;set;}}
+class CNode{public CNode(CNode next,bool leaf){this.next=next;this.leaf=leaf;} public CNode next{get;} public bool leaf{get;}}
+class Fail{public Fail next{get;set;} public int v{get{ if(next==null) throw new InvalidOperationException("g"); return 1;}}}
+class Ctor{public Ctor next{get;set;} public Boom boom{get;set;}} class Boom{public Boom(){throw new InvalidOperationException("c");}}
+class DR{public DR next{get;set;} public List<DR> list{get;set;} public Dictionary<string,DR> d{get;set;} public bool leaf{get;set;}}
+class Ref{public int Id{get;set;} [BsonRef("r")] public Ref next{get;set;} public bool leaf{get;set;}}
+static class P{
+ static BsonValue Doc(int n,BsonValue leaf,string kind="next"){ BsonValue v=leaf; for(int i=0;i<n;i++) v= kind=="next"||i%3==0?new BsonDocument{["next"]=v}: i%3==1?new BsonDocument{["list"]=new BsonArray{v}}:new BsonDocument{["d"]=new BsonDocument{["k"]=v}}; return v;}
+ static void Main(string[] a){
+  var hist=new SortedDictionary<string,int>();
+  void Run(string name,Func<int,Action> make){ if(a.Length>1&&!a[1].Split(",").Contains(name))return; var t=new Thread(()=>{ int refused=0; hist.Clear(); int n=2; for(;refused<5&&n<4000;n++){ var act=make(n); for(int p=0;p<2;p++) try{act();hist["ok"]=hist.GetValueOrDefault("ok")+1;}catch(LiteException e){ if(e.ErrorCode==201&&p==0)refused++; var k=e.ErrorCode+"/"+e.InnerException?.GetType().Name; hist[k]=hist.GetValueOrDefault(k)+1; if(e.Message.Length<5)throw;}catch(Exception e){var k=e.GetType().Name;hist[k]=hist.GetValueOrDefault(k)+1;if(e.InnerException is LiteException{ErrorCode:201}&&p==0)refused++;}} Console.WriteLine(name+" n="+n+" "+string.Join("; ",hist)); },int.Parse(a[0])*1024); t.Start(); t.Join(); }
+  var m=new BsonMapper{MaxDepth=int.MaxValue};
+  var bad=new BsonDocument{["leaf"]=new BsonDocument()};
+  Run("deser",n=>{var d=Doc(n,bad);return()=>m.Deserialize<Node>(d);});
+  Run("cdeser",n=>{var d=Doc(n,bad);return()=>m.Deserialize<CNode>(d);});
+  Run("mixed",n=>{var d=Doc(n,bad,"mix");return()=>m.Deserialize<DR>(d);});
+  Run("ctor",n=>{var d=Doc(n,new BsonDocument{["boom"]=new BsonDocument()});return()=>m.Deserialize<Ctor>(d);});
+  Run("ref",n=>{BsonValue d=new BsonDocument{["$id"]=1,["leaf"]=new BsonDocument()};for(int i=0;i<n;i++)d=new BsonDocument{["$id"]=1,["next"]=d};return()=>m.Deserialize<Ref>(d);});
+  Run("ser",n=>{var f=new Fail();for(int i=0;i<n;i++)f=new Fail{next=f};return()=>m.ToDocument(f);});
+  Run("linq",n=>{var f=new Fail();for(int i=0;i<n;i++)f=new Fail{next=f};return()=>m.GetExpression<DR,bool>(x=>(object)x.next==(object)f);});
+  Run("linqioe",n=>{object f=new Bad();for(int i=0;i<n;i++)f=new List<object>{f};return()=>m.GetExpression<Obj,bool>(x=>x.o==f);});
+  Run("firstmap",n=>{var d=Doc(n,new BsonDocument{["boom"]=new BsonDocument()});return()=>new BsonMapper().Deserialize<Ctor>(d);});
+ }}

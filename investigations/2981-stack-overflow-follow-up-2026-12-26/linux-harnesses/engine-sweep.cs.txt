@@ -1,0 +1,84 @@
+using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Linq; using System.Runtime.CompilerServices; using System.Security.Cryptography; using System.Text; using System.Threading; using LiteDB; using LiteDB.Engine;
+static class P {
+ static BsonValue Val(Random r,int d,int max){
+  int k=r.Next(d<max?20:16);
+  switch(k){case 0:return r.Next();case 1:return (long)r.NextInt64();case 2:return r.NextDouble();case 3:return (decimal)r.NextDouble();case 4:return new string((char)('a'+r.Next(26)),r.Next(30));
+  case 5:return r.Next(8)==0?"\ud800":"\u00e9\u4e2d\ud83d\ude00";case 6:{var b=new byte[r.Next(40)];r.NextBytes(b);return b;}case 7:{var b=new byte[16];r.NextBytes(b);return new Guid(b);}case 8:{var b=new byte[12];r.NextBytes(b);return new ObjectId(b);}
+  case 9:return r.Next(2)==0;case 10:return new DateTime(2020,1,1,0,0,0,DateTimeKind.Utc).AddMilliseconds(r.Next());case 11:return DateTime.MaxValue;case 12:return BsonValue.Null;case 13:return BsonValue.MinValue;case 14:return BsonValue.MaxValue;
+  case 15:return new BsonVector(new float[r.Next(5)]);
+  case 16:case 17:return new BsonArray(Enumerable.Range(0,r.Next(6)).Select(_=>Val(r,d+1,max)));
+  default:return Doc(r,d+1,max);}}
+ static BsonDocument Doc(Random r,int d,int max){var x=new BsonDocument();int shape=r.Next(6),n=1+shape*2+(r.Next(4)==0?1:0);for(int i=0;i<n;i++){var nm="field_"+shape+"_"+i;if(r.Next(400)==0)nm=r.Next(3)==0?new string('n',70000):r.Next(2)==0?"\ud800x":"dyn"+r.Next();x[nm]=Val(r,d,max);}return x;}
+ static BsonValue Chain(Random r,int depth){BsonValue v=r.Next(2)==0?1:(BsonValue)new BsonDocument{["leaf"]=r.Next(100)};for(int i=0;i<depth;i++)v=r.Next(3)==0?new BsonArray{v}:new BsonDocument{["next_level_name"]=v};return v;}
+ static void Hash(){
+  using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);int compact=0,nul=0;
+  for(int s=0;s<60;s++){var r=new Random(s);var cat=new SchemaCatalog();var seen=new HashSet<ulong>();var log=new StringBuilder();
+   Func<ulong,bool> admit=s%3==0?null:h=>{var a=!seen.Add(h);log.Append(h).Append(a);return a;};
+   for(int i=0;i<700;i++){var d=i%5==0?new BsonDocument{["_id"]=i,["c"]=Chain(r,r.Next(55,72))}:Doc(r,0,5);d["_id"]=i;
+    byte[] p;using var w=new CompactDocumentWriter(cat,admit);
+    try{p=w.Encode(d);}catch(NotSupportedException){p=null;}catch(EncoderFallbackException){p=null;}
+    log.Append('|').Append(w.Pending.Count).Append(p==null);
+    foreach(var x in w.Pending)log.Append(string.Join(",",x.Fields.Select(f=>f.Length)));
+    if(p!=null){compact++;sha.AppendData(p);foreach(var x in w.Pending)cat.Add(x);}else nul++;}
+   sha.AppendData(Encoding.UTF8.GetBytes(log.ToString()));}
+  Console.WriteLine($"encoder {Convert.ToHexString(sha.GetHashAndReset())} compact={compact} bson={nul}");
+  // stored blocks of a whole database (data of every document as stored)
+  var ms=new MemoryStream();using(var e=new LiteEngine(new EngineSettings{DataStream=ms,CompactStorage=CompactStorageMode.Auto})){var r=new Random(5);
+   for(int b=0;b<60;b++){var docs=Enumerable.Range(b*50,50).Select(i=>{BsonDocument d;do{d=i%7==0?new BsonDocument{["c"]=Chain(r,r.Next(55,72)),["d"]=Val(r,0,3)}:Doc(r,0,5);}while(!Ok(d));d["_id"]=i;return d;}).ToList();e.Insert("rows",docs,BsonAutoId.Int32);
+    if(b%5==4)e.Update("rows",docs.Take(20).Select(d=>{d["upd"]=b;return d;}).ToList());}
+   e.Checkpoint();}
+  var bytes=ms.ToArray();int magic=0;for(int pg=0;pg*8192<bytes.Length;pg++){if(bytes[pg*8192+4]!=4)continue;var pageb=bytes.AsSpan(pg*8192,8192);sha.AppendData(pageb.Slice(32,8150));for(int i=32;i<8180;i++)if(BitConverter.ToInt32(pageb.Slice(i,4))==unchecked((int)0xC14C4442))magic++;}
+  Console.WriteLine($"db {Convert.ToHexString(sha.GetHashAndReset())} len={bytes.Length} compactDocs={magic}");}
+ static bool Ok(BsonDocument d){try{BsonSerializer.Serialize(d);return true;}catch{return false;}}
+ static void Bench(){
+  var r=new Random(1);var flat=Enumerable.Range(0,2000).Select(i=>new BsonDocument{["_id"]=i,["first_name"]="abc"+i,["last_name"]="def",["age"]=i,["city"]="x"}).ToArray();
+  var nest=Enumerable.Range(0,2000).Select(i=>new BsonDocument{["_id"]=i,["addresses"]=new BsonArray(Enumerable.Range(0,10).Select(j=>new BsonDocument{["street_name"]="s"+j,["house_number"]=j,["tags"]=new BsonArray{1,2}}))}).ToArray();
+  foreach(var (n,set) in new[]{("flat",flat),("nested",nest)}){var best=double.MaxValue;for(int k=0;k<40;k++){var cat=new SchemaCatalog();var seen=new HashSet<ulong>();var t=Process.GetCurrentProcess().TotalProcessorTime;var sw=Stopwatch.StartNew();for(int q=0;q<5;q++)foreach(var d in set){using var w=new CompactDocumentWriter(cat,h=>!seen.Add(h));if(w.Encode(d)!=null)foreach(var x in w.Pending)cat.Add(x);}best=Math.Min(best,sw.Elapsed.TotalNanoseconds/(5*set.Length));}Console.Write($"{n} {best:F0} ns/doc; ");}
+  Console.WriteLine();}
+ // --- stack sweep
+ [MethodImpl(MethodImplOptions.NoInlining)] static unsafe void Eat(long floor,Action a){byte b;if((long)&b-1100>floor){Span<byte> x=stackalloc byte[1024];x[0]=1;Eat(floor,a);GC.KeepAlive(a);return;}a();}
+ [MethodImpl(MethodImplOptions.NoInlining)] static unsafe long Low(){byte b;if(!RuntimeHelpers.TryEnsureSufficientExecutionStack())return (long)&b;Span<byte> x=stackalloc byte[1024];x[0]=1;var v=Low();return v+x[0]-1;}
+ static object Run(int aboveLowKb,Func<object> f){object res=null;var t=new Thread(()=>{var low=Low();Eat(low+aboveLowKb*1024,()=>{try{res=f();}catch(LiteException e){res="LE"+e.ErrorCode+" "+(e.ErrorCode==201?"":e.Message);}catch(Exception e){res=e.GetType().Name+": "+e.Message;}});},1024*1024);t.Start();if(!t.Join(20000)){Console.WriteLine("HANG "+File.ReadAllText("cur"));Environment.Exit(3);}return res;}
+ static BsonDocument K(int i,int depth){BsonValue v=i;for(int d=0;d<depth;d++)v=new BsonDocument{["k"]=v};return v.AsDocument;}
+ static void Sweep(){
+  var tmp=Directory.CreateTempSubdirectory("swp").FullName;var stats=new SortedDictionary<string,int>();void S(string k){stats[k]=stats.GetValueOrDefault(k)+1;}
+  foreach(var compact in new[]{false,true})foreach(var depth in Environment.GetEnvironmentVariable("D") is {} dd?new[]{int.Parse(dd)}:new[]{1,20,60,100}){
+   var src=Path.Combine(tmp,"src.db");File.Delete(src);
+   string C(string f)=>$"filename={f};compact storage={(compact?"auto":"legacy")}";
+   using(var db=new LiteDatabase(C(src))){var c=db.GetCollection("rows");
+    for(int i=0;i<30;i++)c.Insert(new BsonDocument{["_id"]=K(i,depth),["n"]=i,["v"]=K(i%5,Math.Min(depth,20)),["pad"]=new BsonDocument{["alpha"]=i,["beta"]=new BsonArray{1,2}}});c.EnsureIndex("ix","$.v");c.EnsureIndex("cx","UPPER($.pad.alpha)");}
+   Console.WriteLine($"-- {compact} {depth} {DateTime.Now:T}");var good=new Dictionary<string,string>();
+   foreach(var kb in new[]{512}.Concat(Enumerable.Range(int.Parse(Environment.GetEnvironmentVariable("LO")??"-20"),int.Parse(Environment.GetEnvironmentVariable("CNT")??"11")).Select(x=>x*4))){
+    foreach(var op in new[]{"rebuild","insert","update","upsert","delete","delmany","updmany","find","order","group","index","into","tx","loop"}){
+     var f=Path.Combine(tmp,"w.db");File.Delete(f);File.Copy(src,f);File.WriteAllText("cur",$"{op} {compact} {depth} {kb}");
+     var sw=Stopwatch.StartNew();object res;
+     using(var db=new LiteDatabase(C(f))){var c=db.GetCollection("rows");c.Count("$.n > 0");
+      res=Run(kb,()=>{switch(op){
+       case "rebuild":db.Rebuild();return "ok";
+       case "insert":c.Insert(new BsonDocument{["_id"]=K(1000,depth),["n"]=1000,["pad"]=K(3,60)});return "ok";
+       case "update":return c.Update(new BsonDocument{["_id"]=K(3,depth),["n"]=-3,["pad"]=K(3,70)}).ToString();
+       case "upsert":return c.Upsert(new BsonDocument{["_id"]=K(3,depth),["n"]=-3,["v"]=K(1,20)}).ToString();
+       case "delete":return c.Delete(K(3,depth)).ToString();
+       case "delmany":return c.DeleteMany("$.v = @0",K(1,Math.Min(depth,20))).ToString();
+       case "updmany":return db.Execute("UPDATE rows SET n = n + 100000 WHERE $.v = @0",K(1,Math.Min(depth,20))).Single().ToString();
+       case "find":return string.Join(",",c.Find(Query.EQ("v",K(1,Math.Min(depth,20)))).Select(x=>x["n"].AsInt32).OrderBy(x=>x));
+       case "order":return string.Join(",",c.Query().OrderBy("$.v").ToList().Select(x=>x["n"].AsInt32%5));
+       case "group":return string.Join(",",db.Execute("SELECT {c:COUNT(*)} FROM rows GROUP BY $._id").ToList().Count);
+       case "index":return c.EnsureIndex("un","$._id",true).ToString();
+       case "into":return db.Execute("SELECT $ INTO other FROM rows WHERE $._id != @0",K(3,depth)).Single().ToString();
+       case "tx":{db.BeginTrans();try{c.Insert(new BsonDocument{["_id"]=K(1000,depth),["n"]=1000});c.Delete(K(3,depth));db.Commit();return "ok";}catch{db.Rollback();throw;}}
+       case "loop":{db.BeginTrans();try{int n=0;c.Insert(new BsonDocument{["_id"]=K(1000,1)});foreach(var x in c.Find(Query.GTE("v",K(0,Math.Min(depth,20))))){n++;c.Delete(x["_id"]);}db.Commit();return n.ToString();}catch{db.Rollback();throw;}}
+      }return null;});}
+     // reopen, check
+     string state;using(var db=new LiteDatabase(C(f))){var all=db.GetCollection("rows").FindAll().ToList();state=string.Join(",",all.Select(x=>x["n"].IsNull?-999:x["n"].AsInt32).OrderBy(x=>x))+"|other"+db.GetCollection("other").Count()+"|"+db.CollectionExists("_rebuild_errors")+"|v"+db.GetCollection("rows").Count(Query.GTE("v",K(0,Math.Min(depth,20))));}
+     if(sw.ElapsedMilliseconds>1500)Console.WriteLine($"SLOW {op} c={compact} d={depth} kb={kb} {sw.ElapsedMilliseconds}");var key=op;var r=res?.ToString()??"null";
+     if(kb==512){good[key]=r+"#"+state;if(!good.ContainsKey("base")){good["base"]=state;}if(op=="find"&&depth==100&&!compact)Console.WriteLine("sample "+r);if(r.StartsWith("LE")||r.Contains("Exception"))Console.WriteLine($"BASE {op} d{depth} {r}");continue;}
+     var baseState=good["find"].Split('#')[1];
+     if(r+"#"+state==good[key])S(op+" same");
+     else if(r.StartsWith("LE201")&&state==baseState)S(op+" refused intact");
+     else {S(op+" BAD");Console.WriteLine($"BAD {op} compact={compact} depth={depth} kb={kb}: {r}\n   state {state}\n   want {good[key]}");}
+     foreach(var b in Directory.GetFiles(tmp,"*-*"))File.Delete(b);
+    }}}
+  foreach(var kv in stats)Console.WriteLine($"{kv.Key}: {kv.Value}");}
+ static void Main(string[] a){switch(a[0]){case "hash":Hash();break;case "bench":Bench();break;default:Sweep();break;}}
+}

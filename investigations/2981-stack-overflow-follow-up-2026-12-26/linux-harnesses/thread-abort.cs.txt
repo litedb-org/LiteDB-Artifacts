@@ -1,0 +1,21 @@
+using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Runtime; using System.Threading; using LiteDB; using LiteDB.Engine;
+static class D {
+ static BsonDocument K(int i)=>new(){["_id"]=i};
+ static IEnumerable<BsonDocument> Lazy(){ for(int i=100;i<105;i++) yield return K(i); for(int i=0;i<200;i++)Thread.Sleep(20); }
+ static void Abort(Action a){ using var c=new CancellationTokenSource(500); try{ControlledExecution.Run(a,c.Token); Console.WriteLine("  not aborted");}catch(OperationCanceledException){Console.WriteLine("  aborted");} }
+ static void Main(){
+  var dir=Directory.CreateTempSubdirectory("x2d").FullName;
+  { var f=Path.Combine(dir,"a.db"); var db=new LiteDatabase("filename="+f); db.Timeout=TimeSpan.FromSeconds(2); var r=db.GetCollection("rows"); r.Insert(K(1));
+    Console.WriteLine("direct insert of 5 rows aborted before its end"); Abort(()=>r.Insert(Lazy()));
+    var t=new Thread(()=>{ try{ r.Insert(K(2)); Console.WriteLine("  other thread insert ok"); }catch(Exception e){Console.WriteLine("  other thread insert: "+e.Message);} }); t.Start(); t.Join();
+    try{ r.Insert(K(3)); Console.WriteLine("  same thread insert ok"); }catch(Exception e){Console.WriteLine("  same thread insert: "+e.Message);}
+    Console.WriteLine("  ids now "+string.Join(",",r.FindAll().Select(x=>x["_id"].AsInt32))); db.Dispose();
+    using var again=new LiteDatabase("filename="+f); Console.WriteLine("  ids after reopen "+string.Join(",",again.GetCollection("rows").FindAll().Select(x=>x["_id"].AsInt32))); }
+  foreach (var pin in new[]{false,true}) { var f=Path.Combine(dir,"s"+pin+".db"); using(var seed=new LiteDatabase("filename="+f)) seed.GetCollection("rows").InsertBulk(Enumerable.Range(1,300).Select(K));
+    var e=new SharedEngine(new EngineSettings{Filename=f}); Console.WriteLine("shared write aborted while the engine opens, pin="+pin);
+    var held=pin?e.Query("rows",new Query()):null; held?.Read();
+    e.SimulateOpenEngine=()=>{ for(int i=0;i<200;i++)Thread.Sleep(20); return null; };
+    Abort(()=>e.Insert("rows",new[]{K(1000)},BsonAutoId.Int32)); e.SimulateOpenEngine=null;
+    var ok=false; var t=new Thread(()=>{ using var peer=new LiteDatabase("filename="+f+";connection=shared"); peer.GetCollection("rows").Insert(K(2000)); ok=true; }){IsBackground=true}; t.Start(); t.Join(5000);
+    Console.WriteLine("  mutex held="+e.MutexOwner.IsHeld+"; second connection "+(ok?"wrote":"BLOCKED for 5 s")); }
+ }}
