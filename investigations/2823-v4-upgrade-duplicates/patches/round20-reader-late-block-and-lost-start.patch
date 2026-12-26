@@ -1,0 +1,81 @@
+--- a/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.Late.cs
++++ b/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.Late.cs
+@@ -33,6 +33,17 @@
+                 if (doc != null) yield return doc;
+             }
+ 
++            // the entry leads to a document that was read, and no other entry leads to its own
++            foreach (var loss in state.Misses.Where(x => x.IsTargetRead && x.IsFound == false && x.Match == null).ToList())
++            {
++                var doc = this.ReadLostStart(state, loss.Node, loss.Node.ReadKey());
++
++                if (doc == null) continue;
++
++                loss.IsFound = true;
++                yield return doc;
++            }
++
+             // the document of these entries was not found, and the one they lead to belongs to another entry
+             state.Losses.AddRange(state.Late.Where(x => x.IsMatched && x.Loss.IsFound == false).Select(x => x.Loss));
+         }
+@@ -67,7 +78,15 @@
+             }
+ 
+             // see AddLate. All entries of the list stay in memory until the end of the collection
+-            if (block.Data == null) block = _reader.ReadPage(block.Place.PageID, out _).Blocks[block.Place.Index];
++            if (block.Data == null) block = _reader.ReadPage(block.Place.PageID, out _)?.Blocks.ElementAtOrDefault(block.Place.Index);
++
++            // a chain showed since then that it is an extend page
++            if (block == null)
++            {
++                if (node != null) state.AddLoss(node, late.Primary, "its page belongs to another document");
++                return null;
++            }
++
+ 
+             var content = _account.ReadLate(state, late, block);
+ 
+--- a/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.cs
+@@ -240,6 +240,21 @@
+                 }
+             }
+ 
++            // another entry can lead to its document, see ReadMatches
++            var target = _reader.ReadPage(node.DataBlock.PageID, PageV7.TYPE_DATA, out _)?.FindBlocks(node.DataBlock.Index);
++            var isRead = target?.Count == 1 && state.Returned.Contains(target[0].Place);
++            var lost = isRead ? null : this.ReadLostStart(state, node, key);
++
++            if (lost != null) return lost;
++
++            state.AddLoss(node, true, reason, error, isPageLoss);
++            state.Losses[state.Losses.Count - 1].IsTargetRead = isRead;
++            state.Misses.Add(state.Losses[state.Losses.Count - 1]);
++            return null;
++        }
++
++        private BsonDocument ReadLostStart(CollectionStateV7 state, IndexNodeV7 node, BsonValue key)
++        {
+             var blocks = _reader.ReadPage(node.DataBlock.PageID, PageV7.TYPE_DATA, out _)?.FindBlocks(node.DataBlock.Index);
+             var isFree = key is object && blocks?.Count == 1 && state.ExtraIds.Contains(key) == false && state.Recovery.CountEntries(key) == 1;
+             var found = isFree ? _contents.FindLostStart(blocks[0], key) : null;
+@@ -254,8 +269,6 @@
+                 return this.Return(state, node, true, found, _account.ReadContent(state, found, key));
+             }
+ 
+-            state.AddLoss(node, true, reason, error, isPageLoss);
+-            state.Misses.Add(state.Losses[state.Losses.Count - 1]);
+             return null;
+         }
+ 
+--- a/LiteDB/Engine/FileReader/Legacy/LossV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/LossV7.cs
+@@ -24,7 +24,7 @@
+         public LateDocumentV7 Match;
+ 
+         // the reason is the same for all entries that lead to the data page
+-        public bool IsPageLoss;
++        public bool IsPageLoss; public bool IsTargetRead;
+ 
+         /// <summary>
+         /// Nothing is damaged: the user can shorten the document in v4, but not after an upgrade without it

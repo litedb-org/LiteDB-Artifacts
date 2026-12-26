@@ -1,0 +1,42 @@
+diff --git a/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs b/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs
+index 843bd48cf..7fd298aa4 100644
+--- a/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs
+@@ -21,6 +21,7 @@ namespace LiteDB.Engine
+ 
+         public string Collection;
+         public long Count;
++        public bool HasStarts;
+         public RecoveryV7 Recovery;
+         public BlockSetV7 Returned = new BlockSetV7();
+         public HashSet<uint> Chains = new HashSet<uint>();
+diff --git a/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.cs b/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.cs
+index 8950bd709..6f300e7fc 100644
+--- a/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.cs
+@@ -57,7 +57,7 @@ namespace LiteDB.Engine
+             foreach (var doc in this.ReadMatches(state)) yield return doc;
+ 
+             // v4 counts the documents of each collection. Those that come later can belong to another one, so they do not count.
+-            if (state.Count != documentCount || state.Losses.Count > 0)
++            if (state.Count != documentCount || state.Losses.Count > 0 || state.HasStarts)
+             {
+                 state.CollectMissing();
+ 
+@@ -241,7 +241,7 @@ namespace LiteDB.Engine
+             }
+ 
+             var blocks = _reader.ReadPage(node.DataBlock.PageID, PageV7.TYPE_DATA, out _)?.FindBlocks(node.DataBlock.Index);
+-            var isFree = key is object && blocks?.Count == 1 && state.ExtraIds.Contains(key) == false && state.Recovery.CountEntries(key) == 1;
++            var isFree = key is object && blocks?.Count == 1 && state.Recovery.CountEntries(key) == 1;
+             var found = isFree ? _contents.FindLostStart(blocks[0], key) : null;
+ 
+             // the block itself leads to another document, which its own entry can still ask for
+@@ -251,6 +251,7 @@ namespace LiteDB.Engine
+             {
+                 _report.Add(state.Collection, node.DataBlock.PageID, PageType.Data, $"The document of {LossV7.Describe(node, true)} was read from extend page {found.ExtendPageID}, because its link to data block {node.DataBlock} or the link of that block to page {blocks[0].ExtendPageID} is wrong. If more links are damaged, it can be a document of another collection");
+ 
++                state.HasStarts = true;
+                 return this.Return(state, node, true, found, _account.ReadContent(state, found, key));
+             }
+ 

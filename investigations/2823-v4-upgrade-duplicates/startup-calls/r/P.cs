@@ -1,0 +1,20 @@
+using System;using System.IO;using System.Linq;using LiteDB;
+var f="/tmp/v2x/r19/o/b.db";foreach(var x in Directory.GetFiles("/tmp/v2x/r19/o","b*"))File.Delete(x);File.Copy("/tmp/v2x/r19/o/a.db",f);
+using var db=new LiteDatabase($"filename={f};upgrade=true");
+foreach(var e in db.GetCollection("_rebuild_errors").FindAll())Console.WriteLine("ERR "+e["message"].AsString);
+void L(string c){foreach(var x in db.Execute("SELECT $ FROM $indexes").ToEnumerable().Where(x=>x["collection"]==c&&x["name"]!="_id"))Console.WriteLine($"{c}: v5 {x["name"].AsString} | {x["expression"].AsString} u={x["unique"]}");}
+void T(string c,string what,Func<ILiteCollection<M>,bool> a){var col=db.GetCollection<M>(c);L(c);try{Console.WriteLine($"   {what} => {a(col)}");}catch(Exception e){Console.WriteLine($"   {what} => FAIL {e.Message}");}}
+T("email_u","(\"Email\",true)",c=>c.EnsureIndex("Email",true)); T("email_u","name,expr,true",c=>c.EnsureIndex("Email","$.Email",true));T("email_u","name,linq,true",c=>c.EnsureIndex("Email",x=>x.Email,true));T("email_lu","linq",c=>c.EnsureIndex(x=>x.Email,true)); T("mail_named","mail,$.Email",c=>c.EnsureIndex("mail","$.Email",true));T("mail_named","linq",c=>c.EnsureIndex(x=>x.Email,true));
+T("tags_l","linq",c=>c.EnsureIndex(x=>x.Tags));T("tags_s","Tags",c=>c.EnsureIndex("Tags"));T("tags_s","linq",c=>c.EnsureIndex(x=>x.Tags));T("tags_su","name,expr,true",c=>c.EnsureIndex("Tags","$.Tags[*]",true));T("tags_su","expr,true",c=>c.EnsureIndex("$.Tags[*]",true));T("tags_su","expr",c=>c.EnsureIndex("$.Tags[*]"));
+T("tags_su","dropped, expr true",c=>{c.DropIndex("Tags");return c.EnsureIndex("$.Tags[*]",true);});
+T("arr_l","linq",c=>c.EnsureIndex(x=>x.Arr));
+T("addr","linq addr",c=>c.EnsureIndex(x=>x.Address.City,true));T("addr","linq ac",c=>c.EnsureIndex(x=>x.AddressCity,true));T("addr2","s addr",c=>c.EnsureIndex("Address.City"));T("addr2","s ac",c=>c.EnsureIndex("AddressCity"));T("addr2","AddressCity by name",c=>c.EnsureIndex("AddressCity","$.AddressCity"));
+T("dash_s","\"first-name\"",c=>c.EnsureIndex("first-name"));T("dash_s","linq",c=>c.EnsureIndex(x=>x.First));T("dash_l","linq u",c=>c.EnsureIndex(x=>x.First,true));T("dash_dup","linq u",c=>c.EnsureIndex(x=>x.Last,true));T("dash_e","fn,$.first-name",c=>c.EnsureIndex("fn","$.first-name"));T("dash_e","fn,$.[]",c=>c.EnsureIndex("fn","$.[\"first-name\"]"));
+T("two","linq",c=>c.EnsureIndex(x=>x.Two));T("two","s",c=>c.EnsureIndex("2fa"));T("gr","linq u",c=>c.EnsureIndex(x=>x.Größe,true));T("gr","ids fixed linq u",c=>{var m=c.FindById(2);m.Größe="other";c.Update(m);return c.EnsureIndex(x=>x.Größe,true);});L("gr");
+T("mail_named","fixed, linq u",c=>{var m=c.FindById(2);m.Email="other";c.Update(m);return c.EnsureIndex(x=>x.Email,true);});L("mail_named");
+T("mass","linq u",c=>c.EnsureIndex(x=>x.Maß,true));T("mass","Maß,$.Maß",c=>c.EnsureIndex("Maß","$.Maß",true));L("mass");
+T("under","linq",c=>c.EnsureIndex(x=>x.first_name,true));T("under","name",c=>c.EnsureIndex("first_name","$.first_name",true));L("under");T("lng","linq",c=>c.EnsureIndex(x=>x.AVeryLongPropertyNameThatIsLongerThan32Chars,true));T("lng","name",c=>c.EnsureIndex("AVeryLongPropertyNameThatIsLongerThan32Chars",true));
+T("items","linq",c=>c.EnsureIndex(x=>x.Items[0].Name));T("items2","linq",c=>c.EnsureIndex(x=>x.Items.Select(z=>z.Name)));T("items3","name",c=>c.EnsureIndex("ItemsName","$.Items[*].Name",true));T("items3","name nonunique",c=>c.EnsureIndex("ItemsName","$.Items[*].Name"));
+T("lower","",c=>c.EnsureIndex("C1","LOWER($.C1)"));T("expr","",c=>c.EnsureIndex("C1","UPPER($.C1)"));T("id","",c=>c.EnsureIndex("Id"));T("eq","",c=>c.EnsureIndex("iseq","$.C1 = 'Abc'"));T("und_e","",c=>c.EnsureIndex("mail_idx","$.Email"));L("und_e");T("lastfield","fields",c=>c.EnsureIndex("Last_Name","$.[\"last-name\"]",true));L("lastfield");
+T("my_data","linq",c=>c.EnsureIndex(x=>x.Email));
+Console.WriteLine("rebuild "+db.Rebuild());L("email_u");L("dash_dup");L("addr");Console.WriteLine(db.GetCollection<M>("addr").FindOne(x=>x.Address.City=="c3")?.Id);

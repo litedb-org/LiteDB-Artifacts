@@ -1,0 +1,88 @@
+diff --git a/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs b/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs
+index 843bd48cf..3bdb407ea 100644
+--- a/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/CollectionStateV7.cs
+@@ -80,7 +80,7 @@ namespace LiteDB.Engine
+             // several entries of the other indexes can name the same document
+             if (this.LostAddresses.Add(node.DataBlock) == false && primary == false) return;
+ 
+-            this.Losses.Add(new LossV7 { Node = node, Primary = primary, Reason = reason, Error = error, IsPageLoss = isPageLoss });
++            this.Losses.Add(new LossV7 { Node = node.Detach(), Primary = primary, Reason = reason, Error = error, IsPageLoss = isPageLoss });
+         }
+ 
+         public void AddMisled(LateDocumentV7 document)
+@@ -88,6 +88,7 @@ namespace LiteDB.Engine
+             // many entries can lead to a number that many blocks have
+             if (document.Loss == null && _misledPlaces.Add(document.Block.Place) == false) return;
+ 
++            document.Node?.Detach();
+             document.Order = this.Misled.Count;
+             this.Misled.Add(document);
+         }
+diff --git a/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.Late.cs b/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.Late.cs
+index b5067dc48..c03791830 100644
+--- a/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.Late.cs
++++ b/LiteDB/Engine/FileReader/Legacy/DocumentReaderV7.Late.cs
+@@ -46,6 +46,7 @@ namespace LiteDB.Engine
+             // a large file can have many, so do not keep their bytes
+             if (late.Loss == null) late.Block = new DataBlockV7 { Position = late.Block.Position, Place = late.Block.Place, ExtendPageID = late.Block.ExtendPageID };
+ 
++            late.Node?.Detach();
+             state.Late.Add(late);
+             return null;
+         }
+@@ -67,7 +68,14 @@ namespace LiteDB.Engine
+             }
+ 
+             // see AddLate. All entries of the list stay in memory until the end of the collection
+-            if (block.Data == null) block = _reader.ReadPage(block.Place.PageID, out _).Blocks[block.Place.Index];
++            if (block.Data == null) block = _reader.ReadPage(block.Place.PageID, out _).Blocks.ElementAtOrDefault(block.Place.Index);
++
++            // a link in between proved that the page is an extend page
++            if (block == null)
++            {
++                if (node != null) state.AddLoss(node, late.Primary, $"page {late.Block.Place.PageID} is an extend page");
++                return null;
++            }
+ 
+             var content = _account.ReadLate(state, late, block);
+ 
+diff --git a/LiteDB/Engine/FileReader/Legacy/IndexNodeV7.cs b/LiteDB/Engine/FileReader/Legacy/IndexNodeV7.cs
+index ba3b0d7bb..1fe715606 100644
+--- a/LiteDB/Engine/FileReader/Legacy/IndexNodeV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/IndexNodeV7.cs
+@@ -4,8 +4,8 @@ namespace LiteDB.Engine
+ {
+     internal sealed class IndexNodeV7
+     {
+-        private readonly byte[] _buffer;
+-        private readonly int _keyPosition;
++        private byte[] _buffer;
++        private int _keyPosition;
+         private readonly ushort _keyLength;
+ 
+         public IndexNodeV7(byte[] buffer, int keyPosition, ushort keyLength)
+@@ -17,6 +17,23 @@ namespace LiteDB.Engine
+ 
+         public AddressV7 Position { get; set; }
+ 
++        /// <summary>
++        /// Keep only the key. The entries of a list can come from as many copies of their pages, and each would keep one in memory.
++        /// </summary>
++        public IndexNodeV7 Detach()
++        {
++            // a fixed type is read with its own length
++            var key = new byte[Math.Min(1 + Math.Max(_keyLength, (ushort)16), _buffer.Length - _keyPosition)];
++
++            if (key.Length == _buffer.Length) return this;
++
++            Buffer.BlockCopy(_buffer, _keyPosition, key, 0, key.Length);
++
++            _buffer = key;
++            _keyPosition = 0;
++            return this;
++        }
++
+         /// <summary>
+         /// Number of the index in its collection. The _id index has number 0.
+         /// </summary>

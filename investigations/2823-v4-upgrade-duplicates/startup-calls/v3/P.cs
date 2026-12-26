@@ -1,0 +1,2 @@
+using LiteDB;System.IO.File.Delete("/tmp/v2x/r19/o/v3.db");using var db=new LiteDatabase("filename=/tmp/v2x/r19/o/v3.db;journal=false");var c=db.GetCollection<N>("d");c.EnsureIndex(x=>x.Tags);c.EnsureIndex(x=>x.Name,true);for(int i=1;i<4;i++)c.Insert(new N{Id=i,Name="n"+i,Tags=new(){"a"+i,"b"}});System.Console.WriteLine(c.Find(Query.EQ("Tags","b")).GetEnumerator().MoveNext());
+public class N{public int Id{get;set;}public string Name{get;set;}public System.Collections.Generic.List<string> Tags{get;set;}}

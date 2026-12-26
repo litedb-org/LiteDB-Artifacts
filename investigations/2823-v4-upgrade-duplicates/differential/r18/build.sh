@@ -1,0 +1,1 @@
+export PATH=/root/.dotnet:$PATH; cd /tmp/v4x/r18/fz4; dotnet build -c Release -o ../f-head 2>&1 | grep -E "error|Elapsed"; cd ..; for v in base old; do rm -rf f-$v; cp -r f-head f-$v; cp l-$v/LiteDB.dll f-$v/; done

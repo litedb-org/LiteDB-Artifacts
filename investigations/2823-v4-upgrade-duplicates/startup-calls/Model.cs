@@ -1,0 +1,5 @@
+public class A{public string City{get;set;}}
+public class It{public string Name{get;set;}public int X{get;set;}}
+public class M{public int Id{get;set;}public string Email{get;set;}public string Mail2{get;set;}public System.Collections.Generic.List<string> Tags{get;set;}public string[] Arr{get;set;}public A Address{get;set;}public string AddressCity{get;set;}
+[LiteDB.BsonField("first-name")]public string First{get;set;} [LiteDB.BsonField("last-name")]public string Last{get;set;} [LiteDB.BsonField("2fa")]public string Two{get;set;} public string Größe{get;set;} public string Maß{get;set;} public string first_name{get;set;} public string AVeryLongPropertyNameThatIsLongerThan32Chars{get;set;} public System.Collections.Generic.List<It> Items{get;set;} public string C1{get;set;}
+public static M New(int i)=>new M{Id=i,Email=i<3?"a@b":"m"+i,Mail2=i<3?"a":"m"+i,Tags=new(){"t"+i,"all"},Arr=new[]{"q"+i,"z"},Address=new A{City="c"+i},AddressCity="ac"+i,First="f"+i,Last=i<3?"l":"l"+i,Two="2"+i,Größe=i<3?"L":"g"+i,Maß="m"+i,first_name="n"+i,AVeryLongPropertyNameThatIsLongerThan32Chars="v"+i,Items=new(){new It{Name="n"+i,X=i}},C1=i<3?"Abc":"C"+i};}
