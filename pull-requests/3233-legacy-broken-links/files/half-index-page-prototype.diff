@@ -1,0 +1,54 @@
+diff --git a/LiteDB/Engine/FileReader/Legacy/IndexMapV7.cs b/LiteDB/Engine/FileReader/Legacy/IndexMapV7.cs
+index 79d07f43f..013375ae8 100644
+--- a/LiteDB/Engine/FileReader/Legacy/IndexMapV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/IndexMapV7.cs
+@@ -153,7 +153,7 @@ namespace LiteDB.Engine
+             this.IsIntact = _allCollectionsReadable && _primary.Count == _collections.Count &&
+                 _primary.All(x => x.Intact && x.Groups.All(g => g.Problems.Count == 0));
+ 
+-            if (_primary.Any(x => x.Intact == false || x.Groups.Any(g => g.Unconfirmed.Count > 0 || g.LostPages.Count > 0)))
++            if (_primary.Any(x => x.Intact == false || x.Groups.Any(g => g.Unconfirmed.Count > 0 || g.LostPages.Count > 0 || g.Pages.Any(this.IsDamaged))))
+             {
+                 // know the claims of all other indexes before a damaged index gets a group
+                 this.LoadSecondary();
+@@ -320,6 +320,9 @@ namespace LiteDB.Engine
+                     }
+ 
+                     foreach (var pageID in index.Groups[i].LostPages) this.AssignBehind(pageID, index);
++
++                    // the entries that led to other pages can be in the damaged part of a page
++                    foreach (var pageID in index.Groups[i].Pages.Where(this.IsDamaged).ToList()) this.AssignBehind(pageID, index);
+                 }
+             }
+         }
+@@ -355,6 +358,8 @@ namespace LiteDB.Engine
+             }
+         }
+ 
++        private bool IsDamaged(uint pageID) => _reader.ReadPage(pageID, PageV7.TYPE_INDEX, out _)?.Damage != null;
++
+         private static void Assign(Group group, Index index)
+         {
+             group.Owner = index;
+@@ -459,7 +464,7 @@ namespace LiteDB.Engine
+                 return;
+             }
+ 
+-            if (page == null && link.PageID > 1 && link.PageID < _reader.UsedPages) group.LostPages.Add(link.PageID);
++            if ((page == null || (page.Damage != null && target == null)) && link.PageID > 1 && link.PageID < _reader.UsedPages) group.LostPages.Add(link.PageID);
+ 
+             if (page != null)
+             {
+diff --git a/LiteDB/Engine/FileReader/Legacy/PageRepairV7.cs b/LiteDB/Engine/FileReader/Legacy/PageRepairV7.cs
+index 8e87922f3..fa4d6c6ba 100644
+--- a/LiteDB/Engine/FileReader/Legacy/PageRepairV7.cs
++++ b/LiteDB/Engine/FileReader/Legacy/PageRepairV7.cs
+@@ -328,7 +328,7 @@ namespace LiteDB.Engine
+ 
+             while (position > PageV7.PAGE_HEADER_SIZE && buffer[position] >= ' ') position--;
+ 
+-            return buffer[position] == BSON_INT64;
++            return buffer[position] == BSON_INT64 || buffer[position] == 0x10 || buffer[position] == 0x13 || buffer[position] == 0x05;
+         }
+ 
+         private static bool IsExtendBlock(byte[] buffer, int position, Func<uint, bool> isExtendStart) =>

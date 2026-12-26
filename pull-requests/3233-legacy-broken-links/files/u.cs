@@ -1,0 +1,2 @@
+using System;using System.IO;using System.Linq;using LiteDB;
+foreach(var s in args){ var p=Path.GetTempFileName()+".db"; File.Copy(s,p); try{ using var db=new LiteDatabase(new ConnectionString{Filename=p,Upgrade=true}); foreach(var c in db.GetCollectionNames().ToList())Console.WriteLine($"{Path.GetFileName(s)} {c}: "+string.Join(" ",db.GetCollection(c).FindAll().Select(x=>c[0]=='_'?x["message"].AsString:x.ToString()))); }catch(Exception e){Console.WriteLine($"{Path.GetFileName(s)} THROWS {e.GetType().Name} {e.Message}");} }
