@@ -16,6 +16,7 @@ a67961b710c54e8e40a9e35032833c9d704a6f85004fd7f5a0de5949e57126bf  DuplicateKeys_
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
 5fccf47b7fba0b1ab3d1682fc698de1657f72f77ec6d08240c7442232876cdfc  ForeignWal_5_0_21.zip
 25870d4b7c54b8585dc1fea0fe231c5d947f41af36b46f26f422ed21c8f17a8f  VectorFreePages_6_0_0_prerelease_355.zip
+6de4b3a88eef365d896a1d61cc2caa50cb096404c739ef2d251a6880e9f496ae  VectorKeys_6_0_0_prerelease_355.zip
 419ac1e867e8af98354f826137fa4dd7ee31df81ff5017b71f15600db745ffa1  Vectors_6_0_0_prerelease_114.zip
 3ecc257b66fd94112f39f3b275d7e182c18ecb2e5ebeaa3361fafa682243679a  WalCrash_5_0_21.zip
 ```
@@ -306,3 +307,13 @@ which documents the content. Synthetic data only. The collation is ordinal, so t
 | `ok.db` | as many documents as that package can insert | 139264 | `559ad042cc16e609c136bde1091e7c4870bf6551ef988cc9f868d3e49c257778` |
 | `failed.db` | the same, then one failed insert (marked as damaged) | 139264 | `9ff78a1ccacbf5dacaad8ec62d1f664fe259a3133cbaad368ee0b8d6ecbe90c3` |
 | `list.db` | two pages that are too full listed before one with space | 368640 | `80cc4b69475d4af3078a471cc954cd0facd5ff5915da5989acc4d99be9b9677c` |
+
+## VectorKeys_6_0_0_prerelease_355.zip
+
+Vectors as keys of ordinary indexes, alone and inside documents and arrays, as the published 6.0.0-prerelease.355 package
+wrote them, with an ordinal collation. Written 2026-12-25 on Linux x64 (.NET 8) by `tools/VectorKeysFixture` of litedb-org/LiteDB. Synthetic data only.
+Consumer: `Issue3190_Tests`.
+
+| Entry | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `keys.db` | 98304 | `49832b732faac87a89603041d103b0dedd6b0d0391984ea81d2bd194579ade50` |
