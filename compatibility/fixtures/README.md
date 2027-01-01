@@ -12,6 +12,7 @@ e3ef86a36b27a54f3231cf28a474db9bd0dc1434b800632c3c77c9b699cf93bc  DamagedSalvage
 8a54047e4a4aef16f1c5897fd783ace2b9326139edd16f21757579ce77d84117  DamagedUniqueDocuments_5_0_21.zip
 6446c54b54cde8d37553ae48b8e7e08ea6c80bc7237ad341ac403cfcd673f75b  DeepDocuments.zip
 ea5cf8ae44699ad3f153066f9210fc260126d060a20337afa56a54fd51b4b029  DropIndex_5_0_21.zip
+a52cd4808dbc63c9fdff80c5156cdf55d134723f4ad4910709ce62f955933a63  EarlyV5Files.zip
 bdc7ce05c9098a98bc6b1e7b2fcf001bfa5da8d2961f2ec71170871a851bae92  EncryptedWalCrash_5_0_21.zip
 5fccf47b7fba0b1ab3d1682fc698de1657f72f77ec6d08240c7442232876cdfc  ForeignWal_5_0_21.zip
 25870d4b7c54b8585dc1fea0fe231c5d947f41af36b46f26f422ed21c8f17a8f  VectorFreePages_6_0_0_prerelease_355.zip
@@ -300,3 +301,25 @@ Consumer: `Issue3190_Tests`.
 | Entry | Bytes | SHA-256 |
 | --- | ---: | --- |
 | `keys.db` | 98304 | `49832b732faac87a89603041d103b0dedd6b0d0391984ea81d2bd194579ade50` |
+
+## `EarlyV5Files.zip`
+
+Real files of LiteDB 5.0.0 to 5.0.5, which stored `LIMIT_SIZE` in the header bytes 92 to 95. Written on .NET Core
+3.1 by `tools/EarlyV5Fixture` of litedb-org/LiteDB; its header comment has the commands and the contents.
+
+| Entry | Written by | State |
+| --- | --- | --- |
+| `v500.db` | 5.0.0 | default limit, bytes 92 to 95 are `FF FF FF FF` |
+| `limit.db` | 5.0.5 | `LIMIT_SIZE` 100 MiB, bytes `00 00 40 06` |
+| `encrypted.db` | 5.0.5 | as `limit.db`, password `secret` |
+| `wal.db`, `wal-log.db` | 5.0.4 | `CHECKPOINT` 0: everything but an empty data file is in the log |
+| `continued.db` | 5.0.5, then 5.0.21 | 5.0.21 left the old limit in bytes 92 to 95 |
+
+| Entry | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `v500.db` | 57,344 | `480123843609495ab6fd6eb36c62d6e93f03bb86ad2ea3d13e101d7d99ae8bd1` |
+| `limit.db` | 57,344 | `129e45382e6200cb2ca6e82afc6e27e6b266ccd4583b5628623e077ce4ad1c10` |
+| `encrypted.db` | 65,536 | `79a0892382795a3fd0d6cfb7808ebf0a8d0e3dd36150dae9a5e2feaecc60bc6d` |
+| `wal.db` | 8,192 | `132292620e2951f7e70804695510d8e2f84c42f9aa3ea56732f7faa7e76f8f02` |
+| `wal-log.db` | 155,648 | `dac732eec99556ded676fec2e6d94edd23d48a333621418d346eb4fe6e027bca` |
+| `continued.db` | 57,344 | `efdd9ed9c284772dbed0f15b97efc2fb99ee726b86e970d2b03f6b2d15906b9d` |
