@@ -7,6 +7,9 @@ Handoff files for [LiteDB#3250](https://github.com/litedb-org/LiteDB/pull/3250),
 
 ## `date-extremes.patch`: the follow-up
 
+**Moved (2027-01-01): the follow-up is now [LiteDB#3288](https://github.com/litedb-org/LiteDB/pull/3288), joined with today's dev,
+reviewed, and fixed in two places. Use that pull request, not this patch.** The randomized tests and tools below still apply to it.
+
 `DateTime.MinValue` and `DateTime.MaxValue` mean "no date". Their index keys are local times of the machine that wrote them. After
 moving a file to a machine in another time zone an index, or the primary key, does not find them, and dates within one UTC offset
 of an end of the range can sort beyond them. The patch makes them the first and the last date in every zone.
