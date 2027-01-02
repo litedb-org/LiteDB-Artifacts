@@ -1,0 +1,59 @@
+# Temporary: where a Native AOT (.NET 8) run of the LiteDB tests on macOS spends its time. Removed after use.
+name: macOS Native AOT probe
+on:
+  push:
+    branches: [claude/project-thread-ju68lm]
+    paths: [.github/workflows/macos-aot-probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Probe (${{ matrix.tfm }}, ${{ matrix.copy }})
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tfm: net8.0, copy: 1 }
+          - { tfm: net8.0, copy: 2 }
+          - { tfm: net10.0, copy: 1 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: litedb-org/LiteDB
+          ref: 266c92aae8f19d2f55cd50f1fd3ab88586e3644b
+          persist-credentials: false
+      - uses: ./.github/actions/pinned-fixtures
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Publish
+        run: dotnet publish LiteDB.AotTestHost/LiteDB.AotTestHost.csproj -c Release -r osx-arm64 --self-contained true -o out/host -p:HostTargetFramework=${{ matrix.tfm }} 2>&1 | tail -5
+      - name: Run
+        env:
+          AOT_TEST_SHARD: 2/2
+        run: |
+          mkdir -p out/log; sysctl hw.ncpu hw.memsize
+          ./out/host/LiteDB.Tests "$PWD/out/log/run.tsv" > out/log/run.log 2>&1 &
+          pid=$!; seen=0; since=$(date +%s); sampled=0
+          while kill -0 $pid 2>/dev/null; do
+            sleep 1; now=$(date +%s); count=$(cat out/log/run.tsv 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$count" != "$seen" ]; then
+              [ $((now - since)) -ge 5 ] && echo "$((now - since)) s $(sed -n "$((seen + 1))p" out/log/run.tsv | cut -f2)" | tee -a out/log/slow.txt
+              seen=$count; since=$now; sampled=0
+            elif [ $((now - since)) -ge $((25 + sampled * 60)) ] && [ $sampled -lt 4 ]; then
+              sampled=$((sampled + 1))
+              top -l 2 -pid $pid -stats pid,cpu,th,mem,time,state | tail -1
+              sudo sample $pid 3 -file "$PWD/out/log/sample-$count-$sampled.txt" > /dev/null 2>&1 || true
+            fi
+          done
+          wait $pid || echo "exit $?"
+          grep TIMEOUT out/log/run.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.tfm }}-${{ matrix.copy }}
+          path: out/log
