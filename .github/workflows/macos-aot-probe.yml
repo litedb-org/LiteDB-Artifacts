@@ -15,9 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { tfm: net8.0, copy: 1 }
-          - { tfm: net8.0, copy: 2 }
-          - { tfm: net10.0, copy: 1 }
+          - { tfm: net8.0, copy: 1, concurrent: 1 }
+          - { tfm: net8.0, copy: 2, concurrent: 1 }
+          - { tfm: net8.0, copy: 3, concurrent: 0 }
+          - { tfm: net8.0, copy: 4, concurrent: 0 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,10 +36,12 @@ jobs:
       - name: Run
         env:
           AOT_TEST_SHARD: 2/2
+          DOTNET_gcConcurrent: ${{ matrix.concurrent }}
         run: |
           mkdir -p out/log; sysctl hw.ncpu hw.memsize
           ./out/host/LiteDB.Tests "$PWD/out/log/run.tsv" > out/log/run.log 2>&1 &
           pid=$!; seen=0; since=$(date +%s); sampled=0
+          ls ~/.nuget/packages | grep -i ilcompiler; ls ~/.nuget/packages/runtime.osx-arm64.microsoft.dotnet.ilcompiler
           while kill -0 $pid 2>/dev/null; do
             sleep 1; now=$(date +%s); count=$(cat out/log/run.tsv 2>/dev/null | wc -l | tr -d ' ')
             if [ "$count" != "$seen" ]; then
@@ -46,8 +49,10 @@ jobs:
               seen=$count; since=$now; sampled=0
             elif [ $((now - since)) -ge $((25 + sampled * 60)) ] && [ $sampled -lt 4 ]; then
               sampled=$((sampled + 1))
-              top -l 2 -pid $pid -stats pid,cpu,th,mem,time,state | tail -1
-              sudo sample $pid 3 -file "$PWD/out/log/sample-$count-$sampled.txt" > /dev/null 2>&1 || true
+              child=$(pgrep -P $pid | head -1); child=${child:-$pid}
+              top -l 2 -pid $child -stats pid,cpu,th,mem,time,state | tail -1
+              [ $sampled = 1 ] && vmmap --summary $child | tail -40 > out/log/vmmap-$count.txt 2>&1 || true
+              sudo sample $child 3 -file "$PWD/out/log/sample-$count-$sampled.txt" > /dev/null 2>&1 || true
             fi
           done
           wait $pid || echo "exit $?"
